@@ -13,6 +13,7 @@ typedef struct {
     char ip[16];
     int port;
 } scan_arg;
+
 void* scan_port(void* arg) {
     scan_arg* sarg = (scan_arg*)arg;
     int sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -97,7 +98,7 @@ void generate_ips(const char *cidr, int port) {
 }
 
 
-int main(int argc, char *argv[]) {
+/*int main(int argc, char *argv[]) {
     if (argc != 3) {
         printf("Usage: %s <cidr> <port>\n", argv[0]);
         return 1;
@@ -109,5 +110,5 @@ int main(int argc, char *argv[]) {
     generate_ips(cidr, port);
 
     return 0;
-}
+}*/
 
