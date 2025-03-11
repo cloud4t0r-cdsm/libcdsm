@@ -7,7 +7,9 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <pthread.h>
+#include "common.h"
 
+#define LIBCDSM 
 // Structure pour passer les arguments aux threads
 typedef struct {
     char ip[16];
@@ -43,24 +45,19 @@ void* scan_port(void* arg) {
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof tv);
 
-    if (connect(sock, (struct sockaddr *)&serv_addr, sizeof(serv_addr)) == 0) {
-        printf("Port %d est ouvert sur %s\n", sarg->port, sarg->ip);
-    }
-   /* else {
-        if (errno == ETIMEDOUT) {
-            printf("Timeout pour %s\n", sarg->ip);
-        } else {
-            perror("connect");
-            printf("Erreur de connexion pour %s\n", sarg->ip);
-        }
-    }*/
+    int result = connect(sock, (struct sockaddr *)&serv_addr, sizeof(serv_addr));
+    close(sock); // Fermer le socket quoi qu'il arrive
 
-    close(sock);
-    free(arg); // N'oubliez pas de libérer la mémoire
-    return NULL;
+    if (result == 0) {
+        // Signaler que l'IP est ouverte
+        return sarg; // Retourner l'argument pour indiquer que l'IP est ouverte
+    } else {
+        free(arg); // Libérer la mémoire si l'IP n'est pas ouverte
+        return NULL;
+    }
 }
 
-void generate_ips(const char *cidr, int port) {
+char** generate_ips(const char *cidr, int port, int* count) {
     char ip[16];
     char mask[4];
     sscanf(cidr, "%[^/]/%s", ip, mask);
@@ -73,8 +70,11 @@ void generate_ips(const char *cidr, int port) {
     // Calcul du premier et dernier IP
     int first_ip = (first_byte << 24) + (second_byte << 16) + (third_byte << 8) + (fourth_byte & ((1 << (32 - cidr_mask)) - 1));
     int last_ip = (first_byte << 24) + (second_byte << 16) + (third_byte << 8) + ((1 << (32 - cidr_mask)) - 1);
-    pthread_t threads[256];
+
+    pthread_t* threads = malloc((last_ip - first_ip + 1) * sizeof(pthread_t));
+    void** results = malloc((last_ip - first_ip + 1) * sizeof(void*));
     int thread_count = 0;
+
     for (int i = first_ip; i <= last_ip; i++) {
         char current_ip[16];
         sprintf(current_ip, "%d.%d.%d.%d",
@@ -88,27 +88,46 @@ void generate_ips(const char *cidr, int port) {
         arg->port = port;
 
         pthread_t thread;
-        pthread_create(&thread, NULL, scan_port, arg);
-	threads[thread_count++] = thread;
+        int err = pthread_create(&thread, NULL, scan_port, arg);
+        if (err != 0) {
+            perror("pthread_create");
+            free(arg); // Libérer la mémoire en cas d'erreur
+            continue;
+        }
+
+        threads[thread_count] = thread;
+        results[thread_count] = NULL; // Initialiser le résultat à NULL
+        thread_count++;
     }
-        // Attendre la fin de tous les threads
+
+    // Attendre la fin de tous les threads
     for (int i = 0; i < thread_count; i++) {
-        pthread_join(threads[i], NULL);
+        pthread_join(threads[i], &results[i]);
     }
+
+    // Compter les IP ouvertes et allouer le tableau
+    int open_count = 0;
+    for (int i = 0; i < thread_count; i++) {
+        if (results[i] != NULL) {
+            open_count++;
+        }
+    }
+
+    char** open_ips = malloc(open_count * sizeof(char*));
+    int j = 0;
+    for (int i = 0; i < thread_count; i++) {
+        if (results[i] != NULL) {
+            scan_arg* arg = (scan_arg*)results[i];
+            open_ips[j] = strdup(arg->ip); // Dupliquer la chaîne pour la stocker
+            free(arg); // Libérer l'argument
+            j++;
+        }
+    }
+
+    free(threads);
+    free(results);
+
+    *count = open_count;
+    return open_ips;
 }
-
-
-/*int main(int argc, char *argv[]) {
-    if (argc != 3) {
-        printf("Usage: %s <cidr> <port>\n", argv[0]);
-        return 1;
-    }
-
-    const char *cidr = argv[1];
-    int port = atoi(argv[2]);
-
-    generate_ips(cidr, port);
-
-    return 0;
-}*/
 

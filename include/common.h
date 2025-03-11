@@ -1,2 +1,6 @@
 /* funcs prototypes */
-void generate_ips(const char *, int);
+#ifdef LIBCDSM
+char **generate_ips(const char *, int, int*);
+#else
+extern char **generate_ips(const char *, int, int*);
+#endif
