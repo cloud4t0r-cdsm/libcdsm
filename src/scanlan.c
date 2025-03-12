@@ -7,7 +7,7 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <pthread.h>
-#include "common.h"
+#include "cdsm_common.h"
 
 #define LIBCDSM 
 // Structure pour passer les arguments aux threads
