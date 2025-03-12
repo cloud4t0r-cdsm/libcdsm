@@ -10,6 +10,10 @@
 #include "cdsm_common.h"
 
 #define LIBCDSM 
+
+extern void Log(unsigned short int mode,char *message);
+char aux[1024];
+
 // Structure pour passer les arguments aux threads
 typedef struct {
     char ip[16];
@@ -21,7 +25,8 @@ void* scan_port(void* arg) {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock == -1) {
         perror("socket");
-        printf("Erreur socket pour %s\n", sarg->ip);
+        sprintf(aux,"Erreur socket pour %s\n", sarg->ip);
+	Log(LOG_ERR|LOG_STR,aux);
         free(arg); // N'oubliez pas de libérer la mémoire
         return NULL;
     }
@@ -32,7 +37,8 @@ void* scan_port(void* arg) {
 
     if (inet_pton(AF_INET, sarg->ip, &serv_addr.sin_addr) <= 0) {
         perror("inet_pton");
-        printf("Erreur inet_pton pour %s\n", sarg->ip);
+        sprintf(aux,"Erreur inet_pton pour %s\n", sarg->ip);
+	Log(LOG_ERR|LOG_STR,aux);
         close(sock);
         free(arg); // N'oubliez pas de libérer la mémoire
         return NULL;
@@ -75,6 +81,8 @@ char** generate_ips(const char *cidr, int port, int* count) {
     void** results = malloc((last_ip - first_ip + 1) * sizeof(void*));
     int thread_count = 0;
 
+    Log(LOG_INFO|LOG_STD,"Start of lan network scan for cluster members.");
+
     for (int i = first_ip; i <= last_ip; i++) {
         char current_ip[16];
         sprintf(current_ip, "%d.%d.%d.%d",
@@ -91,6 +99,7 @@ char** generate_ips(const char *cidr, int port, int* count) {
         int err = pthread_create(&thread, NULL, scan_port, arg);
         if (err != 0) {
             perror("pthread_create");
+	    Log(LOG_ERR|LOG_STR,"Erreur de creation thread dans generate_ips");
             free(arg); // Libérer la mémoire en cas d'erreur
             continue;
         }
@@ -119,6 +128,8 @@ char** generate_ips(const char *cidr, int port, int* count) {
         if (results[i] != NULL) {
             scan_arg* arg = (scan_arg*)results[i];
             open_ips[j] = strdup(arg->ip); // Dupliquer la chaîne pour la stocker
+            sprintf(aux,"found cdsm cluster ip : [%s] ",open_ips[j]);
+	    Log(LOG_INFO|LOG_STD,aux);
             free(arg); // Libérer l'argument
             j++;
         }
@@ -128,6 +139,8 @@ char** generate_ips(const char *cidr, int port, int* count) {
     free(results);
 
     *count = open_count;
+
+    Log(LOG_INFO|LOG_STD,"End of lan network scan for cluster members.");
     return open_ips;
 }
 

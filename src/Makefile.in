@@ -131,7 +131,7 @@ am__uninstall_files_from_dir = { \
   }
 LTLIBRARIES = $(lib_LTLIBRARIES)
 libcdsm_la_LIBADD =
-am_libcdsm_la_OBJECTS = scanlan.lo
+am_libcdsm_la_OBJECTS = scanlan.lo logs.lo
 libcdsm_la_OBJECTS = $(am_libcdsm_la_OBJECTS)
 AM_V_lt = $(am__v_lt_@AM_V@)
 am__v_lt_ = $(am__v_lt_@AM_DEFAULT_V@)
@@ -158,7 +158,8 @@ am__v_at_1 =
 DEFAULT_INCLUDES = -I.@am__isrc@ -I$(top_builddir)
 depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
-am__depfiles_remade = ./$(DEPDIR)/sample.Po ./$(DEPDIR)/scanlan.Plo
+am__depfiles_remade = ./$(DEPDIR)/logs.Plo ./$(DEPDIR)/sample.Po \
+	./$(DEPDIR)/scanlan.Plo
 am__mv = mv -f
 COMPILE = $(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) \
 	$(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS)
@@ -324,7 +325,7 @@ top_build_prefix = @top_build_prefix@
 top_builddir = @top_builddir@
 top_srcdir = @top_srcdir@
 lib_LTLIBRARIES = libcdsm.la
-libcdsm_la_SOURCES = scanlan.c
+libcdsm_la_SOURCES = scanlan.c logs.c
 libcdsm_la_LDFLAGS = -version-info 1:0:0
 AM_CPPFLAGS = -I../../include
 sample_SOURCES = sample.c
@@ -460,6 +461,7 @@ mostlyclean-compile:
 distclean-compile:
 	-rm -f *.tab.c
 
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/logs.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/sample.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/scanlan.Plo@am__quote@ # am--include-marker
 
@@ -625,7 +627,8 @@ clean-am: clean-binPROGRAMS clean-generic clean-libLTLIBRARIES \
 	clean-libtool mostlyclean-am
 
 distclean: distclean-am
-		-rm -f ./$(DEPDIR)/sample.Po
+		-rm -f ./$(DEPDIR)/logs.Plo
+	-rm -f ./$(DEPDIR)/sample.Po
 	-rm -f ./$(DEPDIR)/scanlan.Plo
 	-rm -f Makefile
 distclean-am: clean-am distclean-compile distclean-generic \
@@ -672,7 +675,8 @@ install-ps-am:
 installcheck-am:
 
 maintainer-clean: maintainer-clean-am
-		-rm -f ./$(DEPDIR)/sample.Po
+		-rm -f ./$(DEPDIR)/logs.Plo
+	-rm -f ./$(DEPDIR)/sample.Po
 	-rm -f ./$(DEPDIR)/scanlan.Plo
 	-rm -f Makefile
 maintainer-clean-am: distclean-am maintainer-clean-generic
