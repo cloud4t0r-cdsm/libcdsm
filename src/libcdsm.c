@@ -1,0 +1,110 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <fcntl.h>
+#include <semaphore.h>
+#include <pthread.h>
+#include <errno.h>
+#include <zlib.h> // Pour le calcul du CRC32
+#define LIBCDSM
+#include "cdsm_common.h"
+
+
+void cdsm_cleanup(cdsm_shm_info_t* );
+cdsm_shm_info_t* cdsm_init(size_t ); 
+
+// Fonction pour initialiser la mémoire partagée et démarrer le thread
+cdsm_shm_info_t* cdsm_init(size_t size) {
+    cdsm_shm_info_t* shm_info = malloc(sizeof(cdsm_shm_info_t));
+    if (!shm_info) {
+        perror("malloc");
+        return NULL;
+    }
+
+    // Création de la mémoire partagée
+    int shm_fd = shm_open("/cdsm_shm", O_RDWR | O_CREAT, 0666);
+    if (shm_fd == -1) {
+        perror("shm_open");
+        free(shm_info);
+        return NULL;
+    }
+
+    // Définition de la taille de la mémoire partagée
+    if (ftruncate(shm_fd, size) == -1) {
+        perror("ftruncate");
+        shm_unlink("/cdsm_shm");
+        close(shm_fd);
+        free(shm_info);
+        return NULL;
+    }
+
+    // Mapping de la mémoire partagée
+    shm_info->shm_ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+    if (shm_info->shm_ptr == MAP_FAILED) {
+        perror("mmap");
+        shm_unlink("/cdsm_shm");
+        close(shm_fd);
+        free(shm_info);
+        return NULL;
+    }
+
+    // Fermeture du descripteur de fichier
+    close(shm_fd);
+
+    // Initialisation des champs
+    shm_info->shm_size = size;
+    shm_info->stop_thread = 0;
+
+    // Création du sémaphore
+    shm_info->shm_sem = sem_open("/cdsm_sem", O_RDWR | O_CREAT, 0666, 1);
+    if (shm_info->shm_sem == SEM_FAILED) {
+        perror("sem_open");
+        munmap(shm_info->shm_ptr, size);
+        shm_unlink("/cdsm_shm");
+        free(shm_info);
+        return NULL;
+    }
+
+    // Démarrage du thread
+    pthread_create(&shm_info->shm_thread, NULL, update_dsm, shm_info);
+
+    return shm_info;
+}
+
+// Fonction pour arrêter le thread et nettoyer les ressources
+void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
+    if (shm_info) {
+        shm_info->stop_thread = 1; // Signaler l'arrêt du thread
+        pthread_join(shm_info->shm_thread, NULL); // Attendre la fin du thread
+
+        // Nettoyage des ressources
+        sem_close(shm_info->shm_sem);
+        sem_unlink("/cdsm_sem");
+        munmap(shm_info->shm_ptr, shm_info->shm_size);
+        shm_unlink("/cdsm_shm");
+        free(shm_info);
+    }
+}
+
+/*int main() {
+    // Initialisation de la mémoire partagée
+    cdsm_shm_info_t* shm_info = cdsm_init(sizeof(int));
+    if (!shm_info) {
+        return EXIT_FAILURE;
+    }
+
+    // Exemple d'utilisation : lire la valeur du compteur
+    int* counter = (int*) shm_info->shm_ptr;
+    *counter = 0; // Initialisation
+
+    // Laisser le thread s'exécuter pendant un moment
+    sleep(5);
+
+    // Nettoyage
+    cdsm_cleanup(shm_info);
+
+    return EXIT_SUCCESS;
+}*/
+

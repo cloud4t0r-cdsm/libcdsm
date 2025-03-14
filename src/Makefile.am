@@ -1,7 +1,9 @@
 
 lib_LTLIBRARIES = libcdsm.la
-libcdsm_la_SOURCES = scanlan.c logs.c
+libcdsm_la_SOURCES = scanlan.c logs.c compress_mem.c uncompress_mem.c refresh_dsm.c libcdsm.c
 libcdsm_la_LDFLAGS = -version-info 1:0:0
+libcdsm_la_LIBADD = -lssl -lcrypto -lz
+
 
 AM_CPPFLAGS = -I../../include
 

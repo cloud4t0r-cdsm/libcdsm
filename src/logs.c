@@ -21,7 +21,7 @@ char *message ;
   time_t timelog;
   struct tm * t;
   const char * nlock = "/var/lock/libcdsmlog.lck" ;
-  char buff[BUFLEN20];
+  char buff[BUFLEN10];
   char  err_file[BUFLEN2+1];
   char  log_file[BUFLEN2+1];
 
@@ -51,7 +51,7 @@ char *message ;
 
   timelog = (time_t)time(NULL);
   t = (struct tm *)localtime(&timelog);
-   sprintf(buff,"[INFO][%d][job:%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),nbw+1,t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+   sprintf(buff,"[INFO][%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
 
 if ( mode & LOG_INFO ) {
    if ((fpi = fopen(log_file, "a")) == NULL) {
@@ -65,11 +65,11 @@ if ( mode & LOG_INFO ) {
 
 if (( mode & LOG_WARN )||( mode & LOG_ERR )) {
    if ( mode & LOG_ERR ){
-      sprintf(buff,"[ERROR][%d][job:%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),nbw+1,t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+      sprintf(buff,"[ERROR][%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
       /*QueueMail(buff,LOG_ERR);*/
       }
    else{
-      sprintf(buff,"[WARN][%d][job:%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),nbw+1,t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+      sprintf(buff,"[WARN][%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
       /*QueueMail(buff,LOG_WARN);*/
       }
 
@@ -83,11 +83,11 @@ if (( mode & LOG_WARN )||( mode & LOG_ERR )) {
    }
 if (( mode & LOG_WARN )||( mode & LOG_ERR )) {
    if ( mode & LOG_ERR ){
-      sprintf(buff,"[ERROR][%d][job:%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),nbw+1,t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+      sprintf(buff,"[ERROR][%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
       /*QueueMail(buff,LOG_ERR);*/
       }
    else{
-      sprintf(buff,"[WARN][%d][job:%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),nbw+1,t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+      sprintf(buff,"[WARN][%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
       /*QueueMail(buff,LOG_WARN);*/
       }
 
