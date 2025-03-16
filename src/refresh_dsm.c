@@ -32,7 +32,7 @@ void* update_dsm(void* arg) {
             printf("Changement détecté dans la mémoire partagée !\n");
             printf("Nouveau contenu : %s\n", shm_info->shm_ptr);
 	    /* wait_for_jeton() */
-	    /* send_shm_to_cluter_nodes(shm_info->shm_ptr, shm_size);*/
+	    /* send_shm_to_cluter_nodes(shm_info->shm_ptr, shm_info->shm_size);*/
             previous_crc = current_crc;
         }
         // Pause pour éviter de consommer trop de CPU

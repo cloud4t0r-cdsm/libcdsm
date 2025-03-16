@@ -69,6 +69,7 @@ cdsm_shm_info_t* cdsm_init(size_t size) {
 
     // Démarrage du thread
     pthread_create(&shm_info->shm_thread, NULL, update_dsm, shm_info);
+    pthread_create(&shm_info->shm_thread2, NULL, update_shm, shm_info);
 
     return shm_info;
 }
@@ -78,6 +79,7 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     if (shm_info) {
         shm_info->stop_thread = 1; // Signaler l'arrêt du thread
         pthread_join(shm_info->shm_thread, NULL); // Attendre la fin du thread
+        pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2
 
         // Nettoyage des ressources
         sem_close(shm_info->shm_sem);
