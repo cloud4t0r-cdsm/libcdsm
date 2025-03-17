@@ -25,10 +25,21 @@ typedef struct {
     sem_t* shm_sem;        // Sémaphore pour synchroniser les accès
     pthread_t shm_thread;  // Thread pour les mises à jour dsm
     pthread_t shm_thread2;  // Thread pour les mises à jour shm
+    pthread_t shm_thread3;  // Thread pour les mises à jour des ips des noeuds du cluster
     int stop_thread;       // Flag pour arrêter le thread
 } cdsm_shm_info_t;
 
+// Structure pour stocker les informations de connexion
+typedef struct {
+    int sockfd; // Descripteur de socket
+    struct sockaddr_in server_addr; // Adresse du serveur
+} connection_info_t;
+
 #ifdef LIBCDSM
 extern void* update_dsm(void* );
+extern void* update_shm(void* );
+extern void* update_ips(void* );
+int has_jeton;
 #else
+extern int has_jeton;
 #endif

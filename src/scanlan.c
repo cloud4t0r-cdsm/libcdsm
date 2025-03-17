@@ -13,6 +13,9 @@
 
 extern void Log(unsigned short int mode,char *message);
 char aux[1024];
+void* scan_port(void* );
+void* update_ips(void*); 
+char** generate_ips(const char *, int , int* ); 
 
 // Structure pour passer les arguments aux threads
 typedef struct {
@@ -142,5 +145,25 @@ char** generate_ips(const char *cidr, int port, int* count) {
 
     Log(LOG_INFO|LOG_STD,"End of lan network scan for cluster members.");
     return open_ips;
+}
+
+void* update_ips(void* arg) {
+    while (1) {
+        char** new_ips = generate_ips(cidr, port, &count);
+        if (new_ips) {
+            // Libération de l'ancienne liste
+            for (int i = 0; i < count; ++i) {
+                free(open_ips[i]);
+            }
+            free(open_ips);
+
+            // Mise à jour des variables globales
+            open_ips = new_ips;
+            printf("Liste des IPs mise à jour.\n");
+        }
+
+        // Pause avant la prochaine mise à jour
+        sleep(60); // Mise à jour toutes les minutes
+    }
 }
 
