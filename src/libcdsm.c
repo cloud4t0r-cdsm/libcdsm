@@ -13,10 +13,16 @@
 
 
 void cdsm_cleanup(cdsm_shm_info_t* );
-cdsm_shm_info_t* cdsm_init(size_t ); 
+cdsm_shm_info_t* cdsm_init(const char *, const char *, int, size_t ); 
 
 // Fonction pour initialiser la mémoire partagée et démarrer le thread
-cdsm_shm_info_t* cdsm_init(size_t size) {
+cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_port,size_t size) {
+
+  token=cl_token;
+  cidr=cl_network;
+  port=cl_port;
+  count=0;
+
     cdsm_shm_info_t* shm_info = malloc(sizeof(cdsm_shm_info_t));
     if (!shm_info) {
         perror("malloc");

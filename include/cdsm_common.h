@@ -40,6 +40,14 @@ extern void* update_dsm(void* );
 extern void* update_shm(void* );
 extern void* update_ips(void* );
 int has_jeton;
+const char * token;
+const char * cidr;
+int port;
+int count;
 #else
 extern int has_jeton;
+extern const char * token;
+extern const char * cidr;
+extern int port;
+extern int count;
 #endif
