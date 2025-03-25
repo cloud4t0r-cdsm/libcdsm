@@ -92,7 +92,10 @@ host_triplet = @host@
 bin_PROGRAMS = sample$(EXEEXT)
 subdir = src
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
-am__aclocal_m4_deps = $(top_srcdir)/configure.ac
+am__aclocal_m4_deps = $(top_srcdir)/m4/libtool.m4 \
+	$(top_srcdir)/m4/ltoptions.m4 $(top_srcdir)/m4/ltsugar.m4 \
+	$(top_srcdir)/m4/ltversion.m4 $(top_srcdir)/m4/lt~obsolete.m4 \
+	$(top_srcdir)/configure.ac
 am__configure_deps = $(am__aclocal_m4_deps) $(CONFIGURE_DEPENDENCIES) \
 	$(ACLOCAL_M4)
 DIST_COMMON = $(srcdir)/Makefile.am $(am__DIST_COMMON)
@@ -132,7 +135,8 @@ am__uninstall_files_from_dir = { \
 LTLIBRARIES = $(lib_LTLIBRARIES)
 libcdsm_la_DEPENDENCIES =
 am_libcdsm_la_OBJECTS = scanlan.lo logs.lo compress_mem.lo \
-	uncompress_mem.lo refresh_dsm.lo libcdsm.lo
+	uncompress_mem.lo connect.lo jetons.lo refresh_dsm.lo \
+	refresh_shm.lo libcdsm.lo
 libcdsm_la_OBJECTS = $(am_libcdsm_la_OBJECTS)
 AM_V_lt = $(am__v_lt_@AM_V@)
 am__v_lt_ = $(am__v_lt_@AM_DEFAULT_V@)
@@ -160,9 +164,11 @@ DEFAULT_INCLUDES = -I.@am__isrc@ -I$(top_builddir)
 depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
 am__depfiles_remade = ./$(DEPDIR)/compress_mem.Plo \
+	./$(DEPDIR)/connect.Plo ./$(DEPDIR)/jetons.Plo \
 	./$(DEPDIR)/libcdsm.Plo ./$(DEPDIR)/logs.Plo \
-	./$(DEPDIR)/refresh_dsm.Plo ./$(DEPDIR)/sample.Po \
-	./$(DEPDIR)/scanlan.Plo ./$(DEPDIR)/uncompress_mem.Plo
+	./$(DEPDIR)/refresh_dsm.Plo ./$(DEPDIR)/refresh_shm.Plo \
+	./$(DEPDIR)/sample.Po ./$(DEPDIR)/scanlan.Plo \
+	./$(DEPDIR)/uncompress_mem.Plo
 am__mv = mv -f
 COMPILE = $(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) \
 	$(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS)
@@ -328,7 +334,7 @@ top_build_prefix = @top_build_prefix@
 top_builddir = @top_builddir@
 top_srcdir = @top_srcdir@
 lib_LTLIBRARIES = libcdsm.la
-libcdsm_la_SOURCES = scanlan.c logs.c compress_mem.c uncompress_mem.c refresh_dsm.c libcdsm.c
+libcdsm_la_SOURCES = scanlan.c logs.c compress_mem.c uncompress_mem.c connect.c jetons.c refresh_dsm.c refresh_shm.c libcdsm.c
 libcdsm_la_LDFLAGS = -version-info 1:0:0
 libcdsm_la_LIBADD = -lssl -lcrypto -lz
 AM_CPPFLAGS = -I../../include
@@ -466,9 +472,12 @@ distclean-compile:
 	-rm -f *.tab.c
 
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/compress_mem.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/connect.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/jetons.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/libcdsm.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/logs.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/refresh_dsm.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/refresh_shm.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/sample.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/scanlan.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/uncompress_mem.Plo@am__quote@ # am--include-marker
@@ -636,9 +645,12 @@ clean-am: clean-binPROGRAMS clean-generic clean-libLTLIBRARIES \
 
 distclean: distclean-am
 		-rm -f ./$(DEPDIR)/compress_mem.Plo
+	-rm -f ./$(DEPDIR)/connect.Plo
+	-rm -f ./$(DEPDIR)/jetons.Plo
 	-rm -f ./$(DEPDIR)/libcdsm.Plo
 	-rm -f ./$(DEPDIR)/logs.Plo
 	-rm -f ./$(DEPDIR)/refresh_dsm.Plo
+	-rm -f ./$(DEPDIR)/refresh_shm.Plo
 	-rm -f ./$(DEPDIR)/sample.Po
 	-rm -f ./$(DEPDIR)/scanlan.Plo
 	-rm -f ./$(DEPDIR)/uncompress_mem.Plo
@@ -688,9 +700,12 @@ installcheck-am:
 
 maintainer-clean: maintainer-clean-am
 		-rm -f ./$(DEPDIR)/compress_mem.Plo
+	-rm -f ./$(DEPDIR)/connect.Plo
+	-rm -f ./$(DEPDIR)/jetons.Plo
 	-rm -f ./$(DEPDIR)/libcdsm.Plo
 	-rm -f ./$(DEPDIR)/logs.Plo
 	-rm -f ./$(DEPDIR)/refresh_dsm.Plo
+	-rm -f ./$(DEPDIR)/refresh_shm.Plo
 	-rm -f ./$(DEPDIR)/sample.Po
 	-rm -f ./$(DEPDIR)/scanlan.Plo
 	-rm -f ./$(DEPDIR)/uncompress_mem.Plo
