@@ -10,12 +10,16 @@ variables:
   DOCKER_HOST: "tcp://docker:2375"
   # Improve performance with overlays.
   DOCKER_DRIVER: overlay2
+  # profondeur du clone git
+  GIT_DEPTH: 1
 
 build-job:       # This job runs in the build stage, which runs first.
   stage: build
+  before_script:
+    - git config --global http.postBuffer 52428800
   script:
     - echo "Compiling the code..."
-    - pwd
+    - ./autoregenere.sh
     - ls -alrt
     - echo "Compile complete."
   tags:
