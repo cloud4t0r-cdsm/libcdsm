@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
+#include "cdsm_common.h"
 
 // Variable globale pour stocker le jeton
 extern int has_jeton;

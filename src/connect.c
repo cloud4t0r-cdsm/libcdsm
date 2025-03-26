@@ -6,6 +6,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
+#include "cdsm_common.h"
 
 int establish_connection(connection_info_t* , const char* , int );
 

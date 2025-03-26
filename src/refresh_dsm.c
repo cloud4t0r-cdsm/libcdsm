@@ -15,9 +15,10 @@
 #include "cdsm_common.h"
 
 extern int establish_connection(connection_info_t* , const char* , int );
-void send_shm_to_cluter_nodes(void* , size_t ) {
+extern void wait_for_jeton();
+void send_shm_to_cluter_nodes(void* , size_t );
 unsigned long calculate_crc32(const void *, size_t );
-void* update_dsm(void* ); 
+void* update_dsm(void* );
 
 // Fonction pour envoyer les données de la mémoire partagée aux nœuds distants
 void send_shm_to_cluter_nodes(void* data, size_t size) {

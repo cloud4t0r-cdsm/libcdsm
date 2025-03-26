@@ -76,7 +76,7 @@ void* update_shm(void* arg) {
         sem_post(shm_info->shm_sem); // Libérer le sémaphore
 
         // Libération de la mémoire reçue si nécessaire
-        if (do_free_received_data) {
+        if (new_shm_ptr) {
             free(new_shm_ptr);
         }
 

@@ -1,5 +1,7 @@
 /* cdsm_common */
 #include <semaphore.h>
+#include <netinet/in.h>
+#include <arpa/inet.h>
 
 /* modes d ecriture dans les logs, peuvent etre conjuges */
 
@@ -44,10 +46,12 @@ const char * token;
 const char * cidr;
 int port;
 int count;
+char** open_ips;
 #else
 extern int has_jeton;
 extern const char * token;
 extern const char * cidr;
 extern int port;
 extern int count;
+extern char** open_ips;
 #endif
