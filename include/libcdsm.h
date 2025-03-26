@@ -1,6 +1,5 @@
 #include <semaphore.h>
-/* funcs prototypes */
-char **generate_ips(const char *, int, int*);
+
 
 /* defines */
 // Structure pour stocker les informations de la mémoire partagée
@@ -12,3 +11,6 @@ typedef struct {
     int stop_thread;       // Flag pour arrêter le thread
 } cdsm_shm_info_t;
 
+/* funcs prototypes */
+extern cdsm_shm_info_t* cdsm_init(const char * ,const char * ,int ,size_t );
+extern void cdsm_cleanup(cdsm_shm_info_t*, const char * );

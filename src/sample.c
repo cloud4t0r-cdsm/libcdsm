@@ -2,6 +2,8 @@
 #include <stdlib.h>
 #include "libcdsm.h"
 
+extern char** generate_ips(const char *, int, int *);
+
 int main(int argc, char *argv[]) {
     if (argc != 3) {
         printf("Usage: %s <cidr> <port>\n", argv[0]);

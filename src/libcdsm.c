@@ -12,16 +12,19 @@
 #include "cdsm_common.h"
 
 
-void cdsm_cleanup(cdsm_shm_info_t* );
+void cdsm_cleanup(cdsm_shm_info_t*);
 cdsm_shm_info_t* cdsm_init(const char *, const char *, int, size_t ); 
 
 // Fonction pour initialiser la mémoire partagée et démarrer le thread
 cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_port,size_t size) {
-
-  token=cl_token;
-  cidr=cl_network;
-  port=cl_port;
-  count=0;
+    char shm_name[BUFLEN1];
+    char sem_name[BUFLEN1];
+    token=cl_token;
+    cidr=cl_network;
+    port=cl_port;
+    count=0;
+    sprintf(shm_name,"/cdsm_shm_%s",token);
+    sprintf(sem_name,"/cdsm_sem_%s",token);
 
     cdsm_shm_info_t* shm_info = malloc(sizeof(cdsm_shm_info_t));
     if (!shm_info) {
@@ -30,7 +33,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     }
 
     // Création de la mémoire partagée
-    int shm_fd = shm_open("/cdsm_shm", O_RDWR | O_CREAT, 0666);
+    int shm_fd = shm_open(shm_name, O_RDWR | O_CREAT, 0666);
     if (shm_fd == -1) {
         perror("shm_open");
         free(shm_info);
@@ -40,7 +43,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     // Définition de la taille de la mémoire partagée
     if (ftruncate(shm_fd, size) == -1) {
         perror("ftruncate");
-        shm_unlink("/cdsm_shm");
+        shm_unlink(shm_name);
         close(shm_fd);
         free(shm_info);
         return NULL;
@@ -50,7 +53,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     shm_info->shm_ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
     if (shm_info->shm_ptr == MAP_FAILED) {
         perror("mmap");
-        shm_unlink("/cdsm_shm");
+        shm_unlink(shm_name);
         close(shm_fd);
         free(shm_info);
         return NULL;
@@ -64,11 +67,11 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     shm_info->stop_thread = 0;
 
     // Création du sémaphore
-    shm_info->shm_sem = sem_open("/cdsm_sem", O_RDWR | O_CREAT, 0666, 1);
+    shm_info->shm_sem = sem_open(sem_name, O_RDWR | O_CREAT, 0666, 1);
     if (shm_info->shm_sem == SEM_FAILED) {
         perror("sem_open");
         munmap(shm_info->shm_ptr, size);
-        shm_unlink("/cdsm_shm");
+        shm_unlink(shm_name);
         free(shm_info);
         return NULL;
     }
@@ -83,6 +86,11 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
 
 // Fonction pour arrêter le thread et nettoyer les ressources
 void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
+    char shm_name[BUFLEN1];
+    char sem_name[BUFLEN1];
+    sprintf(shm_name,"/cdsm_shm_%s",token);
+    sprintf(sem_name,"/cdsm_sem_%s",token);
+
     if (shm_info) {
         shm_info->stop_thread = 1; // Signaler l'arrêt du thread
         pthread_join(shm_info->shm_thread, NULL); // Attendre la fin du thread
@@ -91,9 +99,9 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
 
         // Nettoyage des ressources
         sem_close(shm_info->shm_sem);
-        sem_unlink("/cdsm_sem");
+        sem_unlink(sem_name);
         munmap(shm_info->shm_ptr, shm_info->shm_size);
-        shm_unlink("/cdsm_shm");
+        shm_unlink(shm_name);
         free(shm_info);
     }
 }
