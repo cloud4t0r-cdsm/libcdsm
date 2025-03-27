@@ -20,15 +20,14 @@ char *message ;
   int fdlock=-1 ;
   time_t timelog;
   struct tm * t;
-  const char * nlock = "/var/lock/libcdsmlog.lck" ;
+  char nlock[256];
   char buff[BUFLEN10];
   char  err_file[BUFLEN2+1];
   char  log_file[BUFLEN2+1];
 
-  //sprintf(log_file,"%s/%s",trf_log_dir,trf_log_file);
-  //sprintf(err_file,"%s/%s",trf_log_dir,trf_err_file);
-  sprintf(log_file,"%s","libcdsmlog.log");
-  sprintf(err_file,"%s","libcdsmlog.err");
+  sprintf(nlock,"/tmp/libcdsmlog_%s.lck",token);
+  sprintf(log_file,"libcdsmlog_%s.log",token);
+  sprintf(err_file,"libcdsmlog_%s.err",token);
 
   umask(0);
 
@@ -51,7 +50,7 @@ char *message ;
 
   timelog = (time_t)time(NULL);
   t = (struct tm *)localtime(&timelog);
-   sprintf(buff,"[INFO][%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+   sprintf(buff,"[INFO][%d][%02u/%02u/%04u %02u:%02u:%02u] %s",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
 
 if ( mode & LOG_INFO ) {
    if ((fpi = fopen(log_file, "a")) == NULL) {
@@ -65,29 +64,11 @@ if ( mode & LOG_INFO ) {
 
 if (( mode & LOG_WARN )||( mode & LOG_ERR )) {
    if ( mode & LOG_ERR ){
-      sprintf(buff,"[ERROR][%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+      sprintf(buff,"[ERROR][%d][%02u/%02u/%04u %02u:%02u:%02u] %s",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
       /*QueueMail(buff,LOG_ERR);*/
       }
    else{
-      sprintf(buff,"[WARN][%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
-      /*QueueMail(buff,LOG_WARN);*/
-      }
-
-   if ((fpe = fopen(err_file, "a")) == NULL) {
-      fprintf(stderr, "**** Impossible d ouvrir le fichier err: '%s': errno[%d]\n",err_file,errno);
-      perror("fprintf_err_file");
-      goto theend ;
-      }
-   fprintf(fpe,"%s",buff);
-   fflush(fpe);
-   }
-if (( mode & LOG_WARN )||( mode & LOG_ERR )) {
-   if ( mode & LOG_ERR ){
-      sprintf(buff,"[ERROR][%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
-      /*QueueMail(buff,LOG_ERR);*/
-      }
-   else{
-      sprintf(buff,"[WARN][%d][%02u/%02u/%04u %02u:%02u:%02u] %s\n",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+      sprintf(buff,"[WARN][%d][%02u/%02u/%04u %02u:%02u:%02u] %s",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
       /*QueueMail(buff,LOG_WARN);*/
       }
 
@@ -101,12 +82,12 @@ if (( mode & LOG_WARN )||( mode & LOG_ERR )) {
    }
 
 if ( mode & LOG_STD ) {
-   fprintf(stdout,"%s",buff);
+   fprintf(stdout,"%s\n",buff);
    fflush(stdout);
    }
 
 if ( mode & LOG_STR ) {
-   fprintf(stderr,"%s",buff);
+   fprintf(stderr,"%s\n",buff);
    fflush(stderr);
    }
 

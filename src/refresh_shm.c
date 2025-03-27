@@ -15,42 +15,109 @@
 
 
 extern int establish_connection(connection_info_t* , const char* , int );
+extern char *find_local_ip_in_network_cidr(const char *);
 void* receive_shm_from_cluter_nodes(size_t );
 void* update_shm(void* ); 
 
 
 // Fonction pour recevoir des données de la mémoire partagée distante
 void* receive_shm_from_cluter_nodes(size_t size) {
-    connection_info_t conn_info;
-    const char* ip = "127.0.0.1"; // Adresse IP du serveur (à remplacer)
-    int port = 8080; // Port du serveur (à remplacer)
+    int server_fd, client_fd;
+    struct sockaddr_in address;
+    int opt = 1;
+    void* data = NULL;
+    char* local_ip = find_local_ip_in_network_cidr(cidr); // Récupération de l'IP
 
-    // Établissement de la connexion
-    if (establish_connection(&conn_info, ip, port) != 0) {
+    if (!local_ip) {
+        fprintf(stderr, "Aucune IP trouvée pour le CIDR\n");
         return NULL;
     }
+
+    // Création du socket
+    if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == -1) {
+        perror("socket failed");
+        free(local_ip);
+        return NULL;
+    }
+
+    // Configuration de l'adresse
+    address.sin_family = AF_INET;
+    address.sin_port = htons(port);
+    
+    // Conversion de l'IP locale en format réseau
+    if (inet_pton(AF_INET, local_ip, &address.sin_addr) != 1) {
+        perror("inet_pton");
+        free(local_ip);
+        close(server_fd);
+        return NULL;
+    }
+
+    // Options du socket
+    if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt))) {
+        perror("setsockopt");
+        free(local_ip);
+        close(server_fd);
+        return NULL;
+    }
+
+    // Bind spécifique à l'interface
+    if (bind(server_fd, (struct sockaddr*)&address, sizeof(address)) < 0) {
+        perror("bind failed");
+        free(local_ip);
+        close(server_fd);
+        return NULL;
+    }
+
+    free(local_ip); // Libération de la mémoire
+
+    // Mise en écoute des connexions entrantes
+    if (listen(server_fd, 5) < 0) {
+        perror("listen");
+        close(server_fd);
+        return NULL;
+    }
+
+    printf("En attente de connexions sur le port %d...\n", port);
+
+    // Acceptation d'une connexion entrante
+    socklen_t addrlen = sizeof(address);
+    if ((client_fd = accept(server_fd, (struct sockaddr*)&address, &addrlen)) < 0) {
+        perror("accept");
+        close(server_fd);
+        return NULL;
+    }
+
+    printf("Connexion acceptée depuis un client.\n");
 
     // Allocation de mémoire pour stocker les données reçues
-    void* data = malloc(size);
-    if (!data) {
-        close(conn_info.sockfd);
+    if ((data = malloc(size)) == NULL) {
+        perror("malloc failed");
+        close(client_fd);
+        close(server_fd);
         return NULL;
     }
 
-    // Réception des données
-    ssize_t bytes_received = recv(conn_info.sockfd, data, size, 0);
-    if (bytes_received != size) {
-        // Gérer l'erreur si la réception est incomplète ou échoue
-        perror("recv");
-        free(data);
-        close(conn_info.sockfd);
-        return NULL;
+    // Réception des données depuis le client
+    ssize_t total_received = 0;
+    while (total_received < size) {
+        ssize_t received = recv(client_fd, data + total_received, size - total_received, 0);
+        if (received <= 0) {  // Erreur ou fin de connexion
+            perror("recv");
+            free(data);
+            data = NULL;
+            break;
+        }
+        total_received += received;
     }
 
-    // Fermeture de la connexion
-    close(conn_info.sockfd);
+    printf("Données reçues (%ld octets).\n", total_received);
 
-    return data;
+    // Fermeture des sockets
+    close(client_fd);
+    close(server_fd);
+    if (!total_received) { free(data); data=NULL; }
+
+    return data;  // Retourne les données reçues au thread appelant
 }
 
 
@@ -65,8 +132,7 @@ void* update_shm(void* arg) {
         new_shm_ptr = receive_shm_from_cluter_nodes(shm_info->shm_size);
 
         if (new_shm_ptr == NULL) {
-            // Gérer l'erreur si la réception échoue
-            perror("receive_shm_from_cluter_nodes");
+            // pas de données juste un test socket cluster ...
             continue;
         }
 

@@ -5,6 +5,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <ifaddrs.h>
 #include <errno.h>
 #include <pthread.h>
 #include "cdsm_common.h"
@@ -16,12 +17,73 @@ char aux[1024];
 void* scan_port(void* );
 void* update_ips(void*); 
 char** generate_ips(const char *, int , int* ); 
+char *find_local_ip_in_network_cidr(const char *);
 
 // Structure pour passer les arguments aux threads
 typedef struct {
     char ip[16];
     int port;
 } scan_arg;
+
+char *find_local_ip_in_network_cidr(const char *lan_cidr)
+{
+    struct ifaddrs *interfaces, *iface;
+    char *ip_trouvee = NULL;
+    char copie_cidr[64];
+    struct in_addr reseau_cidr;
+    uint32_t masque_reseau;
+
+    // Copie et découpage du CIDR
+    strncpy(copie_cidr, lan_cidr, sizeof(copie_cidr)-1);
+    char *barre = strchr(copie_cidr, '/');
+    if (!barre) {
+	Log(LOG_ERR,"Format CIDR invalide");
+        return NULL;
+    }
+    *barre = '\0';
+    int prefixe = atoi(barre + 1);
+
+    // Conversion adresse réseau
+    if (inet_pton(AF_INET, copie_cidr, &reseau_cidr) != 1) {
+	Log(LOG_ERR,"Format NETWORK invalide");
+        return NULL;
+    }
+
+    // Calcul du masque réseau
+    if (prefixe < 0 || prefixe > 32) {
+	Log(LOG_ERR,"Préfixe CIDR invalide");
+        return NULL;
+    }
+    uint32_t masque_host = prefixe ? (0xFFFFFFFF << (32 - prefixe)) : 0;
+    masque_reseau = htonl(masque_host);
+    
+    // Calcul partie réseau CIDR
+    uint32_t partie_reseau = reseau_cidr.s_addr & masque_reseau;
+
+    // Parcours des interfaces
+    if (getifaddrs(&interfaces) == -1) {
+        perror("Erreur getifaddrs");
+	Log(LOG_ERR,"Erreur recuperation des interfaces réseau");
+        return NULL;
+    }
+
+    for (iface = interfaces; iface; iface = iface->ifa_next) {
+        if (!iface->ifa_addr || iface->ifa_addr->sa_family != AF_INET)
+            continue;
+
+        struct sockaddr_in *adresse = (struct sockaddr_in*)iface->ifa_addr;
+        uint32_t partie_interface = adresse->sin_addr.s_addr & masque_reseau;
+
+        if (partie_interface == partie_reseau) {
+            ip_trouvee = strdup(inet_ntoa(adresse->sin_addr));
+            break;
+        }
+    }
+
+    freeifaddrs(interfaces);
+    return ip_trouvee;
+}
+
 
 void* scan_port(void* arg) {
     scan_arg* sarg = (scan_arg*)arg;
@@ -66,10 +128,10 @@ void* scan_port(void* arg) {
     }
 }
 
-char** generate_ips(const char *cidr, int port, int* count) {
+char** generate_ips(const char *net_cidr, int port, int* count) {
     char ip[16];
     char mask[4];
-    sscanf(cidr, "%[^/]/%s", ip, mask);
+    sscanf(net_cidr, "%[^/]/%s", ip, mask);
 
     int first_byte, second_byte, third_byte, fourth_byte;
     int cidr_mask = atoi(mask);
@@ -148,22 +210,23 @@ char** generate_ips(const char *cidr, int port, int* count) {
 }
 
 void* update_ips(void* arg) {
-    while (1) {
+    cdsm_shm_info_t* shm_info = (cdsm_shm_info_t*) arg;
+    while (! shm_info->stop_thread) {
         char** new_ips = generate_ips(cidr, port, &count);
         if (new_ips) {
             // Libération de l'ancienne liste
-            for (int i = 0; i < count; ++i) {
-                free(open_ips[i]);
-            }
-            free(open_ips);
-
+            if (open_ips){
+               for (int i = 0; i < count; ++i) free(open_ips[i]);
+               free(open_ips);
+	    }
             // Mise à jour des variables globales
             open_ips = new_ips;
             printf("Liste des IPs mise à jour.\n");
         }
 
         // Pause avant la prochaine mise à jour
-        sleep(60); // Mise à jour toutes les minutes
+        unsigned int pause=60;// Mise à jour toutes les minutes	
+        while (! shm_info->stop_thread && --pause ) sleep(1); 
     }
 }
 

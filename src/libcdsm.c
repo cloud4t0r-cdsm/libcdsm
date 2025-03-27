@@ -23,6 +23,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     cidr=cl_network;
     port=cl_port;
     count=0;
+    open_ips=NULL;
     sprintf(shm_name,"/cdsm_shm_%s",token);
     sprintf(sem_name,"/cdsm_sem_%s",token);
 
@@ -77,8 +78,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     }
 
     // Démarrage du thread
-    pthread_create(&shm_info->shm_thread, NULL, update_dsm, shm_info);
-    pthread_create(&shm_info->shm_thread2, NULL, update_shm, shm_info);
+/*    pthread_create(&shm_info->shm_thread, NULL, update_dsm, shm_info); */
+    pthread_create(&shm_info->shm_thread2, NULL, update_shm, shm_info); 
     pthread_create(&shm_info->shm_thread3, NULL, update_ips, shm_info);
 
     return shm_info;
@@ -93,8 +94,8 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
 
     if (shm_info) {
         shm_info->stop_thread = 1; // Signaler l'arrêt du thread
-        pthread_join(shm_info->shm_thread, NULL); // Attendre la fin du thread
-        pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2
+/*      pthread_join(shm_info->shm_thread, NULL);  // Attendre la fin du thread 1 */
+        pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2 
         pthread_join(shm_info->shm_thread3, NULL); // Attendre la fin du thread 3
 
         // Nettoyage des ressources
@@ -102,8 +103,12 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
         sem_unlink(sem_name);
         munmap(shm_info->shm_ptr, shm_info->shm_size);
         shm_unlink(shm_name);
-        free(shm_info);
-    }
+        free(shm_info); // Libérer le tableau des ips du cluster
+        }
+    if (open_ips){ 
+       for (int i = 0; i < count; ++i) free(open_ips[i]);
+       free(open_ips);
+       }
 }
 
 /*int main() {
