@@ -13,7 +13,7 @@
 #include <arpa/inet.h>
 #include "cdsm_common.h"
 
-
+extern void Log(unsigned short int mode,char *message);
 extern int establish_connection(connection_info_t* , const char* , int );
 extern char *find_local_ip_in_network_cidr(const char *);
 void* receive_shm_from_cluter_nodes(cdsm_shm_info_t *); 
@@ -93,15 +93,16 @@ void* receive_shm_from_cluter_nodes(cdsm_shm_info_t *shm_info) {
     tv.tv_sec = 0;  // Vérification chaque demi-seconde
     tv.tv_usec = 500000;
 
-    // Allocation de mémoire pour stocker les données reçues
-    if ((data = malloc(size)) == NULL) {
-        perror("malloc failed");
-        close(client_fd);
-        close(server_fd);
-        return NULL;
-    }
-
      while (!shm_info->stop_thread) { // Accès sécurisé à la variable
+        // Allocation de mémoire pour stocker les données reçues
+        if ((data = malloc(size)) == NULL) {
+           perror("malloc failed");
+           close(client_fd);
+           close(server_fd);
+           return NULL;
+           }
+
+	Log(LOG_STD,"Select sur la connexion");
         int sel = select(server_fd + 1, &read_fds, NULL, NULL, &tv);
         if (sel < 0) {
             perror("select");
@@ -111,6 +112,7 @@ void* receive_shm_from_cluter_nodes(cdsm_shm_info_t *shm_info) {
         }
 
         // Acceptation de la connexion
+	Log(LOG_STD,"Acceptation de la connexion");
         socklen_t addrlen = sizeof(address);
         client_fd = accept(server_fd, (struct sockaddr*)&address, &addrlen);
         if (client_fd < 0) {
@@ -118,6 +120,8 @@ void* receive_shm_from_cluter_nodes(cdsm_shm_info_t *shm_info) {
             continue;
         }
 
+	Log(LOG_STD,"Reception...");
+	
         // Réception des données depuis le client
         while (total_received < size) {
             ssize_t received = recv(client_fd, data + total_received, size - total_received, 0);
@@ -130,18 +134,14 @@ void* receive_shm_from_cluter_nodes(cdsm_shm_info_t *shm_info) {
             total_received += received;
         }
 	close(client_fd);
-	if (data && total_received == size) {
-            break; 
-        } else if (data) {
-            free(data);
-            data = NULL;
-        }
+	if (data && total_received == size) break; 
     }
 
     if (!total_received) {if (data) { free(data); data = NULL;}}
     else
        printf("Données reçues (%ld octets).\n", total_received);
 
+	Log(LOG_STD,"Sortie receive_shm_from_cluter_nodes ");
     // Fermeture des sockets
     close(server_fd);
     return data;  // Retourne les données reçues au thread appelant

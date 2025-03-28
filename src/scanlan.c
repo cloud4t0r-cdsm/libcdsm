@@ -10,8 +10,6 @@
 #include <pthread.h>
 #include "cdsm_common.h"
 
-#define LIBCDSM 
-
 extern void Log(unsigned short int mode,char *message);
 char aux[1024];
 void* scan_port(void* );
