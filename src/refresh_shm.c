@@ -16,17 +16,21 @@
 
 extern int establish_connection(connection_info_t* , const char* , int );
 extern char *find_local_ip_in_network_cidr(const char *);
-void* receive_shm_from_cluter_nodes(size_t );
+void* receive_shm_from_cluter_nodes(cdsm_shm_info_t *); 
 void* update_shm(void* ); 
 
 
 // Fonction pour recevoir des données de la mémoire partagée distante
-void* receive_shm_from_cluter_nodes(size_t size) {
+void* receive_shm_from_cluter_nodes(cdsm_shm_info_t *shm_info) {
+    size_t size = shm_info->shm_size;
     int server_fd, client_fd;
     struct sockaddr_in address;
     int opt = 1;
     void* data = NULL;
+    fd_set read_fds;
+    struct timeval tv;
     char* local_ip = find_local_ip_in_network_cidr(cidr); // Récupération de l'IP
+    ssize_t total_received = 0;
 
     if (!local_ip) {
         fprintf(stderr, "Aucune IP trouvée pour le CIDR\n");
@@ -78,16 +82,16 @@ void* receive_shm_from_cluter_nodes(size_t size) {
     }
 
     printf("En attente de connexions sur le port %d...\n", port);
+   
+   // Configuration du socket en non-bloquant
+    int flags = fcntl(server_fd, F_GETFL, 0);
+    fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
 
-    // Acceptation d'une connexion entrante
-    socklen_t addrlen = sizeof(address);
-    if ((client_fd = accept(server_fd, (struct sockaddr*)&address, &addrlen)) < 0) {
-        perror("accept");
-        close(server_fd);
-        return NULL;
-    }
-
-    printf("Connexion acceptée depuis un client.\n");
+    // Attente avec timeout
+    FD_ZERO(&read_fds);
+    FD_SET(server_fd, &read_fds);
+    tv.tv_sec = 0;  // Vérification chaque demi-seconde
+    tv.tv_usec = 500000;
 
     // Allocation de mémoire pour stocker les données reçues
     if ((data = malloc(size)) == NULL) {
@@ -97,26 +101,49 @@ void* receive_shm_from_cluter_nodes(size_t size) {
         return NULL;
     }
 
-    // Réception des données depuis le client
-    ssize_t total_received = 0;
-    while (total_received < size) {
-        ssize_t received = recv(client_fd, data + total_received, size - total_received, 0);
-        if (received <= 0) {  // Erreur ou fin de connexion
-            perror("recv");
+     while (!shm_info->stop_thread) { // Accès sécurisé à la variable
+        int sel = select(server_fd + 1, &read_fds, NULL, NULL, &tv);
+        if (sel < 0) {
+            perror("select");
+            break;
+        } else if (sel == 0) { // Timeout
+            continue;
+        }
+
+        // Acceptation de la connexion
+        socklen_t addrlen = sizeof(address);
+        client_fd = accept(server_fd, (struct sockaddr*)&address, &addrlen);
+        if (client_fd < 0) {
+            if (errno != EWOULDBLOCK) perror("accept");
+            continue;
+        }
+
+        // Réception des données depuis le client
+        while (total_received < size) {
+            ssize_t received = recv(client_fd, data + total_received, size - total_received, 0);
+            if (received <= 0) {  // Erreur ou fin de connexion
+                perror("recv");
+                free(data);
+                data = NULL;
+                break;
+            }
+            total_received += received;
+        }
+	close(client_fd);
+	if (data && total_received == size) {
+            break; 
+        } else if (data) {
             free(data);
             data = NULL;
-            break;
         }
-        total_received += received;
     }
 
-    printf("Données reçues (%ld octets).\n", total_received);
+    if (!total_received) {if (data) { free(data); data = NULL;}}
+    else
+       printf("Données reçues (%ld octets).\n", total_received);
 
     // Fermeture des sockets
-    close(client_fd);
     close(server_fd);
-    if (!total_received) { free(data); data=NULL; }
-
     return data;  // Retourne les données reçues au thread appelant
 }
 
@@ -124,31 +151,28 @@ void* receive_shm_from_cluter_nodes(size_t size) {
 // Fonction exécutée par le thread pour mettre à jour la mémoire partagée sur les noeuds distants
 
 void* update_shm(void* arg) {
-    cdsm_shm_info_t* shm_info = (cdsm_shm_info_t*) arg;
-    void* new_shm_ptr = NULL; // Pointeur vers la mémoire partagée reçue
-
-    while (!shm_info->stop_thread) {
-        // Réception des données de la mémoire partagée distante
-        new_shm_ptr = receive_shm_from_cluter_nodes(shm_info->shm_size);
-
-        if (new_shm_ptr == NULL) {
-            // pas de données juste un test socket cluster ...
-            continue;
+    cdsm_shm_info_t* shm_info = (cdsm_shm_info_t*)arg;
+    
+    while (1) {
+        // Vérification atomique de la condition de sortie
+        pthread_mutex_lock(&shm_info->lock);
+        if (shm_info->stop_thread) {
+            pthread_mutex_unlock(&shm_info->lock);
+            break;
         }
+        pthread_mutex_unlock(&shm_info->lock);
 
+        // Réception des données de la mémoire partagée distante
+        void* new_shm_ptr = receive_shm_from_cluter_nodes(shm_info);
+        
         // Mise à jour de la mémoire partagée locale
-        sem_wait(shm_info->shm_sem); // Attendre le sémaphore
-        memcpy(shm_info->shm_ptr, new_shm_ptr, shm_info->shm_size);
-        sem_post(shm_info->shm_sem); // Libérer le sémaphore
-
-        // Libération de la mémoire reçue si nécessaire
         if (new_shm_ptr) {
+            sem_wait(shm_info->shm_sem);
+            memcpy(shm_info->shm_ptr, new_shm_ptr, shm_info->shm_size);
+            sem_post(shm_info->shm_sem);
             free(new_shm_ptr);
         }
-
     }
-
     return NULL;
 }
-
 

@@ -6,5 +6,6 @@ typedef struct {
     pthread_t shm_thread;  // Thread pour les mises à jour dsm
     pthread_t shm_thread2;  // Thread pour les mises à jour shm
     pthread_t shm_thread3;  // Thread pour les mises à jour des ips des noeuds du cluster
-    int stop_thread;       // Flag pour arrêter le thread
+    pthread_mutex_t lock;
+    volatile int stop_thread;       // Flag pour arrêter le thread
 } cdsm_shm_info_t;

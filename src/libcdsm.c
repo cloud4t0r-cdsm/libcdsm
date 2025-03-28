@@ -93,6 +93,10 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     sprintf(sem_name,"/cdsm_sem_%s",token);
 
     if (shm_info) {
+        pthread_mutex_lock(&shm_info->lock);
+        shm_info->stop_thread = 1; // Signaler l'arrêt des threads
+        pthread_mutex_unlock(&shm_info->lock);
+
         shm_info->stop_thread = 1; // Signaler l'arrêt du thread
 /*      pthread_join(shm_info->shm_thread, NULL);  // Attendre la fin du thread 1 */
         pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2 
