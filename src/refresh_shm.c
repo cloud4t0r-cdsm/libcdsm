@@ -83,17 +83,17 @@ void* receive_shm_from_cluter_nodes(cdsm_shm_info_t *shm_info) {
 
     printf("En attente de connexions sur le port %d...\n", port);
    
-   // Configuration du socket en non-bloquant
-    int flags = fcntl(server_fd, F_GETFL, 0);
-    fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
-
-    // Attente avec timeout
-    FD_ZERO(&read_fds);
-    FD_SET(server_fd, &read_fds);
-    tv.tv_sec = 0;  // Vérification chaque demi-seconde
-    tv.tv_usec = 500000;
-
      while (!shm_info->stop_thread) { // Accès sécurisé à la variable
+           // Configuration du socket en non-bloquant
+           int flags = fcntl(server_fd, F_GETFL, 0);
+           fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
+
+           // Attente avec timeout
+           FD_ZERO(&read_fds);
+           FD_SET(server_fd, &read_fds);
+           tv.tv_sec = 10;  // Vérification chaque demi-seconde
+           tv.tv_usec = 0;
+
         // Allocation de mémoire pour stocker les données reçues
         if ((data = malloc(size)) == NULL) {
            perror("malloc failed");
