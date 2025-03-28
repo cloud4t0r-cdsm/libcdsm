@@ -211,12 +211,13 @@ char** generate_ips(const char *net_cidr, int port, int* count) {
 
 void* update_ips(void* arg) {
     cdsm_shm_info_t* shm_info = (cdsm_shm_info_t*) arg;
+    unsigned int old_count=count;
     while (! shm_info->stop_thread) {
         char** new_ips = generate_ips(cidr, port, &count);
         if (new_ips) {
             // Libération de l'ancienne liste
             if (open_ips){
-               for (int i = 0; i < count; ++i) free(open_ips[i]);
+               for (int i = 0; i < old_count; ++i) free(open_ips[i]);
                free(open_ips);
 	    }
             // Mise à jour des variables globales
@@ -225,7 +226,7 @@ void* update_ips(void* arg) {
         }
 
         // Pause avant la prochaine mise à jour
-        unsigned int pause=60;// Mise à jour toutes les minutes	
+        unsigned int pause=20;// Mise à jour toutes les 20 secondes	
         while (! shm_info->stop_thread && --pause ) sleep(1); 
     }
 }
