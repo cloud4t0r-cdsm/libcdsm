@@ -23,7 +23,7 @@ build-job:       # This job runs in the build stage, which runs first.
     - ls -alrt
     - echo "Compile complete."
   tags:
-    - docker
+    - ssh
   rules:
     - if: $CI_COMMIT_BRANCH == "main"
       when: manual
