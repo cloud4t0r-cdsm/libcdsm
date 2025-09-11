@@ -4,12 +4,12 @@ stages:          # List of stages for jobs, and their order of execution
 #  - deploy
 
 variables:
-  DOCKER_TLS_CERTDIR: "" #https://gitlab.com/gitlab-org/gitlab-runner/issues/4501
+  #DOCKER_TLS_CERTDIR: "" #https://gitlab.com/gitlab-org/gitlab-runner/issues/4501
   DOCKER_CMD: docker
   # Instruct Testcontainers to use the daemon of DinD.
-  DOCKER_HOST: "tcp://docker:2375"
+  #DOCKER_HOST: "tcp://docker:2375"
   # Improve performance with overlays.
-  DOCKER_DRIVER: overlay2
+  #DOCKER_DRIVER: overlay2
   # profondeur du clone git
   GIT_DEPTH: 1
 
