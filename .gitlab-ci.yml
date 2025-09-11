@@ -7,7 +7,7 @@ variables:
   #DOCKER_TLS_CERTDIR: "" #https://gitlab.com/gitlab-org/gitlab-runner/issues/4501
   DOCKER_CMD: docker
   DOCKER_TLS_VERIFY: 1
-  DOCKER_CERT_PATH: /etc/docker/certs
+  DOCKER_CERT_PATH: /etc/gitlab-runner/certs
   DOCKER_HOST: tcp://192.168.0.183:2376
   # Instruct Testcontainers to use the daemon of DinD.
   #DOCKER_HOST: "tcp://docker:2375"
