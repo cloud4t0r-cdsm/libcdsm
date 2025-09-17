@@ -17,6 +17,7 @@
 
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void wait_for_jeton();
+extern void release_jeton();
 void send_shm_to_cluter_nodes(void* , size_t );
 unsigned long calculate_crc32(const void *, size_t );
 void* update_dsm(void* );
@@ -70,8 +71,10 @@ void* update_dsm(void* arg) {
 
             if (!cdsm_global_stop) {
                 wait_for_jeton();
-                if (!cdsm_global_stop)
+                if (!cdsm_global_stop) {
                     send_shm_to_cluter_nodes(shm_info->shm_ptr, shm_info->shm_size);
+                    release_jeton();
+                }
             }
             previous_crc = current_crc;
         }
