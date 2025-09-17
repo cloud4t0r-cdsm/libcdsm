@@ -66,6 +66,7 @@ void* update_dsm(void* arg) {
     while (!shm_info->stop_thread) {
         sem_wait(shm_info->shm_sem); // Attendre le sémaphore pour accéder à la SHM
         unsigned long current_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
+	if (!previous_crc) previous_crc=current_crc;
         sem_post(shm_info->shm_sem); // Libérer le sémaphore
 
         // Comparaison avec le checksum précédent
