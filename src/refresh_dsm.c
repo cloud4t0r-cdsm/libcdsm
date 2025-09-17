@@ -15,28 +15,42 @@
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
 
+extern volatile int cdsm_global_stop; /* drapeau d'arrêt défini ailleurs */
+
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void wait_for_jeton();
 extern void release_jeton();
-void send_shm_to_cluter_nodes(void* , size_t );
+static void broadcast_shm_to_cluster(void* data, size_t size);
 unsigned long calculate_crc32(const void *, size_t );
 void* update_dsm(void* );
 
-// Fonction pour envoyer les données de la mémoire partagée aux nœuds distants
-void send_shm_to_cluter_nodes(void* data, size_t size) {
-    // Pour l'instant envoi à 127.0.0.1:port (TODO: itérer sur open_ips)
-    connection_info_t conn_info;
-    const char* ip = "127.0.0.1"; // Placeholder futur: chaque IP du cluster sauf soi
-    int target_port = port; // Réutilisation du port réception pour simplifier
-    if (establish_connection(&conn_info, ip, target_port) != 0) {
+// Nouvelle fonction : diffusion à tous les noeuds connus sauf soi
+static void broadcast_shm_to_cluster(void* data, size_t size) {
+    if (!open_ips || count == 0) {
+        printf("[broadcast] Aucun noeud découvert -> diffusion ignorée.\n");
         return;
     }
-    if (cdsm_send_block(conn_info.sockfd, data, size) != 0) {
-        perror("cdsm_send_block");
-    } else {
-        printf("Bloc mémoire envoyé (%zu octets).\n", size);
+    char *local = find_local_ip_in_network_cidr(cidr);
+    int success = 0, attempts = 0;
+    for (int i=0; i<count; ++i) {
+        const char *ip = open_ips[i];
+        if (local && strcmp(local, ip)==0) continue; // ne pas s'auto-envoyer
+        attempts++;
+        connection_info_t conn_info;
+        if (establish_connection(&conn_info, ip, port) != 0) {
+            fprintf(stderr, "[broadcast] Connexion échouée vers %s\n", ip);
+            continue;
+        }
+        if (cdsm_send_block(conn_info.sockfd, data, size) == 0) {
+            printf("[broadcast] SHM envoyée à %s (%zu octets)\n", ip, size);
+            success++;
+        } else {
+            perror("cdsm_send_block");
+        }
+        close(conn_info.sockfd);
     }
-    close(conn_info.sockfd);
+    if (local) free(local);
+    printf("[broadcast] Terminé: %d/%d succès.\n", success, attempts);
 }
 
 // Fonction pour calculer le checksum CRC32
@@ -72,7 +86,7 @@ void* update_dsm(void* arg) {
             if (!cdsm_global_stop) {
                 wait_for_jeton();
                 if (!cdsm_global_stop) {
-                    send_shm_to_cluter_nodes(shm_info->shm_ptr, shm_info->shm_size);
+                    broadcast_shm_to_cluster(shm_info->shm_ptr, shm_info->shm_size);
                     release_jeton();
                 }
             }
