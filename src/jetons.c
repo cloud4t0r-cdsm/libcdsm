@@ -30,38 +30,58 @@ static int find_local_index() {
 }
 
 // Fonction pour attendre la réception du jeton
-void wait_for_jeton() {
-    // Si aucun pair découvert ou un seul (nous-mêmes), on possède le jeton immédiatement
+static int elect_initial_token_holder() {
     if (!open_ips || count <= 1) {
         has_jeton = 1;
         printf("[jeton] Aucun/unique noeud détecté (count=%d) -> possession immédiate du jeton\n", count);
+        return 1;
+    }
+    char *local = find_local_ip_in_network_cidr(cidr);
+    if (!local) return 0;
+    const char *min_ip = open_ips[0];
+    for (int i=1;i<count;i++) if (strcmp(open_ips[i], min_ip) < 0) min_ip = open_ips[i];
+    if (strcmp(local, min_ip)==0) {
+        if (!has_jeton) {
+            has_jeton = 1;
+            printf("[jeton] Élu détenteur initial (IP minimale %s)\n", local);
+        }
+        free(local);
+        return 1; // détient le jeton
+    }
+    free(local);
+    return 0; // doit attendre
+}
+
+static void wait_on_listener_for_token() {
+    if (has_jeton) {
+        printf("[jeton] Possession déjà acquise sans écoute -> skip wait\n");
         return;
     }
-    int sockfd = -1, new_socket;
-    struct sockaddr_in server_addr, client_addr;
-    socklen_t client_len = sizeof(client_addr);
-    char buffer[1];
-    has_jeton = 0;
-    sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd == -1) { perror("socket"); return; }
     int opt=1; setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_addr.s_addr = INADDR_ANY;
-    server_addr.sin_port = htons(8081);
+    struct sockaddr_in server_addr, client_addr; socklen_t client_len = sizeof(client_addr);
+    server_addr.sin_family = AF_INET; server_addr.sin_addr.s_addr = INADDR_ANY; server_addr.sin_port = htons(8081);
     if (bind(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) < 0) { perror("bind"); close(sockfd); return; }
     if (listen(sockfd, 16) < 0) { perror("listen"); close(sockfd); return; }
     printf("En attente de réception du jeton...\n");
+    char buffer[1];
     while (!has_jeton && !cdsm_global_stop) {
         fd_set rfds; FD_ZERO(&rfds); FD_SET(sockfd, &rfds);
         struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0;
         int sel = select(sockfd+1, &rfds, NULL, NULL, &tv);
-        if (sel <= 0) continue; // timeout ou interruption
-        new_socket = accept(sockfd, (struct sockaddr*) &client_addr, &client_len);
+        if (sel <= 0) continue;
+        int new_socket = accept(sockfd, (struct sockaddr*) &client_addr, &client_len);
         if (new_socket < 0) { if (errno==EINTR) continue; perror("accept"); continue; }
         if (read(new_socket, buffer, 1) > 0 && buffer[0]=='1') { has_jeton = 1; printf("Jeton reçu !\n"); }
         close(new_socket);
     }
     close(sockfd);
+}
+
+void wait_for_jeton() {
+    if (elect_initial_token_holder()) return;
+    wait_on_listener_for_token();
 }
 
 // Fonction pour envoyer le jeton au prochain nœud de l'anneau
@@ -75,6 +95,7 @@ void release_jeton() {
     }
     int next = (my_index + 1) % count;
     if (next == my_index) { has_jeton = 1; return; }
+    printf("[jeton] Préparation envoi jeton: local_index=%d next_index=%d total=%d\n", my_index, next, count);
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd == -1) { perror("socket"); return; }
     struct sockaddr_in server_addr; memset(&server_addr,0,sizeof(server_addr));
