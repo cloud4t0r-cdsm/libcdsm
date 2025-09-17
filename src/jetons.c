@@ -31,6 +31,12 @@ static int find_local_index() {
 
 // Fonction pour attendre la réception du jeton
 void wait_for_jeton() {
+    // Si aucun pair découvert ou un seul (nous-mêmes), on possède le jeton immédiatement
+    if (!open_ips || count <= 1) {
+        has_jeton = 1;
+        printf("[jeton] Aucun/unique noeud détecté (count=%d) -> possession immédiate du jeton\n", count);
+        return;
+    }
     int sockfd = -1, new_socket;
     struct sockaddr_in server_addr, client_addr;
     socklen_t client_len = sizeof(client_addr);
@@ -60,7 +66,7 @@ void wait_for_jeton() {
 
 // Fonction pour envoyer le jeton au prochain nœud de l'anneau
 void release_jeton() {
-    if (!open_ips || count == 0) { has_jeton = 1; return; }
+    if (!open_ips || count <= 1) { has_jeton = 1; return; }
     int my_index = find_local_index();
     if (my_index < 0) { fprintf(stderr, "[jeton] Impossible de déterminer l'index local\n"); return; }
     if (count == 1) { /* single node cluster */
