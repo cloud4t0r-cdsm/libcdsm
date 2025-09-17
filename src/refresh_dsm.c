@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <zlib.h> // Pour le calcul du CRC32
 #include "cdsm_common.h"
+#include "cdsm_proto.h"
 
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void wait_for_jeton();
@@ -22,34 +23,18 @@ void* update_dsm(void* );
 
 // Fonction pour envoyer les données de la mémoire partagée aux nœuds distants
 void send_shm_to_cluter_nodes(void* data, size_t size) {
+    // Pour l'instant envoi à 127.0.0.1:port (TODO: itérer sur open_ips)
     connection_info_t conn_info;
-    const char* ip = "127.0.0.1"; // Adresse IP du serveur (à remplacer)
-    int port = 8080; // Port du serveur (à remplacer)
-
-    // Établissement de la connexion
-    if (establish_connection(&conn_info, ip, port) != 0) {
+    const char* ip = "127.0.0.1"; // Placeholder futur: chaque IP du cluster sauf soi
+    int target_port = port; // Réutilisation du port réception pour simplifier
+    if (establish_connection(&conn_info, ip, target_port) != 0) {
         return;
     }
-
-    // Envoi des données
-    ssize_t bytes_sent = 0;
-    while (bytes_sent < size) {
-        ssize_t chunk_size = send(conn_info.sockfd, (char*) data + bytes_sent, size - bytes_sent, 0);
-        if (chunk_size == -1) {
-            // Gérer l'erreur si l'envoi échoue
-            perror("send");
-            break;
-        }
-        bytes_sent += chunk_size;
-    }
-
-    if (bytes_sent != size) {
-        printf("Erreur : Envoi incomplet. %zu octets envoyés sur %zu.\n", bytes_sent, size);
+    if (cdsm_send_block(conn_info.sockfd, data, size) != 0) {
+        perror("cdsm_send_block");
     } else {
-        printf("Envoi réussi.\n");
+        printf("Bloc mémoire envoyé (%zu octets).\n", size);
     }
-
-    // Fermeture de la connexion
     close(conn_info.sockfd);
 }
 
@@ -74,14 +59,20 @@ void* update_dsm(void* arg) {
             // Affichage des données (à adapter si nécessaire)
             if (shm_info->shm_size > 0) {
                 printf("Nouveau contenu : ");
-                for (size_t i = 0; i < shm_info->shm_size; ++i) {
-                    printf("%02x ", *(unsigned char*) shm_info->shm_ptr + i);
+                unsigned char *p = (unsigned char*)shm_info->shm_ptr;
+                size_t dump_len = shm_info->shm_size < 64 ? shm_info->shm_size : 64; // limiter affichage
+                for (size_t i = 0; i < dump_len; ++i) {
+                    printf("%02x ", p[i]);
                 }
+                if (dump_len < shm_info->shm_size) printf("...");
                 printf("\n");
             }
 
-            wait_for_jeton();
-            send_shm_to_cluter_nodes(shm_info->shm_ptr, shm_info->shm_size);
+            if (!cdsm_global_stop) {
+                wait_for_jeton();
+                if (!cdsm_global_stop)
+                    send_shm_to_cluter_nodes(shm_info->shm_ptr, shm_info->shm_size);
+            }
             previous_crc = current_crc;
         }
 

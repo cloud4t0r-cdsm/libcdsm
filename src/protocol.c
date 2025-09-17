@@ -1,0 +1,61 @@
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <string.h>
+#include <errno.h>
+#include <arpa/inet.h>
+#include <sys/socket.h>
+#include <zlib.h>
+#include "cdsm_proto.h"
+
+static int send_all(int fd, const void *buf, size_t len) {
+    const unsigned char *p = buf; ssize_t w; size_t off=0; 
+    while (off < len) {
+        w = send(fd, p+off, len-off, 0);
+        if (w < 0) { if (errno==EINTR) continue; return -1; }
+        if (w == 0) return -1;
+        off += (size_t)w;
+    }
+    return 0;
+}
+
+static int recv_all(int fd, void *buf, size_t len) {
+    unsigned char *p = buf; ssize_t r; size_t off=0;
+    while (off < len) {
+        r = recv(fd, p+off, len-off, 0);
+        if (r < 0) { if (errno==EINTR) continue; return -1; }
+        if (r == 0) return -1; /* EOF */
+        off += (size_t)r;
+    }
+    return 0;
+}
+
+int cdsm_send_block(int sockfd, const void *data, size_t len) {
+    cdsm_msg_header_t hdr;
+    hdr.magic = htonl(CDSM_PROTO_MAGIC);
+    hdr.version = htons(CDSM_PROTO_VERSION);
+    hdr.type = htons((uint16_t)CDSM_MSG_SHM_BLOCK);
+    hdr.payload_len = htonl((uint32_t)len);
+    hdr.crc32 = htonl(crc32(0L, (const unsigned char*)data, len));
+
+    if (send_all(sockfd, &hdr, sizeof(hdr)) < 0) return -1;
+    if (send_all(sockfd, data, len) < 0) return -1;
+    return 0;
+}
+
+ssize_t cdsm_recv_block(int sockfd, void **out_data) {
+    cdsm_msg_header_t hdr;
+    if (recv_all(sockfd, &hdr, sizeof(hdr)) < 0) return -1;
+    if (ntohl(hdr.magic) != CDSM_PROTO_MAGIC) { errno = EPROTO; return -1; }
+    if (ntohs(hdr.version) != CDSM_PROTO_VERSION) { errno = EPROTO; return -1; }
+    uint32_t payload_len = ntohl(hdr.payload_len);
+    if (payload_len == 0 || payload_len > (64*1024*1024)) { errno = EINVAL; return -1; }
+    void *buf = malloc(payload_len);
+    if (!buf) return -1;
+    if (recv_all(sockfd, buf, payload_len) < 0) { free(buf); return -1; }
+    uint32_t expected_crc = ntohl(hdr.crc32);
+    uint32_t actual_crc = crc32(0L, (const unsigned char*)buf, payload_len);
+    if (expected_crc != actual_crc) { free(buf); errno = EBADMSG; return -1; }
+    *out_data = buf;
+    return (ssize_t)payload_len;
+}

@@ -8,8 +8,13 @@
 #include <pthread.h>
 #include <errno.h>
 #include <zlib.h> // Pour le calcul du CRC32
+#include <arpa/inet.h>
+#include <netinet/in.h>
+#include <string.h>
 #define LIBCDSM
 #include "cdsm_common.h"
+
+volatile int cdsm_global_stop = 0;
 
 
 void cdsm_cleanup(cdsm_shm_info_t*);
@@ -66,6 +71,15 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     // Initialisation des champs
     shm_info->shm_size = size;
     shm_info->stop_thread = 0;
+    cdsm_global_stop = 0;
+    if (pthread_mutex_init(&shm_info->lock, NULL) != 0) {
+        perror("pthread_mutex_init");
+        sem_unlink(sem_name);
+        munmap(shm_info->shm_ptr, size);
+        shm_unlink(shm_name);
+        free(shm_info);
+        return NULL;
+    }
 
     // Création du sémaphore
     shm_info->shm_sem = sem_open(sem_name, O_RDWR | O_CREAT, 0666, 1);
@@ -77,8 +91,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
-    // Démarrage du thread
-/*    pthread_create(&shm_info->shm_thread, NULL, update_dsm, shm_info); */
+    // Démarrage des threads (diffusion, réception, scan IPs)
+    pthread_create(&shm_info->shm_thread, NULL, update_dsm, shm_info);
     pthread_create(&shm_info->shm_thread2, NULL, update_shm, shm_info); 
     pthread_create(&shm_info->shm_thread3, NULL, update_ips, shm_info);
 
@@ -93,17 +107,24 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     sprintf(sem_name,"/cdsm_sem_%s",token);
 
     if (shm_info) {
-        pthread_mutex_lock(&shm_info->lock);
+    cdsm_global_stop = 1;
+    pthread_mutex_lock(&shm_info->lock);
         shm_info->stop_thread = 1; // Signaler l'arrêt des threads
         pthread_mutex_unlock(&shm_info->lock);
 
         shm_info->stop_thread = 1; // Signaler l'arrêt du thread
-/*      pthread_join(shm_info->shm_thread, NULL);  // Attendre la fin du thread 1 */
+        /* Fermeture directe du listener pour réveiller select */
+        if (shm_info->listener_fd > 0) {
+            close(shm_info->listener_fd);
+            shm_info->listener_fd = -1;
+        }
+        pthread_join(shm_info->shm_thread, NULL);  // Attendre la fin du thread 1
         pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2 
         pthread_join(shm_info->shm_thread3, NULL); // Attendre la fin du thread 3
 
         // Nettoyage des ressources
-        sem_close(shm_info->shm_sem);
+    sem_close(shm_info->shm_sem);
+    pthread_mutex_destroy(&shm_info->lock);
         sem_unlink(sem_name);
         munmap(shm_info->shm_ptr, shm_info->shm_size);
         shm_unlink(shm_name);

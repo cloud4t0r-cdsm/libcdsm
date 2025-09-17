@@ -13,55 +13,30 @@ extern int has_jeton;
 
 // Fonction pour attendre la réception du jeton
 void wait_for_jeton() {
-    int sockfd, new_socket;
+    int sockfd = -1, new_socket;
     struct sockaddr_in server_addr, client_addr;
     socklen_t client_len = sizeof(client_addr);
-    char buffer[1]; // Buffer pour recevoir le jeton
+    char buffer[1];
     has_jeton = 0;
-
-    // Création du socket pour écouter les connexions
     sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd == -1) {
-        perror("socket");
-        return;
-    }
-
+    if (sockfd == -1) { perror("socket"); return; }
+    int opt=1; setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     server_addr.sin_family = AF_INET;
     server_addr.sin_addr.s_addr = INADDR_ANY;
-    server_addr.sin_port = htons(8081); // Port pour recevoir le jeton
-
-    // Liaison du socket à l'adresse et au port
-    if (bind(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) < 0) {
-        perror("bind");
-        close(sockfd);
-        return;
-    }
-
-    // Écoute des connexions entrantes
-    if (listen(sockfd, 3) < 0) {
-        perror("listen");
-        close(sockfd);
-        return;
-    }
-
+    server_addr.sin_port = htons(8081);
+    if (bind(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) < 0) { perror("bind"); close(sockfd); return; }
+    if (listen(sockfd, 16) < 0) { perror("listen"); close(sockfd); return; }
     printf("En attente de réception du jeton...\n");
-
-    while (!has_jeton) {
+    while (!has_jeton && !cdsm_global_stop) {
+        fd_set rfds; FD_ZERO(&rfds); FD_SET(sockfd, &rfds);
+        struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0;
+        int sel = select(sockfd+1, &rfds, NULL, NULL, &tv);
+        if (sel <= 0) continue; // timeout ou interruption
         new_socket = accept(sockfd, (struct sockaddr*) &client_addr, &client_len);
-        if (new_socket < 0) {
-            perror("accept");
-            continue;
-        }
-
-        // Réception du jeton
-        if (read(new_socket, buffer, 1) > 0 && buffer[0] == '1') {
-            has_jeton = 1;
-            printf("Jeton reçu !\n");
-        }
-
+        if (new_socket < 0) { if (errno==EINTR) continue; perror("accept"); continue; }
+        if (read(new_socket, buffer, 1) > 0 && buffer[0]=='1') { has_jeton = 1; printf("Jeton reçu !\n"); }
         close(new_socket);
     }
-
     close(sockfd);
 }
 

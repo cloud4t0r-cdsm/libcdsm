@@ -38,6 +38,7 @@ const char * cidr;
 int port;
 int count;
 char** open_ips;
+extern volatile int cdsm_global_stop; /* drapeau d'arrêt global pour threads blocants */
 #else
 extern int has_jeton;
 extern const char * token;
@@ -45,4 +46,5 @@ extern const char * cidr;
 extern int port;
 extern int count;
 extern char** open_ips;
+extern volatile int cdsm_global_stop;
 #endif
