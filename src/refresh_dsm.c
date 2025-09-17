@@ -20,6 +20,7 @@ extern volatile int cdsm_global_stop; /* drapeau d'arrêt défini ailleurs */
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void wait_for_jeton();
 extern void release_jeton();
+extern char *find_local_ip_in_network_cidr(const char *);
 static void broadcast_shm_to_cluster(void* data, size_t size);
 unsigned long calculate_crc32(const void *, size_t );
 void* update_dsm(void* );
