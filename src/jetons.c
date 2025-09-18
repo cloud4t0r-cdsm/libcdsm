@@ -41,8 +41,9 @@ void cdsm_flush_pending_init() {
     pthread_mutex_lock(&inst->lock);
     if (inst->pending_init_count == 0) { pthread_mutex_unlock(&inst->lock); return; }
     if (!has_jeton || count <= 1) { pthread_mutex_unlock(&inst->lock); return; } // attendre possession jeton et cluster >1
-    // snapshot SHM
+    // snapshot SHM + epoch
     sem_wait(inst->shm_sem);
+    unsigned long long epoch = inst->shm_epoch;
     void *copy = malloc(inst->shm_size);
     if (copy) memcpy(copy, inst->shm_ptr, inst->shm_size);
     sem_post(inst->shm_sem);
@@ -56,11 +57,21 @@ void cdsm_flush_pending_init() {
             inst->pending_init[write_idx++] = inst->pending_init[i];
             continue;
         }
-        if (copy && cdsm_send_block(ci.sockfd, copy, inst->shm_size) == 0) {
-            printf("[init-queue] SHM envoyée à %s (%zu octets)\n", ip, inst->shm_size);
-            free(inst->pending_init[i]);
+        if (copy) {
+            size_t total = sizeof(unsigned long long) + inst->shm_size;
+            unsigned char *obuf = malloc(total);
+            if (!obuf) { close(ci.sockfd); inst->pending_init[write_idx++] = inst->pending_init[i]; continue; }
+            memcpy(obuf, &epoch, sizeof(unsigned long long));
+            memcpy(obuf + sizeof(unsigned long long), copy, inst->shm_size);
+            if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
+                printf("[init-queue] SHM envoyée à %s (epoch=%llu, %zu octets payload)\n", ip, (unsigned long long)epoch, inst->shm_size);
+                free(inst->pending_init[i]);
+            } else {
+                perror("[init-queue] envoi");
+                inst->pending_init[write_idx++] = inst->pending_init[i];
+            }
+            free(obuf);
         } else {
-            perror("[init-queue] envoi");
             inst->pending_init[write_idx++] = inst->pending_init[i];
         }
         close(ci.sockfd);

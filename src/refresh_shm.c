@@ -121,11 +121,30 @@ void* update_shm(void* arg) {
         void *payload = NULL; ssize_t rlen = cdsm_recv_block(cfd, &payload);
         close(cfd);
         if (rlen > 0) {
-            sem_wait(shm_info->shm_sem);
-            size_t copy_len = (size_t)rlen < shm_info->shm_size ? (size_t)rlen : shm_info->shm_size;
-            memcpy(shm_info->shm_ptr, payload, copy_len);
-            if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
-            sem_post(shm_info->shm_sem);
+            if (rlen <= (ssize_t)sizeof(unsigned long long)) {
+                // Payload trop court pour contenir un header
+            } else {
+                unsigned long long incoming_epoch;
+                memcpy(&incoming_epoch, payload, sizeof(unsigned long long));
+                size_t payload_size = (size_t)rlen - sizeof(unsigned long long);
+                int accept = 0;
+                pthread_mutex_lock(&shm_info->lock);
+                if (incoming_epoch > shm_info->shm_epoch) {
+                    shm_info->shm_epoch = incoming_epoch; accept = 1;
+                }
+                pthread_mutex_unlock(&shm_info->lock);
+                if (accept) {
+                    sem_wait(shm_info->shm_sem);
+                    size_t copy_len = payload_size < shm_info->shm_size ? payload_size : shm_info->shm_size;
+                    memcpy(shm_info->shm_ptr, (unsigned char*)payload + sizeof(unsigned long long), copy_len);
+                    if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
+                    sem_post(shm_info->shm_sem);
+                    printf("[recv] SHM mise à jour (epoch=%llu, %zu octets)\n", (unsigned long long)incoming_epoch, payload_size);
+                } else {
+                    // Epoch obsolète ou égale
+                    // printf("[recv] Ignoré epoch=%llu (courante=%llu)\n", (unsigned long long)incoming_epoch, (unsigned long long)shm_info->shm_epoch);
+                }
+            }
         }
         if (payload) free(payload);
     }

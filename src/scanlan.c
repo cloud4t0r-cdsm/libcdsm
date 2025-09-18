@@ -210,12 +210,8 @@ void* update_ips(void* arg) {
                     }
                 }
             } else if (count > 0) {
-                // Première découverte: tout est "nouveau" sauf soi-même
-                added = malloc(count * sizeof(char*));
-                for (int i=0;i<count;i++) {
-                    if (local_ip_tmp && strcmp(new_ips[i], local_ip_tmp)==0) continue;
-                    added[added_cnt++] = new_ips[i];
-                }
+                // Cas: premier scan de CE processus. Il vient d'arriver, il ne doit PAS initialiser les autres.
+                // -> Ne rien mettre dans added (les autres le verront sur leur prochain scan et l'initialiseront).
             }
             // Libération de l'ancienne liste
             if (open_ips){

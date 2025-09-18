@@ -14,6 +14,7 @@
 #include <zlib.h> // Pour le calcul du CRC32
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
+extern cdsm_shm_info_t* cdsm_current_instance; /* instance globale */
 
 extern volatile int cdsm_global_stop; /* drapeau d'arrêt défini ailleurs */
 
@@ -34,6 +35,14 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     }
     char *local = find_local_ip_in_network_cidr(cidr);
     int success = 0, attempts = 0;
+    cdsm_shm_info_t *inst = cdsm_current_instance; // utiliser epoch
+    unsigned long long epoch = inst ? inst->shm_epoch : 0ULL;
+    // Construire buffer: [epoch(8)][payload]
+    size_t total = sizeof(unsigned long long) + size;
+    unsigned char *obuf = malloc(total);
+    if (!obuf) { if (local) free(local); return; }
+    memcpy(obuf, &epoch, sizeof(unsigned long long));
+    memcpy(obuf + sizeof(unsigned long long), data, size);
     for (int i=0; i<count; ++i) {
         const char *ip = open_ips[i];
         if (local && strcmp(local, ip)==0) continue; // ne pas s'auto-envoyer
@@ -43,8 +52,8 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
             fprintf(stderr, "[broadcast] Connexion échouée vers %s\n", ip);
             continue;
         }
-        if (cdsm_send_block(conn_info.sockfd, data, size) == 0) {
-            printf("[broadcast] SHM envoyée à %s (%zu octets)\n", ip, size);
+        if (cdsm_send_block(conn_info.sockfd, obuf, total) == 0) {
+            printf("[broadcast] SHM envoyée à %s (epoch=%llu, %zu octets payload)\n", ip, (unsigned long long)epoch, size);
             success++;
         } else {
             perror("cdsm_send_block");
@@ -52,6 +61,7 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
         close(conn_info.sockfd);
     }
     if (local) free(local);
+    free(obuf);
     printf("[broadcast] Terminé: %d/%d succès.\n", success, attempts);
 }
 
@@ -89,6 +99,10 @@ void* update_dsm(void* arg) {
                 // Flush des initialisations en attente avant éventuelle diffusion de changement
                 cdsm_flush_pending_init();
                 if (changed) {
+                    // Incrémenter epoch avant diffusion
+                    pthread_mutex_lock(&shm_info->lock);
+                    shm_info->shm_epoch++;
+                    pthread_mutex_unlock(&shm_info->lock);
                     broadcast_shm_to_cluster(shm_info->shm_ptr, shm_info->shm_size);
                     previous_crc = current_crc; // seulement après envoi
                 }

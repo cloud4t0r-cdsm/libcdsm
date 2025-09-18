@@ -55,7 +55,8 @@ Lorsqu'un nouveau nœud rejoint le cluster, il doit recevoir l'état courant de 
 1. Scan réseau périodique (`update_ips`)
 	- Découvre les nœuds accessibles via le CIDR fourni.
 	- Construit une liste triée d'IP (`open_ips`) pour l'anneau logique du jeton.
-	- Identifie les nouvelles IP (hors IP locale) et les ajoute à une file d'attente d'initialisation (`pending_init`).
+	- Sur un nœud déjà présent : il détecte les nouvelles IP et les ajoute à la file d'attente d'initialisation (`pending_init`).
+	- Sur un nœud qui démarre et voit déjà plusieurs pairs : il NE met personne en file (il attend d'être initialisé par eux).
 2. File d'attente (`pending_init`)
 	- Stocke les IP des nœuds à synchroniser.
 	- Pas de duplication (filtrage interne).
@@ -73,9 +74,11 @@ Lorsqu'un nouveau nœud rejoint le cluster, il doit recevoir l'état courant de 
 Propager une SHM initialisée à zéro n'apporte rien et gaspille de la bande passante. Le mécanisme attend donc qu'au moins un octet change avant de pousser l'état initial.
 
 ### Conditions d'envoi initial
-Un envoi ciblé vers les nouveaux nœuds est déclenché si :
-- `has_jeton == true` ET contenu non vide, OU
-- le nœud est l'IP minimale (élu naturel) ET contenu non vide.
+Un envoi ciblé vers UN nouveau nœud (direction existant -> entrant) est déclenché si :
+- Le nœud existant détient le jeton (`has_jeton == true`) ET SHM non vide, OU
+- Le nœud existant est l'IP minimale ET SHM non vide (accélération facultative).
+
+Le nœud entrant n'essaie jamais d'initialiser les autres : il est en mode « pull passif » et attend qu'un nœud stable le pousse.
 
 ### Résumé visuel
 ```
@@ -92,6 +95,26 @@ Découverte IP -> (nouvelle?) -> ajout à pending_init
 - Ajouter un hash/CRC envoyé séparément pour validation côté récepteur.
 - Compresser conditionnellement seulement au-delà d'un seuil.
 - Thread dédié pour le flush afin de désengorger la boucle DSM si latence réseau élevée.
+- Versionnement (implémenté) : chaque diffusion inclut un numéro d'epoch croissant, permettant d'ignorer une initialisation tardive ou obsolète.
+
+## Versionnement / Epoch de la SHM
+Un champ `shm_epoch` (64 bits) suit l'évolution logique de la mémoire partagée.
+
+Principes :
+- Initialisé à 1 lors de `cdsm_init`.
+- Incrémenté juste avant chaque diffusion due à une modification détectée (CRC différent).
+- Les envois (broadcast ou init ciblée) encapsulent `epoch || payload`.
+- À la réception :
+	- Si `incoming_epoch > shm_epoch_local` → acceptation, mise à jour complète, mise à jour locale de `shm_epoch`.
+	- Sinon → ignoré silencieusement (protection contre un envoi retardé).
+
+Avantages :
+- Évite la régression de l'état quand un flush d'initialisation arrive après des mises à jour plus récentes.
+- Compatible avec futures optimisations (diffs incrémentaux, compression sélective).
+
+Limites actuelles :
+- Pas de gestion de rollback ni de saut d'epoch (simple monotonie).
+- Aucune vérification d'intégrité séparée (seul le protocole d'encapsulation assure la cohérence sur la taille).
 
 ## Gestion du jeton
 - Élection initiale : l'IP lexicographiquement minimale obtient le jeton si plusieurs pairs sont présents.

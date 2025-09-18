@@ -16,4 +16,5 @@ typedef struct {
     char **pending_init;          // tableau d'IPs à initialiser
     int pending_init_count;       // nombre d'entrées utilisées
     int pending_init_capacity;    // capacité allouée
+    unsigned long long shm_epoch; // numéro de version/epoch de la SHM
 } cdsm_shm_info_t;
