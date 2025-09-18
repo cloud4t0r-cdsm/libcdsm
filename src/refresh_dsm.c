@@ -22,6 +22,7 @@ extern void wait_for_jeton();
 extern void release_jeton();
 extern char *find_local_ip_in_network_cidr(const char *);
 static void broadcast_shm_to_cluster(void* data, size_t size);
+void cdsm_flush_pending_init();
 unsigned long calculate_crc32(const void *, size_t );
 void* update_dsm(void* );
 
@@ -85,6 +86,8 @@ void* update_dsm(void* arg) {
         if (!cdsm_global_stop && count > 1) {
             wait_for_jeton(); // circulation régulière
             if (!cdsm_global_stop) {
+                // Flush des initialisations en attente avant éventuelle diffusion de changement
+                cdsm_flush_pending_init();
                 if (changed) {
                     broadcast_shm_to_cluster(shm_info->shm_ptr, shm_info->shm_size);
                     previous_crc = current_crc; // seulement après envoi

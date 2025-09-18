@@ -49,3 +49,7 @@ extern int count;
 extern char** open_ips;
 extern volatile int cdsm_global_stop;
 #endif
+
+/* Prototypes pour gestion file d'attente initialisation nouveaux noeuds */
+void cdsm_enqueue_pending_init(const char *ip);
+void cdsm_flush_pending_init();

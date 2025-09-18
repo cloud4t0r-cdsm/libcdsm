@@ -9,6 +9,67 @@
 #include <unistd.h>
 #include <errno.h>
 #include "cdsm_common.h"
+#include "cdsm_proto.h"
+extern int establish_connection(connection_info_t* , const char* , int );
+extern void Log(unsigned short int mode,char *message);
+extern cdsm_shm_info_t* cdsm_init(const char *, const char *, int, size_t );
+cdsm_shm_info_t* cdsm_current_instance = NULL; /* instance active */
+
+// Accès global à la structure partagée pour flush init (exposé via prototypes existants)
+extern char *find_local_ip_in_network_cidr(const char *);
+
+// Enqueue d'une IP à initialiser
+static int ip_already_pending(cdsm_shm_info_t *inst, const char *ip) {
+    for (int i=0;i<inst->pending_init_count;i++) if (strcmp(inst->pending_init[i], ip)==0) return 1; return 0;
+}
+void cdsm_enqueue_pending_init(const char *ip) {
+    cdsm_shm_info_t *inst = cdsm_current_instance; if (!inst || !ip) return;
+    pthread_mutex_lock(&inst->lock);
+    if (ip_already_pending(inst, ip)) { pthread_mutex_unlock(&inst->lock); return; }
+    if (inst->pending_init_count == inst->pending_init_capacity) {
+        int newcap = inst->pending_init_capacity ? inst->pending_init_capacity*2 : 4;
+        char **n = realloc(inst->pending_init, newcap * sizeof(char*)); if (!n) { pthread_mutex_unlock(&inst->lock); return; }
+        inst->pending_init = n; inst->pending_init_capacity = newcap;
+    }
+    inst->pending_init[inst->pending_init_count++] = strdup(ip);
+    printf("[init-queue] Ajout %s (total=%d)\n", ip, inst->pending_init_count);
+    pthread_mutex_unlock(&inst->lock);
+}
+
+void cdsm_flush_pending_init() {
+    cdsm_shm_info_t *inst = cdsm_current_instance; if (!inst) return;
+    pthread_mutex_lock(&inst->lock);
+    if (inst->pending_init_count == 0) { pthread_mutex_unlock(&inst->lock); return; }
+    if (!has_jeton || count <= 1) { pthread_mutex_unlock(&inst->lock); return; } // attendre possession jeton et cluster >1
+    // snapshot SHM
+    sem_wait(inst->shm_sem);
+    void *copy = malloc(inst->shm_size);
+    if (copy) memcpy(copy, inst->shm_ptr, inst->shm_size);
+    sem_post(inst->shm_sem);
+    int write_idx = 0;
+    for (int i=0;i<inst->pending_init_count;i++) {
+        const char *ip = inst->pending_init[i];
+        // Ne pas initialiser soi-même
+        char *local = find_local_ip_in_network_cidr(cidr); int self = (local && strcmp(local, ip)==0); if (local) free(local); if (self) { free(inst->pending_init[i]); continue; }
+        connection_info_t ci; if (establish_connection(&ci, ip, port) != 0) {
+            fprintf(stderr, "[init-queue] Connexion échouée vers %s (sera retentée)\n", ip);
+            inst->pending_init[write_idx++] = inst->pending_init[i];
+            continue;
+        }
+        if (copy && cdsm_send_block(ci.sockfd, copy, inst->shm_size) == 0) {
+            printf("[init-queue] SHM envoyée à %s (%zu octets)\n", ip, inst->shm_size);
+            free(inst->pending_init[i]);
+        } else {
+            perror("[init-queue] envoi");
+            inst->pending_init[write_idx++] = inst->pending_init[i];
+        }
+        close(ci.sockfd);
+    }
+    inst->pending_init_count = write_idx;
+    if (copy) free(copy);
+    pthread_mutex_unlock(&inst->lock);
+}
+
 
 // Variables globales
 extern int has_jeton;

@@ -24,6 +24,7 @@ extern void Log(unsigned short int mode,char *message);
 extern int has_jeton;
 extern void release_jeton();
 extern int establish_connection(connection_info_t* , const char* , int );
+extern void cdsm_flush_pending_init();
 char aux[1024];
 void* scan_port(void* );
 void* update_ips(void*); 
@@ -225,31 +226,20 @@ void* update_ips(void* arg) {
                 printf("[jeton] Pairs découverts (count=%u) -> passage initial du jeton\n", count);
                 release_jeton();
             }
-            // Initialisation des nouveaux nœuds: si nous détenons le jeton, envoyer SHM uniquement aux IP ajoutées
-            if (added_cnt > 0 && has_jeton && count > 1) {
-                printf("[init] Initialisation de %d nouveau(x) noeud(s)\n", added_cnt);
-                sem_wait(shm_info->shm_sem);
-                void *data = malloc(shm_info->shm_size);
-                if (data) memcpy(data, shm_info->shm_ptr, shm_info->shm_size);
-                sem_post(shm_info->shm_sem);
+            // Ajout des nouveaux noeuds dans la file d'attente d'initialisation (flush plus tard si pas le jeton)
+            if (added_cnt > 0) {
                 for (int k=0;k<added_cnt;k++) {
-                    const char *ip = added[k];
-                    connection_info_t ci;
-                    if (establish_connection(&ci, ip, port) != 0) {
-                        fprintf(stderr, "[init] Connexion échouée vers %s\n", ip);
-                        continue;
-                    }
-                    if (data && cdsm_send_block(ci.sockfd, data, shm_info->shm_size) == 0) {
-                        printf("[init] SHM envoyée à %s (%zu octets)\n", ip, shm_info->shm_size);
-                    } else {
-                        perror("[init] envoi");
-                    }
-                    close(ci.sockfd);
+                    // on duplique ici car new_ips sera conservé (open_ips) mais pending vivra indépendamment
+                    extern void cdsm_enqueue_pending_init(const char *ip);
+                    cdsm_enqueue_pending_init(added[k]);
                 }
-                if (data) free(data);
+                if (has_jeton && count > 1) {
+                    // Si on a déjà le jeton on peut tenter un flush immédiat
+                    cdsm_flush_pending_init();
+                }
                 if (added) free(added);
-            } else {
-                if (added) free(added);
+            } else if (added) {
+                free(added);
             }
         }
 

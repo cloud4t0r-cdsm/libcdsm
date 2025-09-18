@@ -1,4 +1,5 @@
 // Structure pour stocker les informations de la mémoire partagée
+#include <pthread.h>
 typedef struct {
     void* shm_ptr;         // Pointeur vers la mémoire partagée
     size_t shm_size;       // Taille de la mémoire partagée
@@ -11,4 +12,8 @@ typedef struct {
     volatile int stop_thread;       // Flag pour arrêter le thread
     int listener_fd;       // Socket d'écoute pour réception SHM
     int token_listener_fd; // Socket d'écoute pour jeton
+    /* File d'attente d'initialisation des nouveaux noeuds (SHM à pousser) */
+    char **pending_init;          // tableau d'IPs à initialiser
+    int pending_init_count;       // nombre d'entrées utilisées
+    int pending_init_capacity;    // capacité allouée
 } cdsm_shm_info_t;

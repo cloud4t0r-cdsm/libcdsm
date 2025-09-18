@@ -74,6 +74,9 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     cdsm_global_stop = 0;
     shm_info->listener_fd = -1;
     shm_info->token_listener_fd = -1;
+    shm_info->pending_init = NULL;
+    shm_info->pending_init_count = 0;
+    shm_info->pending_init_capacity = 0;
     if (pthread_mutex_init(&shm_info->lock, NULL) != 0) {
         perror("pthread_mutex_init");
         sem_unlink(sem_name);
@@ -99,6 +102,9 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     pthread_create(&shm_info->shm_thread2, NULL, update_shm, shm_info); 
     pthread_create(&shm_info->shm_thread3, NULL, update_ips, shm_info);
 
+    // Enregistrer instance globale pour fonctions auxiliaires (pending init)
+    extern cdsm_shm_info_t* cdsm_current_instance;
+    cdsm_current_instance = shm_info;
     return shm_info;
 }
 
@@ -132,6 +138,10 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
         sem_unlink(sem_name);
         munmap(shm_info->shm_ptr, shm_info->shm_size);
         shm_unlink(shm_name);
+        if (shm_info->pending_init) {
+            for (int i=0;i<shm_info->pending_init_count;i++) free(shm_info->pending_init[i]);
+            free(shm_info->pending_init);
+        }
         free(shm_info); // Libérer le tableau des ips du cluster
         }
     if (open_ips){ 
