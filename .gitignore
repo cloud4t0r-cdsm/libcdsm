@@ -1,4 +1,5 @@
 sample
+*.log
 
 # Fichiers générés par la compilation
 *.o
