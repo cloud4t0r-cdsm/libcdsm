@@ -196,6 +196,7 @@ void* update_ips(void* arg) {
         if (new_ips) {
             // Déterminer les nouvelles IP ajoutées (avant libération de l'ancienne liste)
             char **added = NULL; int added_cnt = 0;
+            char *local_ip_tmp = find_local_ip_in_network_cidr(cidr);
             if (open_ips && old_count > 0) {
                 added = malloc(count * sizeof(char*));
                 for (int i=0;i<count;i++) {
@@ -203,12 +204,18 @@ void* update_ips(void* arg) {
                     for (int j=0;j<old_count;j++) {
                         if (strcmp(new_ips[i], open_ips[j])==0) { found = 1; break; }
                     }
-                    if (!found) added[added_cnt++] = new_ips[i];
+                    if (!found) {
+                        if (local_ip_tmp && strcmp(new_ips[i], local_ip_tmp)==0) continue; /* ne pas s'ajouter soi-même */
+                        added[added_cnt++] = new_ips[i];
+                    }
                 }
             } else if (count > 0) {
-                // Première découverte: tout est "nouveau" mais si count>1 et on n'a pas le jeton, on ne fera rien ici
+                // Première découverte: tout est "nouveau" sauf soi-même
                 added = malloc(count * sizeof(char*));
-                for (int i=0;i<count;i++) added[added_cnt++] = new_ips[i];
+                for (int i=0;i<count;i++) {
+                    if (local_ip_tmp && strcmp(new_ips[i], local_ip_tmp)==0) continue;
+                    added[added_cnt++] = new_ips[i];
+                }
             }
             // Libération de l'ancienne liste
             if (open_ips){
@@ -228,19 +235,28 @@ void* update_ips(void* arg) {
             }
             // Ajout des nouveaux noeuds dans la file d'attente d'initialisation (flush plus tard si pas le jeton)
             if (added_cnt > 0) {
+                int eligible_immediate = 0;
+                if (has_jeton) eligible_immediate = 1;
+                else if (count > 1) {
+                    // Vérifier si nous serions élu (IP minimale) => alors on peut pousser immédiatement pour accélérer
+                    if (open_ips && open_ips[0] && local_ip_tmp && strcmp(open_ips[0], local_ip_tmp)==0) eligible_immediate = 1;
+                }
+                // Vérifier contenu SHM non vide (au moins un octet != 0) avant d'envoyer
+                int shm_non_vide = 0;
+                if (shm_info->shm_ptr && shm_info->shm_size > 0) {
+                    unsigned char *p = (unsigned char*)shm_info->shm_ptr;
+                    for (size_t bi=0; bi < shm_info->shm_size; ++bi) { if (p[bi] != 0) { shm_non_vide = 1; break; } }
+                }
                 for (int k=0;k<added_cnt;k++) {
-                    // on duplique ici car new_ips sera conservé (open_ips) mais pending vivra indépendamment
                     extern void cdsm_enqueue_pending_init(const char *ip);
                     cdsm_enqueue_pending_init(added[k]);
                 }
-                if (has_jeton && count > 1) {
-                    // Si on a déjà le jeton on peut tenter un flush immédiat
+                if (eligible_immediate && shm_non_vide) {
                     cdsm_flush_pending_init();
                 }
                 if (added) free(added);
-            } else if (added) {
-                free(added);
-            }
+            } else if (added) free(added);
+            if (local_ip_tmp) free(local_ip_tmp);
         }
 
         // Pause avant la prochaine mise à jour
