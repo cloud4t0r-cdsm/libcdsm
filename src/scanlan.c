@@ -5,12 +5,17 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+#include <sys/time.h>
 #include <ifaddrs.h>
 #include <errno.h>
 #include <pthread.h>
 #include "cdsm_common.h"
+#include "cdsm_proto.h"
 
 extern void Log(unsigned short int mode,char *message);
+extern int has_jeton;
+extern void release_jeton();
+extern int establish_connection(connection_info_t* , const char* , int );
 char aux[1024];
 void* scan_port(void* );
 void* update_ips(void*); 
@@ -211,8 +216,25 @@ void* update_ips(void* arg) {
     cdsm_shm_info_t* shm_info = (cdsm_shm_info_t*) arg;
     unsigned int old_count=count;
     while (! shm_info->stop_thread) {
+        unsigned int previous_count = count; /* capture avant scan */
         char** new_ips = generate_ips(cidr, port, &count);
         if (new_ips) {
+            // Déterminer les nouvelles IP ajoutées (avant libération de l'ancienne liste)
+            char **added = NULL; int added_cnt = 0;
+            if (open_ips && old_count > 0) {
+                added = malloc(count * sizeof(char*));
+                for (int i=0;i<count;i++) {
+                    int found = 0;
+                    for (int j=0;j<old_count;j++) {
+                        if (strcmp(new_ips[i], open_ips[j])==0) { found = 1; break; }
+                    }
+                    if (!found) added[added_cnt++] = new_ips[i];
+                }
+            } else if (count > 0) {
+                // Première découverte: tout est "nouveau" mais si count>1 et on n'a pas le jeton, on ne fera rien ici
+                added = malloc(count * sizeof(char*));
+                for (int i=0;i<count;i++) added[added_cnt++] = new_ips[i];
+            }
             // Libération de l'ancienne liste
             if (open_ips){
                for (int i = 0; i < old_count; ++i) free(open_ips[i]);
@@ -221,10 +243,42 @@ void* update_ips(void* arg) {
             // Mise à jour des variables globales
             open_ips = new_ips;
             printf("Liste des IPs mise à jour.\n");
+            old_count = count; /* synchroniser pour prochaine libération */
+            // Ensemencement du jeton si nous étions seuls et que des pairs apparaissent
+            if (previous_count <= 1 && count > 1 && has_jeton) {
+                printf("[jeton] Pairs découverts (count=%u) -> passage initial du jeton\n", count);
+                release_jeton();
+            }
+            // Initialisation des nouveaux nœuds: si nous détenons le jeton, envoyer SHM uniquement aux IP ajoutées
+            if (added_cnt > 0 && has_jeton && count > 1) {
+                printf("[init] Initialisation de %d nouveau(x) noeud(s)\n", added_cnt);
+                sem_wait(shm_info->shm_sem);
+                void *data = malloc(shm_info->shm_size);
+                if (data) memcpy(data, shm_info->shm_ptr, shm_info->shm_size);
+                sem_post(shm_info->shm_sem);
+                for (int k=0;k<added_cnt;k++) {
+                    const char *ip = added[k];
+                    connection_info_t ci;
+                    if (establish_connection(&ci, ip, port) != 0) {
+                        fprintf(stderr, "[init] Connexion échouée vers %s\n", ip);
+                        continue;
+                    }
+                    if (data && cdsm_send_block(ci.sockfd, data, shm_info->shm_size) == 0) {
+                        printf("[init] SHM envoyée à %s (%zu octets)\n", ip, shm_info->shm_size);
+                    } else {
+                        perror("[init] envoi");
+                    }
+                    close(ci.sockfd);
+                }
+                if (data) free(data);
+                if (added) free(added);
+            } else {
+                if (added) free(added);
+            }
         }
 
         // Pause avant la prochaine mise à jour
-        unsigned int pause=20;// Mise à jour toutes les 20 secondes	
+        unsigned int pause=20;// Mise à jour toutes les 20 secondes 
         while (! shm_info->stop_thread && --pause ) sleep(1); 
     }
 }

@@ -64,38 +64,37 @@ void* update_dsm(void* arg) {
 
     unsigned long previous_crc = 0;
     while (!shm_info->stop_thread) {
-        sem_wait(shm_info->shm_sem); // Attendre le sémaphore pour accéder à la SHM
+        sem_wait(shm_info->shm_sem);
         unsigned long current_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
-	if (!previous_crc) previous_crc=current_crc;
-        sem_post(shm_info->shm_sem); // Libérer le sémaphore
+        if (!previous_crc) previous_crc = current_crc;
+        sem_post(shm_info->shm_sem);
 
-        // Comparaison avec le checksum précédent
-        if (current_crc != previous_crc) {
+        int changed = (current_crc != previous_crc);
+        if (changed) {
             printf("Changement détecté dans la mémoire partagée !\n");
-
-            // Affichage des données (à adapter si nécessaire)
             if (shm_info->shm_size > 0) {
                 printf("Nouveau contenu : ");
                 unsigned char *p = (unsigned char*)shm_info->shm_ptr;
-                size_t dump_len = shm_info->shm_size < 64 ? shm_info->shm_size : 64; // limiter affichage
-                for (size_t i = 0; i < dump_len; ++i) {
-                    printf("%02x ", p[i]);
-                }
+                size_t dump_len = shm_info->shm_size < 64 ? shm_info->shm_size : 64;
+                for (size_t i = 0; i < dump_len; ++i) printf("%02x ", p[i]);
                 if (dump_len < shm_info->shm_size) printf("...");
                 printf("\n");
             }
-
-            if (!cdsm_global_stop) {
-                wait_for_jeton();
-                if (!cdsm_global_stop) {
-                    broadcast_shm_to_cluster(shm_info->shm_ptr, shm_info->shm_size);
-                    release_jeton();
-                }
-            }
-            previous_crc = current_crc;
         }
 
-        // Pause pour éviter de consommer trop de CPU
+        if (!cdsm_global_stop && count > 1) {
+            wait_for_jeton(); // circulation régulière
+            if (!cdsm_global_stop) {
+                if (changed) {
+                    broadcast_shm_to_cluster(shm_info->shm_ptr, shm_info->shm_size);
+                    previous_crc = current_crc; // seulement après envoi
+                }
+                release_jeton();
+            }
+        } else if (changed) {
+            previous_crc = current_crc; // single node: juste mettre à jour
+        }
+
         usleep(100000); // 100 ms
     }
 
