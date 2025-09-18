@@ -9,8 +9,16 @@
 #include <ifaddrs.h>
 #include <errno.h>
 #include <pthread.h>
+#include <stddef.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
+
+/* Comparateur pour tri lexicographique des pointeurs d'IP */
+static int cmp_ip_ptr(const void *a, const void *b) {
+    const char *const *ia = (const char *const *)a;
+    const char *const *ib = (const char *const *)b;
+    return strcmp(*ia, *ib);
+}
 
 extern void Log(unsigned short int mode,char *message);
 extern int has_jeton;
@@ -131,84 +139,50 @@ void* scan_port(void* arg) {
     }
 }
 
-char** generate_ips(const char *net_cidr, int port, int* count) {
-    char ip[16];
-    char mask[4];
+static void build_ip_range(const char *net_cidr, int *first_ip, int *last_ip) {
+    char ip[16]; char mask[4];
     sscanf(net_cidr, "%[^/]/%s", ip, mask);
-
     int first_byte, second_byte, third_byte, fourth_byte;
     int cidr_mask = atoi(mask);
-
     sscanf(ip, "%d.%d.%d.%d", &first_byte, &second_byte, &third_byte, &fourth_byte);
+    *first_ip = (first_byte << 24) + (second_byte << 16) + (third_byte << 8) + (fourth_byte & ((1 << (32 - cidr_mask)) - 1));
+    *last_ip  = (first_byte << 24) + (second_byte << 16) + (third_byte << 8) + ((1 << (32 - cidr_mask)) - 1);
+}
 
-    // Calcul du premier et dernier IP
-    int first_ip = (first_byte << 24) + (second_byte << 16) + (third_byte << 8) + (fourth_byte & ((1 << (32 - cidr_mask)) - 1));
-    int last_ip = (first_byte << 24) + (second_byte << 16) + (third_byte << 8) + ((1 << (32 - cidr_mask)) - 1);
-
-    pthread_t* threads = malloc((last_ip - first_ip + 1) * sizeof(pthread_t));
-    void** results = malloc((last_ip - first_ip + 1) * sizeof(void*));
+static int launch_scan_threads(int first_ip, int last_ip, int port, pthread_t **threads_out, void ***results_out) {
+    int total = last_ip - first_ip + 1;
+    pthread_t *threads = malloc(total * sizeof(pthread_t));
+    void **results = malloc(total * sizeof(void*));
     int thread_count = 0;
-
-    Log(LOG_INFO|LOG_STD,"Start of lan network scan for cluster members.");
-
     for (int i = first_ip; i <= last_ip; i++) {
         char current_ip[16];
-        sprintf(current_ip, "%d.%d.%d.%d",
-                (i >> 24) & 0xFF,
-                (i >> 16) & 0xFF,
-                (i >> 8) & 0xFF,
-                i & 0xFF);
-
-        scan_arg* arg = malloc(sizeof(scan_arg));
-        strcpy(arg->ip, current_ip);
-        arg->port = port;
-
-        pthread_t thread;
-        int err = pthread_create(&thread, NULL, scan_port, arg);
-        if (err != 0) {
-            perror("pthread_create");
-	    Log(LOG_ERR|LOG_STR,"Erreur de creation thread dans generate_ips");
-            free(arg); // Libérer la mémoire en cas d'erreur
-            continue;
-        }
-
-        threads[thread_count] = thread;
-        results[thread_count] = NULL; // Initialiser le résultat à NULL
-        thread_count++;
+        sprintf(current_ip, "%d.%d.%d.%d", (i>>24)&0xFF, (i>>16)&0xFF, (i>>8)&0xFF, i & 0xFF);
+        scan_arg *arg = malloc(sizeof(scan_arg));
+        strcpy(arg->ip, current_ip); arg->port = port;
+        if (pthread_create(&threads[thread_count], NULL, scan_port, arg) != 0) {
+            perror("pthread_create"); Log(LOG_ERR|LOG_STR, "Erreur creation thread scan"); free(arg); continue; }
+        results[thread_count] = NULL; thread_count++;
     }
+    *threads_out = threads; *results_out = results; return thread_count;
+}
 
-    // Attendre la fin de tous les threads
-    for (int i = 0; i < thread_count; i++) {
-        pthread_join(threads[i], &results[i]);
-    }
+static char **collect_results(pthread_t *threads, void **results, int thread_count, int *open_count) {
+    for (int i=0;i<thread_count;i++) pthread_join(threads[i], &results[i]);
+    int count_open = 0; for (int i=0;i<thread_count;i++) if (results[i]) count_open++;
+    char **open_ips = malloc(count_open * sizeof(char*));
+    int j=0; for (int i=0;i<thread_count;i++) if (results[i]) { scan_arg *arg=(scan_arg*)results[i]; open_ips[j]=strdup(arg->ip); sprintf(aux,"found cdsm cluster ip : [%s] ",open_ips[j]); Log(LOG_INFO|LOG_STD,aux); free(arg); j++; }
+    *open_count = count_open; return open_ips;
+}
 
-    // Compter les IP ouvertes et allouer le tableau
-    int open_count = 0;
-    for (int i = 0; i < thread_count; i++) {
-        if (results[i] != NULL) {
-            open_count++;
-        }
-    }
-
-    char** open_ips = malloc(open_count * sizeof(char*));
-    int j = 0;
-    for (int i = 0; i < thread_count; i++) {
-        if (results[i] != NULL) {
-            scan_arg* arg = (scan_arg*)results[i];
-            open_ips[j] = strdup(arg->ip); // Dupliquer la chaîne pour la stocker
-            sprintf(aux,"found cdsm cluster ip : [%s] ",open_ips[j]);
-	    Log(LOG_INFO|LOG_STD,aux);
-            free(arg); // Libérer l'argument
-            j++;
-        }
-    }
-
-    free(threads);
-    free(results);
-
+char** generate_ips(const char *net_cidr, int port, int* count) {
+    int first_ip, last_ip; build_ip_range(net_cidr, &first_ip, &last_ip);
+    pthread_t *threads; void **results;
+    Log(LOG_INFO|LOG_STD, "Start of lan network scan for cluster members.");
+    int thread_count = launch_scan_threads(first_ip, last_ip, port, &threads, &results);
+    int open_count; char **open_ips = collect_results(threads, results, thread_count, &open_count);
+    free(threads); free(results);
     *count = open_count;
-
-    Log(LOG_INFO|LOG_STD,"End of lan network scan for cluster members.");
+    Log(LOG_INFO|LOG_STD, "End of lan network scan for cluster members.");
     return open_ips;
 }
 
@@ -242,7 +216,9 @@ void* update_ips(void* arg) {
 	    }
             // Mise à jour des variables globales
             open_ips = new_ips;
-            printf("Liste des IPs mise à jour.\n");
+            // Tri lexicographique déterministe de l'anneau via qsort
+            if (count > 1) qsort(open_ips, count, sizeof(char*), cmp_ip_ptr);
+            printf("Liste des IPs mise à jour (triée).\n");
             old_count = count; /* synchroniser pour prochaine libération */
             // Ensemencement du jeton si nous étions seuls et que des pairs apparaissent
             if (previous_count <= 1 && count > 1 && has_jeton) {
