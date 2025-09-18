@@ -43,7 +43,7 @@ static int elect_initial_token_holder() {
     if (strcmp(local, min_ip)==0) {
         if (!has_jeton) {
             has_jeton = 1;
-            printf("[jeton] Élu détenteur initial (IP minimale %s)\n", local);
+            /*printf("[jeton] Élu détenteur initial (IP minimale %s)\n", local);*/
         }
         free(local);
         return 1; // détient le jeton
@@ -82,7 +82,7 @@ void* token_listener_thread(void *arg) {
         char b;
         if (read(cfd, &b, 1) == 1 && b=='1') {
             has_jeton = 1;
-            printf("Jeton reçu !\n");
+            /*printf("Jeton reçu !\n");*/
         }
         close(cfd);
     }
@@ -107,7 +107,7 @@ void release_jeton() {
     }
     int next = (my_index + 1) % count;
     if (next == my_index) { has_jeton = 1; return; }
-    printf("[jeton] Préparation envoi jeton: local_index=%d next_index=%d total=%d\n", my_index, next, count);
+    /*printf("[jeton] Préparation envoi jeton: local_index=%d next_index=%d total=%d\n", my_index, next, count);*/
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd == -1) { perror("socket"); return; }
     struct sockaddr_in server_addr; memset(&server_addr,0,sizeof(server_addr));
@@ -117,7 +117,7 @@ void release_jeton() {
     if (connect(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) == -1) { perror("connect"); close(sockfd); return; }
     char buffer[1] = {'1'};
     if (send(sockfd, buffer, 1, 0) == 1) {
-        printf("Jeton envoyé à %s (index %d -> %d)\n", open_ips[next], my_index, next);
+        /*printf("Jeton envoyé à %s (index %d -> %d)\n", open_ips[next], my_index, next);*/
         has_jeton = 0;
     } else {
         perror("send");
