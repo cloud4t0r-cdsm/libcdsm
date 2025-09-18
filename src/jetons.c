@@ -52,36 +52,48 @@ static int elect_initial_token_holder() {
     return 0; // doit attendre
 }
 
-static void wait_on_listener_for_token() {
-    if (has_jeton) {
-        printf("[jeton] Possession déjà acquise sans écoute -> skip wait\n");
-        return;
-    }
+// Attente passive tant que le listener n'a pas attribué le jeton
+static void wait_passive_for_token() {
+    if (has_jeton) return;
+    printf("[jeton] Attente passive d'obtention du jeton...\n");
+    while (!has_jeton && !cdsm_global_stop) usleep(50000); // 50ms
+}
+
+// Thread listener permanent pour le jeton (port fixe 8081)
+void* token_listener_thread(void *arg) {
+    cdsm_shm_info_t *shm_info = (cdsm_shm_info_t*)arg;
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd == -1) { perror("socket"); return; }
+    if (sockfd == -1) { perror("[jeton-listener] socket"); return NULL; }
     int opt=1; setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in server_addr, client_addr; socklen_t client_len = sizeof(client_addr);
-    server_addr.sin_family = AF_INET; server_addr.sin_addr.s_addr = INADDR_ANY; server_addr.sin_port = htons(8081);
-    if (bind(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) < 0) { perror("bind"); close(sockfd); return; }
-    if (listen(sockfd, 16) < 0) { perror("listen"); close(sockfd); return; }
-    printf("En attente de réception du jeton...\n");
-    char buffer[1];
-    while (!has_jeton && !cdsm_global_stop) {
+    struct sockaddr_in addr; memset(&addr,0,sizeof(addr));
+    addr.sin_family = AF_INET; addr.sin_addr.s_addr = INADDR_ANY; addr.sin_port = htons(8081);
+    if (bind(sockfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("[jeton-listener] bind"); close(sockfd); return NULL; }
+    if (listen(sockfd, 16) < 0) { perror("[jeton-listener] listen"); close(sockfd); return NULL; }
+    shm_info->token_listener_fd = sockfd;
+    printf("[jeton-listener] Écoute sur 8081 prête.\n");
+    while (!cdsm_global_stop && !shm_info->stop_thread) {
         fd_set rfds; FD_ZERO(&rfds); FD_SET(sockfd, &rfds);
         struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0;
         int sel = select(sockfd+1, &rfds, NULL, NULL, &tv);
-        if (sel <= 0) continue;
-        int new_socket = accept(sockfd, (struct sockaddr*) &client_addr, &client_len);
-        if (new_socket < 0) { if (errno==EINTR) continue; perror("accept"); continue; }
-        if (read(new_socket, buffer, 1) > 0 && buffer[0]=='1') { has_jeton = 1; printf("Jeton reçu !\n"); }
-        close(new_socket);
+        if (sel <= 0) continue; // timeout/interruption
+        struct sockaddr_in caddr; socklen_t clen=sizeof(caddr);
+        int cfd = accept(sockfd, (struct sockaddr*)&caddr, &clen);
+        if (cfd < 0) { if (errno==EINTR) continue; perror("[jeton-listener] accept"); continue; }
+        char b;
+        if (read(cfd, &b, 1) == 1 && b=='1') {
+            has_jeton = 1;
+            printf("Jeton reçu !\n");
+        }
+        close(cfd);
     }
     close(sockfd);
+    shm_info->token_listener_fd = -1;
+    return NULL;
 }
 
 void wait_for_jeton() {
     if (elect_initial_token_holder()) return;
-    wait_on_listener_for_token();
+    wait_passive_for_token();
 }
 
 // Fonction pour envoyer le jeton au prochain nœud de l'anneau

@@ -32,6 +32,7 @@ typedef struct {
 extern void* update_dsm(void* );
 extern void* update_shm(void* );
 extern void* update_ips(void* );
+extern void* token_listener_thread(void* );
 int has_jeton;
 const char * token;
 const char * cidr;
