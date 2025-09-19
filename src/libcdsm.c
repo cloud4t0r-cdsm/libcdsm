@@ -91,6 +91,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     shm_info->pending_init_capacity = 0;
     shm_info->shm_epoch = 1ULL; // epoch initiale
     shm_info->initial_populate_done = 0;
+    shm_info->shm_initialized = 0;
     if (pthread_mutex_init(&shm_info->lock, NULL) != 0) {
         perror("pthread_mutex_init");
         sem_unlink(sem_name);

@@ -132,6 +132,7 @@ void* update_dsm(void* arg) {
                     // Incrémenter epoch avant diffusion
                     pthread_mutex_lock(&shm_info->lock);
                     shm_info->shm_epoch++;
+                    shm_info->shm_initialized = 1; // première fois qu'on a un contenu significatif local
                     pthread_mutex_unlock(&shm_info->lock);
                     broadcast_shm_to_cluster(shm_info->shm_ptr, shm_info->shm_size);
                     previous_crc = current_crc; // seulement après envoi

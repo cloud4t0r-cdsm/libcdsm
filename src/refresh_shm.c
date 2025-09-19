@@ -137,10 +137,15 @@ void* update_shm(void* arg) {
                 } else {
                     unsigned char *cipher_ptr = ptr;
                     unsigned long calc_crc = calculate_crc32(cipher_ptr, cipher_size32);
-                    int accept = 0, bad_crc = 0;
+                    int accept = 0, bad_crc = 0, accept_equal_epoch_uninit = 0;
                     pthread_mutex_lock(&shm_info->lock);
                     if (incoming_epoch > shm_info->shm_epoch) {
-                        if (incoming_crc == calc_crc) { shm_info->shm_epoch = incoming_epoch; accept = 1; } else { bad_crc = 1; }
+                        if (incoming_crc == calc_crc) { shm_info->shm_epoch = incoming_epoch; accept = 1; }
+                        else { bad_crc = 1; }
+                    } else if (incoming_epoch == shm_info->shm_epoch && !shm_info->shm_initialized) {
+                        // Cas initial: accepter même epoch si nous n'avons encore aucun contenu significatif
+                        if (incoming_crc == calc_crc) { accept = 1; accept_equal_epoch_uninit = 1; }
+                        else { bad_crc = 1; }
                     }
                     pthread_mutex_unlock(&shm_info->lock);
                     if (accept) {
@@ -154,7 +159,13 @@ void* update_shm(void* arg) {
                             memcpy(shm_info->shm_ptr, plain, copy_len);
                             if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
                             sem_post(shm_info->shm_sem);
-                            printf("[recv] SHM mise à jour (epoch=%llu, orig=%u, chiffré=%u, crc32=0x%08x)\n", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
+                            pthread_mutex_lock(&shm_info->lock);
+                            if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
+                            pthread_mutex_unlock(&shm_info->lock);
+                            if (accept_equal_epoch_uninit)
+                                printf("[recv] SHM initialisée (epoch identique=%llu accepté car local non initialisé, orig=%u, chiffré=%u, crc32=0x%08x)\n", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
+                            else
+                                printf("[recv] SHM mise à jour (epoch=%llu, orig=%u, chiffré=%u, crc32=0x%08x)\n", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
                         } else {
                             printf("[recv] Échec déchiffrement/décompression (epoch=%llu)\n", (unsigned long long)incoming_epoch);
                         }
