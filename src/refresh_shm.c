@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
+unsigned long calculate_crc32(const void *, size_t);
 
 extern void Log(unsigned short int mode,char *message);
 extern int establish_connection(connection_info_t* , const char* , int );
@@ -121,28 +122,37 @@ void* update_shm(void* arg) {
         void *payload = NULL; ssize_t rlen = cdsm_recv_block(cfd, &payload);
         close(cfd);
         if (rlen > 0) {
-            if (rlen <= (ssize_t)sizeof(unsigned long long)) {
-                // Payload trop court pour contenir un header
+            if (rlen <= (ssize_t)(sizeof(unsigned long long) + sizeof(uint32_t))) {
+                // Payload trop court pour contenir un header complet
             } else {
                 unsigned long long incoming_epoch;
+                uint32_t incoming_crc;
                 memcpy(&incoming_epoch, payload, sizeof(unsigned long long));
-                size_t payload_size = (size_t)rlen - sizeof(unsigned long long);
-                int accept = 0;
+                memcpy(&incoming_crc, (unsigned char*)payload + sizeof(unsigned long long), sizeof(uint32_t));
+                size_t payload_size = (size_t)rlen - sizeof(unsigned long long) - sizeof(uint32_t);
+                unsigned char *data_ptr = (unsigned char*)payload + sizeof(unsigned long long) + sizeof(uint32_t);
+                unsigned long calc_crc = calculate_crc32(data_ptr, payload_size);
+                int accept = 0, bad_crc = 0;
                 pthread_mutex_lock(&shm_info->lock);
                 if (incoming_epoch > shm_info->shm_epoch) {
-                    shm_info->shm_epoch = incoming_epoch; accept = 1;
+                    if (incoming_crc == calc_crc) {
+                        shm_info->shm_epoch = incoming_epoch; accept = 1;
+                    } else {
+                        bad_crc = 1;
+                    }
                 }
                 pthread_mutex_unlock(&shm_info->lock);
                 if (accept) {
                     sem_wait(shm_info->shm_sem);
                     size_t copy_len = payload_size < shm_info->shm_size ? payload_size : shm_info->shm_size;
-                    memcpy(shm_info->shm_ptr, (unsigned char*)payload + sizeof(unsigned long long), copy_len);
+                    memcpy(shm_info->shm_ptr, data_ptr, copy_len);
                     if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
                     sem_post(shm_info->shm_sem);
-                    printf("[recv] SHM mise à jour (epoch=%llu, %zu octets)\n", (unsigned long long)incoming_epoch, payload_size);
+                    printf("[recv] SHM mise à jour (epoch=%llu, %zu octets, crc32=0x%08lx)\n", (unsigned long long)incoming_epoch, payload_size, (unsigned long)incoming_crc);
+                } else if (bad_crc) {
+                    printf("[recv] SHM ignorée: CRC invalide (epoch=%llu, attendu=0x%08lx, reçu=0x%08x)\n", (unsigned long long)incoming_epoch, calc_crc, incoming_crc);
                 } else {
-                    // Epoch obsolète ou égale
-                    // printf("[recv] Ignoré epoch=%llu (courante=%llu)\n", (unsigned long long)incoming_epoch, (unsigned long long)shm_info->shm_epoch);
+                    printf("[recv] SHM ignorée: epoch obsolète ou égale (reçue=%llu, locale=%llu)\n", (unsigned long long)incoming_epoch, (unsigned long long)shm_info->shm_epoch);
                 }
             }
         }

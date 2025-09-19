@@ -1,7 +1,14 @@
+// Accès à l'epoch courante de la SHM
+#include <stdint.h>
+uint64_t cdsm_get_epoch();
 /* cdsm_common */
 #include <semaphore.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
+
+// Structure pour stocker les informations de la mémoire partagée
+#include "cdsm_shm.h"
+extern cdsm_shm_info_t* cdsm_current_instance;
 
 /* modes d ecriture dans les logs, peuvent etre conjuges */
 
@@ -23,10 +30,13 @@
 // Structure pour stocker les informations de la mémoire partagée
 #include "cdsm_shm.h"
 // Structure pour stocker les informations de connexion
+#ifndef CDSM_CONNINFO_T_DEFINED
+#define CDSM_CONNINFO_T_DEFINED
 typedef struct {
     int sockfd; // Descripteur de socket
     struct sockaddr_in server_addr; // Adresse du serveur
 } connection_info_t;
+#endif
 
 #ifdef LIBCDSM
 extern void* update_dsm(void* );

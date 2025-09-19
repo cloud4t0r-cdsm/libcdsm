@@ -1,5 +1,8 @@
 // Structure pour stocker les informations de la mémoire partagée
+#ifndef CDSM_SHM_H
+#define CDSM_SHM_H
 #include <pthread.h>
+#include <semaphore.h>
 typedef struct {
     void* shm_ptr;         // Pointeur vers la mémoire partagée
     size_t shm_size;       // Taille de la mémoire partagée
@@ -18,3 +21,5 @@ typedef struct {
     int pending_init_capacity;    // capacité allouée
     unsigned long long shm_epoch; // numéro de version/epoch de la SHM
 } cdsm_shm_info_t;
+
+#endif // CDSM_SHM_H

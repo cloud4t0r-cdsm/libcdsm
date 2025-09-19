@@ -10,10 +10,11 @@
 #include <errno.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
+unsigned long calculate_crc32(const void *, size_t);
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void Log(unsigned short int mode,char *message);
 extern cdsm_shm_info_t* cdsm_init(const char *, const char *, int, size_t );
-cdsm_shm_info_t* cdsm_current_instance = NULL; /* instance active */
+extern cdsm_shm_info_t* cdsm_current_instance;
 
 // Accès global à la structure partagée pour flush init (exposé via prototypes existants)
 extern char *find_local_ip_in_network_cidr(const char *);
@@ -58,13 +59,15 @@ void cdsm_flush_pending_init() {
             continue;
         }
         if (copy) {
-            size_t total = sizeof(unsigned long long) + inst->shm_size;
+            unsigned long crc = calculate_crc32(copy, inst->shm_size);
+            size_t total = sizeof(unsigned long long) + sizeof(uint32_t) + inst->shm_size;
             unsigned char *obuf = malloc(total);
             if (!obuf) { close(ci.sockfd); inst->pending_init[write_idx++] = inst->pending_init[i]; continue; }
             memcpy(obuf, &epoch, sizeof(unsigned long long));
-            memcpy(obuf + sizeof(unsigned long long), copy, inst->shm_size);
+            memcpy(obuf + sizeof(unsigned long long), &crc, sizeof(uint32_t));
+            memcpy(obuf + sizeof(unsigned long long) + sizeof(uint32_t), copy, inst->shm_size);
             if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
-                printf("[init-queue] SHM envoyée à %s (epoch=%llu, %zu octets payload)\n", ip, (unsigned long long)epoch, inst->shm_size);
+                printf("[init-queue] SHM envoyée à %s (epoch=%llu, crc32=0x%08lx, %zu octets payload)\n", ip, (unsigned long long)epoch, (unsigned long)crc, inst->shm_size);
                 free(inst->pending_init[i]);
             } else {
                 perror("[init-queue] envoi");

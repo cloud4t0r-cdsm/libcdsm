@@ -37,12 +37,14 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     int success = 0, attempts = 0;
     cdsm_shm_info_t *inst = cdsm_current_instance; // utiliser epoch
     unsigned long long epoch = inst ? inst->shm_epoch : 0ULL;
-    // Construire buffer: [epoch(8)][payload]
-    size_t total = sizeof(unsigned long long) + size;
+    // Construire buffer: [epoch(8)][crc32(4)][payload]
+    unsigned long crc = calculate_crc32(data, size);
+    size_t total = sizeof(unsigned long long) + sizeof(uint32_t) + size;
     unsigned char *obuf = malloc(total);
     if (!obuf) { if (local) free(local); return; }
     memcpy(obuf, &epoch, sizeof(unsigned long long));
-    memcpy(obuf + sizeof(unsigned long long), data, size);
+    memcpy(obuf + sizeof(unsigned long long), &crc, sizeof(uint32_t));
+    memcpy(obuf + sizeof(unsigned long long) + sizeof(uint32_t), data, size);
     for (int i=0; i<count; ++i) {
         const char *ip = open_ips[i];
         if (local && strcmp(local, ip)==0) continue; // ne pas s'auto-envoyer
@@ -53,7 +55,7 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
             continue;
         }
         if (cdsm_send_block(conn_info.sockfd, obuf, total) == 0) {
-            printf("[broadcast] SHM envoyée à %s (epoch=%llu, %zu octets payload)\n", ip, (unsigned long long)epoch, size);
+            printf("[broadcast] SHM envoyée à %s (epoch=%llu, crc32=0x%08lx, %zu octets payload)\n", ip, (unsigned long long)epoch, (unsigned long)crc, size);
             success++;
         } else {
             perror("cdsm_send_block");

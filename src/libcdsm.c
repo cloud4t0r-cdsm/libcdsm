@@ -1,3 +1,15 @@
+#include "cdsm_common.h"
+cdsm_shm_info_t* cdsm_current_instance = NULL; /* instance active */
+#include <stdint.h>
+#include "cdsm_shm.h"
+uint64_t cdsm_get_epoch() {
+    if (!cdsm_current_instance) return 0;
+    uint64_t val;
+    pthread_mutex_lock(&cdsm_current_instance->lock);
+    val = cdsm_current_instance->shm_epoch;
+    pthread_mutex_unlock(&cdsm_current_instance->lock);
+    return val;
+}
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
