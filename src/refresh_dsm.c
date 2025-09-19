@@ -98,6 +98,21 @@ void* update_dsm(void* arg) {
         if (!cdsm_global_stop && count > 1) {
             wait_for_jeton(); // circulation régulière
             if (!cdsm_global_stop) {
+                // Si première mutation utile, enqueuer tous les pairs non encore initialisés (si SHM réellement non vide)
+                if (changed && !shm_info->initial_populate_done) {
+                    int shm_non_vide = 0;
+                    unsigned char *p = (unsigned char*)shm_info->shm_ptr;
+                    for (size_t bi=0; bi < shm_info->shm_size; ++bi) { if (p[bi] != 0) { shm_non_vide = 1; break; } }
+                    if (shm_non_vide && open_ips && count > 1) {
+                        char *local = find_local_ip_in_network_cidr(cidr);
+                        for (int i=0;i<count;i++) {
+                            if (local && strcmp(open_ips[i], local)==0) continue;
+                            cdsm_enqueue_pending_init(open_ips[i]);
+                        }
+                        if (local) free(local);
+                        shm_info->initial_populate_done = 1;
+                    }
+                }
                 // Flush des initialisations en attente avant éventuelle diffusion de changement
                 cdsm_flush_pending_init();
                 if (changed) {

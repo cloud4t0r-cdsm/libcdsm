@@ -20,6 +20,7 @@ typedef struct {
     int pending_init_count;       // nombre d'entrées utilisées
     int pending_init_capacity;    // capacité allouée
     unsigned long long shm_epoch; // numéro de version/epoch de la SHM
+    int initial_populate_done;    // flag: envoi initial aux pairs déjà présents effectué
 } cdsm_shm_info_t;
 
 #endif // CDSM_SHM_H
