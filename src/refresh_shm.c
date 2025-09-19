@@ -122,37 +122,48 @@ void* update_shm(void* arg) {
         void *payload = NULL; ssize_t rlen = cdsm_recv_block(cfd, &payload);
         close(cfd);
         if (rlen > 0) {
-            if (rlen <= (ssize_t)(sizeof(unsigned long long) + sizeof(uint32_t))) {
-                // Payload trop court pour contenir un header complet
+            size_t min_header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
+            if (rlen <= (ssize_t)min_header) {
+                // trop court
             } else {
-                unsigned long long incoming_epoch;
-                uint32_t incoming_crc;
-                memcpy(&incoming_epoch, payload, sizeof(unsigned long long));
-                memcpy(&incoming_crc, (unsigned char*)payload + sizeof(unsigned long long), sizeof(uint32_t));
-                size_t payload_size = (size_t)rlen - sizeof(unsigned long long) - sizeof(uint32_t);
-                unsigned char *data_ptr = (unsigned char*)payload + sizeof(unsigned long long) + sizeof(uint32_t);
-                unsigned long calc_crc = calculate_crc32(data_ptr, payload_size);
-                int accept = 0, bad_crc = 0;
-                pthread_mutex_lock(&shm_info->lock);
-                if (incoming_epoch > shm_info->shm_epoch) {
-                    if (incoming_crc == calc_crc) {
-                        shm_info->shm_epoch = incoming_epoch; accept = 1;
-                    } else {
-                        bad_crc = 1;
-                    }
-                }
-                pthread_mutex_unlock(&shm_info->lock);
-                if (accept) {
-                    sem_wait(shm_info->shm_sem);
-                    size_t copy_len = payload_size < shm_info->shm_size ? payload_size : shm_info->shm_size;
-                    memcpy(shm_info->shm_ptr, data_ptr, copy_len);
-                    if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
-                    sem_post(shm_info->shm_sem);
-                    printf("[recv] SHM mise à jour (epoch=%llu, %zu octets, crc32=0x%08lx)\n", (unsigned long long)incoming_epoch, payload_size, (unsigned long)incoming_crc);
-                } else if (bad_crc) {
-                    printf("[recv] SHM ignorée: CRC invalide (epoch=%llu, attendu=0x%08lx, reçu=0x%08x)\n", (unsigned long long)incoming_epoch, calc_crc, incoming_crc);
+                unsigned char *ptr = (unsigned char*)payload;
+                unsigned long long incoming_epoch; memcpy(&incoming_epoch, ptr, sizeof(unsigned long long)); ptr += sizeof(unsigned long long);
+                uint32_t orig_size32; memcpy(&orig_size32, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
+                uint32_t cipher_size32; memcpy(&cipher_size32, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
+                uint32_t incoming_crc; memcpy(&incoming_crc, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
+                size_t remaining = (size_t)rlen - min_header;
+                if (remaining != cipher_size32) {
+                    // corruption taille
                 } else {
-                    printf("[recv] SHM ignorée: epoch obsolète ou égale (reçue=%llu, locale=%llu)\n", (unsigned long long)incoming_epoch, (unsigned long long)shm_info->shm_epoch);
+                    unsigned char *cipher_ptr = ptr;
+                    unsigned long calc_crc = calculate_crc32(cipher_ptr, cipher_size32);
+                    int accept = 0, bad_crc = 0;
+                    pthread_mutex_lock(&shm_info->lock);
+                    if (incoming_epoch > shm_info->shm_epoch) {
+                        if (incoming_crc == calc_crc) { shm_info->shm_epoch = incoming_epoch; accept = 1; } else { bad_crc = 1; }
+                    }
+                    pthread_mutex_unlock(&shm_info->lock);
+                    if (accept) {
+                        unsigned char key[AES_KEY_SIZE], iv[AES_BLOCK_SIZE];
+                        cdsm_derive_key_iv(key, iv);
+                        size_t plain_len = (size_t)orig_size32;
+                        unsigned char *plain = cdsm_decrypt_uncompress(cipher_ptr, cipher_size32, &plain_len, key, iv, (size_t)orig_size32);
+                        if (plain && plain_len == (size_t)orig_size32) {
+                            sem_wait(shm_info->shm_sem);
+                            size_t copy_len = plain_len < shm_info->shm_size ? plain_len : shm_info->shm_size;
+                            memcpy(shm_info->shm_ptr, plain, copy_len);
+                            if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
+                            sem_post(shm_info->shm_sem);
+                            printf("[recv] SHM mise à jour (epoch=%llu, orig=%u, chiffré=%u, crc32=0x%08x)\n", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
+                        } else {
+                            printf("[recv] Échec déchiffrement/décompression (epoch=%llu)\n", (unsigned long long)incoming_epoch);
+                        }
+                        if (plain) free(plain);
+                    } else if (bad_crc) {
+                        printf("[recv] SHM ignorée: CRC invalide (epoch=%llu, attendu=0x%08lx, reçu=0x%08x)\n", (unsigned long long)incoming_epoch, calc_crc, incoming_crc);
+                    } else {
+                        printf("[recv] SHM ignorée: epoch obsolète ou égale (reçue=%llu, locale=%llu)\n", (unsigned long long)incoming_epoch, (unsigned long long)shm_info->shm_epoch);
+                    }
                 }
             }
         }

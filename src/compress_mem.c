@@ -3,13 +3,10 @@
 #include <string.h>
 #include <zlib.h>          // Pour la compression
 #include <openssl/evp.h>   // Pour AES-256
-#include <openssl/rand.h>  // Pour la génération aléatoire
+#include <openssl/rand.h>
+#include <openssl/sha.h>
 #include "cdsm_common.h"
-
-unsigned char *compress_and_encrypt(const void *, size_t , size_t * , const unsigned char * , const unsigned char * ); 
-
-// Fonction pour compresser et chiffrer une zone mémoire
-unsigned char *compress_and_encrypt(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv) {
+static unsigned char *compress_and_encrypt(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv) {
     // Étape 1 : Compression avec zlib
     uLongf compressed_len = compressBound(input_len);
     unsigned char *compressed_data = malloc(compressed_len);
@@ -74,29 +71,24 @@ unsigned char *compress_and_encrypt(const void *input, size_t input_len, size_t 
 
     return cipher_data;
 }
+/* API exportées */
+void cdsm_derive_key_iv(unsigned char key[AES_KEY_SIZE], unsigned char iv[AES_BLOCK_SIZE]) {
+    /* Dérivation déterministe à partir de token global */
+    extern const char *token;
+    const char *tok = token ? token : "cdsm-default-token";
+    unsigned char digest[SHA256_DIGEST_LENGTH];
+    SHA256((const unsigned char*)tok, strlen(tok), digest);
+    memcpy(key, digest, AES_KEY_SIZE); /* 32 octets */
+    /* IV = SHA256(token || ":iv") premiers 16 octets */
+    unsigned char ivdigest[SHA256_DIGEST_LENGTH];
+    char buf[256];
+    snprintf(buf, sizeof(buf), "%s:iv", tok);
+    SHA256((const unsigned char*)buf, strlen(buf), ivdigest);
+    memcpy(iv, ivdigest, AES_BLOCK_SIZE);
+}
 
-/*int main() {
-    // Exemple d'utilisation
-    const char *data = "Ceci est un exemple de données à compresser et chiffrer.";
-    size_t data_len = strlen(data);
-
-    unsigned char key[AES_KEY_SIZE];
-    unsigned char iv[AES_BLOCK_SIZE];
-
-    // Génération aléatoire de la clé et du vecteur d'initialisation (IV)
-    RAND_bytes(key, sizeof(key));
-    RAND_bytes(iv, sizeof(iv));
-
-    size_t encrypted_len;
-    unsigned char *encrypted_data = compress_and_encrypt(data, data_len, &encrypted_len, key, iv);
-
-    if (encrypted_data) {
-        printf("Données compressées et chiffrées avec succès. Taille : %zu octets\n", encrypted_len);
-
-        // Libération de la mémoire allouée dynamiquement
-        free(encrypted_data);
-    }
-
-    return 0;
-}*/
+unsigned char *cdsm_compress_encrypt(const void *input, size_t input_len, size_t *cipher_len,
+                                     const unsigned char *key, const unsigned char *iv) {
+    return compress_and_encrypt(input, input_len, cipher_len, key, iv);
+}
 

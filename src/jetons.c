@@ -70,21 +70,32 @@ void cdsm_flush_pending_init() {
             continue;
         }
         if (copy) {
-            unsigned long crc = calculate_crc32(copy, inst->shm_size);
-            size_t total = sizeof(unsigned long long) + sizeof(uint32_t) + inst->shm_size;
+            unsigned char key[AES_KEY_SIZE], iv[AES_BLOCK_SIZE];
+            cdsm_derive_key_iv(key, iv);
+            size_t cipher_len = 0;
+            unsigned char *cipher = cdsm_compress_encrypt(copy, inst->shm_size, &cipher_len, key, iv);
+            if (!cipher) { inst->pending_init[write_idx++] = inst->pending_init[i]; close(ci.sockfd); continue; }
+            unsigned long crc = calculate_crc32(cipher, cipher_len);
+            size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
+            size_t total = header + cipher_len;
             unsigned char *obuf = malloc(total);
-            if (!obuf) { close(ci.sockfd); inst->pending_init[write_idx++] = inst->pending_init[i]; continue; }
-            memcpy(obuf, &epoch, sizeof(unsigned long long));
-            memcpy(obuf + sizeof(unsigned long long), &crc, sizeof(uint32_t));
-            memcpy(obuf + sizeof(unsigned long long) + sizeof(uint32_t), copy, inst->shm_size);
+            if (!obuf) { free(cipher); close(ci.sockfd); inst->pending_init[write_idx++] = inst->pending_init[i]; continue; }
+            unsigned char *w = obuf;
+            uint32_t orig_size32 = (uint32_t)inst->shm_size;
+            uint32_t cipher_size32 = (uint32_t)cipher_len;
+            memcpy(w, &epoch, sizeof(unsigned long long)); w += sizeof(unsigned long long);
+            memcpy(w, &orig_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
+            memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
+            memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
+            memcpy(w, cipher, cipher_len);
             if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
-                printf("[init-queue] SHM envoyée à %s (epoch=%llu, crc32=0x%08lx, %zu octets payload)\n", ip, (unsigned long long)epoch, (unsigned long)crc, inst->shm_size);
+                printf("[init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len, (unsigned long)crc);
                 free(inst->pending_init[i]);
             } else {
                 perror("[init-queue] envoi");
                 inst->pending_init[write_idx++] = inst->pending_init[i];
             }
-            free(obuf);
+            free(obuf); free(cipher);
         } else {
             inst->pending_init[write_idx++] = inst->pending_init[i];
         }

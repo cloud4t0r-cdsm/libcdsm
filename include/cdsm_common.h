@@ -27,6 +27,12 @@ extern cdsm_shm_info_t* cdsm_current_instance;
 #define AES_KEY_SIZE 32    // Taille de la clé AES-256 (32 octets)
 #define AES_BLOCK_SIZE 16  // Taille d'un bloc AES
 /**/
+/* Chiffrement + compression */
+void cdsm_derive_key_iv(unsigned char key[AES_KEY_SIZE], unsigned char iv[AES_BLOCK_SIZE]);
+unsigned char *cdsm_compress_encrypt(const void *input, size_t input_len, size_t *cipher_len,
+                                     const unsigned char *key, const unsigned char *iv);
+unsigned char *cdsm_decrypt_uncompress(const void *cipher, size_t cipher_len, size_t *plain_len,
+                                       const unsigned char *key, const unsigned char *iv, size_t original_len);
 // Structure pour stocker les informations de la mémoire partagée
 #include "cdsm_shm.h"
 // Structure pour stocker les informations de connexion

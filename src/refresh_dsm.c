@@ -37,14 +37,26 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     int success = 0, attempts = 0;
     cdsm_shm_info_t *inst = cdsm_current_instance; // utiliser epoch
     unsigned long long epoch = inst ? inst->shm_epoch : 0ULL;
-    // Construire buffer: [epoch(8)][crc32(4)][payload]
-    unsigned long crc = calculate_crc32(data, size);
-    size_t total = sizeof(unsigned long long) + sizeof(uint32_t) + size;
+    /* Dérivation clé+IV */
+    unsigned char key[AES_KEY_SIZE], iv[AES_BLOCK_SIZE];
+    cdsm_derive_key_iv(key, iv);
+    size_t cipher_len = 0;
+    unsigned char *cipher = cdsm_compress_encrypt(data, size, &cipher_len, key, iv);
+    if (!cipher) { if (local) free(local); return; }
+    unsigned long crc = calculate_crc32(cipher, cipher_len);
+    /* Nouveau header: [epoch(8)][orig_size(4)][cipher_size(4)][crc32(4)] */
+    size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
+    size_t total = header + cipher_len;
     unsigned char *obuf = malloc(total);
-    if (!obuf) { if (local) free(local); return; }
-    memcpy(obuf, &epoch, sizeof(unsigned long long));
-    memcpy(obuf + sizeof(unsigned long long), &crc, sizeof(uint32_t));
-    memcpy(obuf + sizeof(unsigned long long) + sizeof(uint32_t), data, size);
+    if (!obuf) { if (local) free(local); free(cipher); return; }
+    unsigned char *w = obuf;
+    memcpy(w, &epoch, sizeof(unsigned long long)); w += sizeof(unsigned long long);
+    uint32_t orig_size32 = (uint32_t)size;
+    uint32_t cipher_size32 = (uint32_t)cipher_len;
+    memcpy(w, &orig_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
+    memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
+    memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
+    memcpy(w, cipher, cipher_len);
     for (int i=0; i<count; ++i) {
         const char *ip = open_ips[i];
         if (local && strcmp(local, ip)==0) continue; // ne pas s'auto-envoyer
@@ -55,7 +67,7 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
             continue;
         }
         if (cdsm_send_block(conn_info.sockfd, obuf, total) == 0) {
-            printf("[broadcast] SHM envoyée à %s (epoch=%llu, crc32=0x%08lx, %zu octets payload)\n", ip, (unsigned long long)epoch, (unsigned long)crc, size);
+            printf("[broadcast] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, size, cipher_len, (unsigned long)crc);
             success++;
         } else {
             perror("cdsm_send_block");
@@ -64,6 +76,7 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     }
     if (local) free(local);
     free(obuf);
+    free(cipher);
     printf("[broadcast] Terminé: %d/%d succès.\n", success, attempts);
 }
 

@@ -5,10 +5,10 @@
 #include <openssl/evp.h>   // Pour AES-256
 #include "cdsm_common.h"
 
-unsigned char *decrypt_and_uncompress(const void *, size_t , size_t *, const unsigned char *, const unsigned char *);
+static unsigned char *decrypt_and_uncompress(const void *, size_t , size_t *, const unsigned char *, const unsigned char *);
 
 // Fonction pour déchiffrer et décompresser une zone mémoire
-unsigned char *decrypt_and_uncompress(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv) {
+static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv) {
     // Étape 1 : Déchiffrement avec AES-256-CBC
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (!ctx) {
@@ -52,62 +52,26 @@ unsigned char *decrypt_and_uncompress(const void *input, size_t input_len, size_
     EVP_CIPHER_CTX_free(ctx);
 
     // Étape 2 : Décompression avec zlib
-    uLongf uncompressed_len = decrypted_len * 2; // Taille max après décompression
-    unsigned char *uncompressed_data = malloc(uncompressed_len);
+    /* L'appelant fournira la taille réelle désirée via *output_len (original_len) */
+    uLongf expected = *output_len; /* capacity */
+    unsigned char *uncompressed_data = malloc(expected);
     if (!uncompressed_data) {
-        perror("Erreur d'allocation mémoire pour la décompression");
+        perror("alloc décompression");
         free(decrypted_data);
         return NULL;
     }
-
-    if (uncompress(uncompressed_data, &uncompressed_len, decrypted_data, decrypted_len) != Z_OK) {
-        perror("Erreur lors de la décompression");
-        free(decrypted_data);
-        free(uncompressed_data);
-        return NULL;
+    if (uncompress(uncompressed_data, &expected, decrypted_data, decrypted_len) != Z_OK) {
+        perror("Erreur lors de la décompression (taille insuffisante?)");
+        free(decrypted_data); free(uncompressed_data); return NULL;
     }
-
-    // Libération de la mémoire temporaire
     free(decrypted_data);
-
-    *output_len = uncompressed_len;
-
+    *output_len = expected;
     return uncompressed_data;
 }
 
-/*int main() {
-    // Exemple d'utilisation
-    const char *data = "Ceci est un exemple de données à compresser et chiffrer.";
-    size_t data_len = strlen(data);
-
-    unsigned char key[32]; // Clé AES-256
-    unsigned char iv[16];  // Vecteur d'initialisation
-
-    // Génération aléatoire de la clé et du vecteur d'initialisation (IV)
-    RAND_bytes(key, sizeof(key));
-    RAND_bytes(iv, sizeof(iv));
-
-    // Compression et chiffrement (voir exemple précédent)
-    size_t encrypted_len;
-    unsigned char *encrypted_data = compress_and_encrypt(data, data_len, &encrypted_len, key, iv);
-
-    if (encrypted_data) {
-        size_t decrypted_len;
-        unsigned char *decrypted_data = decrypt_and_uncompress(encrypted_data, encrypted_len, &decrypted_len, key, iv);
-
-        if (decrypted_data) {
-            printf("Données déchiffrées et décompressées avec succès. Taille : %zu octets\n", decrypted_len);
-
-            // Affichage des données déchiffrées
-            printf("Contenu : %.*s\n", (int)decrypted_len, decrypted_data);
-
-            // Libération de la mémoire allouée dynamiquement
-            free(decrypted_data);
-        }
-
-        free(encrypted_data);
-    }
-
-    return 0;
-}*/
+unsigned char *cdsm_decrypt_uncompress(const void *cipher, size_t cipher_len, size_t *plain_len,
+                                       const unsigned char *key, const unsigned char *iv, size_t original_len) {
+    *plain_len = original_len; /* capacité voulue */
+    return decrypt_and_uncompress(cipher, cipher_len, plain_len, key, iv);
+}
 
