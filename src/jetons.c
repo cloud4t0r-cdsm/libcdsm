@@ -46,8 +46,19 @@ void cdsm_flush_pending_init() {
     sem_wait(inst->shm_sem);
     unsigned long long epoch = inst->shm_epoch;
     void *copy = malloc(inst->shm_size);
-    if (copy) memcpy(copy, inst->shm_ptr, inst->shm_size);
+    int shm_non_vide = 0;
+    if (copy) {
+        memcpy(copy, inst->shm_ptr, inst->shm_size);
+        for (size_t bi=0; bi < inst->shm_size; ++bi) {
+            if (((unsigned char*)copy)[bi] != 0) { shm_non_vide = 1; break; }
+        }
+    }
     sem_post(inst->shm_sem);
+    if (!shm_non_vide) {
+        if (copy) free(copy);
+        pthread_mutex_unlock(&inst->lock);
+        return;
+    }
     int write_idx = 0;
     for (int i=0;i<inst->pending_init_count;i++) {
         const char *ip = inst->pending_init[i];
