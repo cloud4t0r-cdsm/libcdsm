@@ -77,6 +77,13 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
+    /* Réinitialisation proactive du segment :
+       Objectif: éviter de relire des valeurs résiduelles si un précédent
+       processus s'est terminé brutalement sans cdsm_cleanup.
+       Le vrai contenu cohérent sera ensuite reçu (snapshot) si d'autres
+       noeuds existent; sinon, on part d'un état propre vide. */
+    memset(shm_info->shm_ptr, 0, size);
+
     // Fermeture du descripteur de fichier
     close(shm_fd);
 

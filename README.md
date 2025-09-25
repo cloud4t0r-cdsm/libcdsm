@@ -129,12 +129,13 @@ Principes :
   - Si `incoming_epoch == local` ET la SHM locale n'est pas encore initialisée (`shm_initialized == 0`) → acceptation d'un snapshot (même epoch) pour lever le blocage.
   - Sinon → ignoré.
 
-Avantages :
+### Avantages
+
 - Évite la régression de l'état quand un flush d'initialisation arrive après des mises à jour plus récentes.
 - Compatible avec futures optimisations (diffs incrémentaux, compression sélective).
 
+### Limites actuelles
 
-Limites actuelles :
 
 - Pas de gestion de rollback ni de saut d'epoch explicite.
 - Intégrité : CRC32 (non cryptographiquement forte) + AES-CBC (pas d'authentification) — améliorable via AES-GCM.
@@ -144,6 +145,34 @@ Blocage dans `cdsm_init` :
 
 - Les nœuds non minimaux attendent soit un snapshot (même vide) soit de devenir seuls, soit d'être l'IP minimale.
 - L'IP minimale peut sortir immédiatement et servira de source initiale.
+
+### Réinitialisation proactive de la SHM (NOUVEAU)
+
+Au tout début de `cdsm_init` (immédiatement après le `mmap` du segment POSIX), la zone
+est désormais remise à zéro via `memset(...,0)`. Objectif :
+
+- Éviter de relire des valeurs résiduelles laissées par un processus précédent mort
+   brutalement (kill -9, crash) sans passage par `cdsm_cleanup`.
+- Garantir qu'un nœud redémarré démarre d'un état propre et appliquera ensuite le
+   snapshot reçu (si d'autres nœuds existent) ou deviendra la source initiale s'il est
+   seul ou IP minimale.
+
+Impact :
+
+- Un nœud redémarré ne « ressuscite » pas des données obsolètes localement.
+- Si plusieurs nœuds redémarrent simultanément alors qu'aucun n'avait persisté un état
+   ailleurs, l'état partagé repart légitimement de zéro.
+
+Edge cases / Limitations :
+
+- Pas de mode "préserver contenu local" actuel (option future : variable d'environnement
+   `CDSM_PRESERVE_SHM=1`).
+- Si une optimisation future de "diffs" est ajoutée, s'assurer qu'un snapshot complet
+   est bien rejoué après un reset.
+
+Bonne pratique : toute application qui s'attend à retrouver un état précédent devrait
+gérer une persistance externe (fichier, base) puis réinitialiser/modifier la SHM après
+restauration applicative.
 
 ## Gestion du jeton
 
