@@ -54,11 +54,7 @@ void cdsm_flush_pending_init() {
         }
     }
     sem_post(inst->shm_sem);
-    if (!shm_non_vide) {
-        if (copy) free(copy);
-        pthread_mutex_unlock(&inst->lock);
-        return;
-    }
+    int sending_empty = (!shm_non_vide);
     int write_idx = 0;
     for (int i=0;i<inst->pending_init_count;i++) {
         const char *ip = inst->pending_init[i];
@@ -89,7 +85,10 @@ void cdsm_flush_pending_init() {
             memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
             memcpy(w, cipher, cipher_len);
             if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
-                printf("[init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len, (unsigned long)crc);
+                if (sending_empty)
+                    printf("[init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, cipher_len, (unsigned long)crc);
+                else
+                    printf("[init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len, (unsigned long)crc);
                 free(inst->pending_init[i]);
             } else {
                 perror("[init-queue] envoi");

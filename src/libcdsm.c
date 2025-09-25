@@ -120,6 +120,46 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     // Enregistrer instance globale pour fonctions auxiliaires (pending init)
     extern cdsm_shm_info_t* cdsm_current_instance;
     cdsm_current_instance = shm_info;
+
+    /* Attente bloquante : si ce n'est pas (seul ou IP minimale) et que la SHM n'a pas encore
+       été initialisée par un snapshot reçu, on attend. */
+    extern char *find_local_ip_in_network_cidr(const char *);
+    unsigned int spin_ms = 0;
+    while (1) {
+        int initialized; 
+        pthread_mutex_lock(&shm_info->lock);
+        initialized = shm_info->shm_initialized; 
+        pthread_mutex_unlock(&shm_info->lock);
+        if (initialized) break; /* snapshot reçu ou écriture locale diffusée */
+        if (cdsm_global_stop) break; /* arrêt global */
+        if (count <= 1) break; /* seul dans le cluster -> pas besoin d'attendre */
+        /* Vérifier si nous sommes l'IP minimale (détenteur initial potentiel du jeton) */
+        char *local = find_local_ip_in_network_cidr(cidr);
+        int is_min = 0;
+        if (local && open_ips && count > 0) {
+            const char *min_ip = open_ips[0];
+            for (int i=1;i<count;i++) if (strcmp(open_ips[i], min_ip) < 0) min_ip = open_ips[i];
+            if (min_ip && strcmp(local, min_ip)==0) is_min = 1;
+        }
+        if (local) free(local);
+        if (is_min) break; /* nous allons produire l'init à la première mutation */
+        /* Sinon on attend qu'un snapshot arrive */
+        if ((spin_ms % 1000) == 0) {
+            printf("[cdsm_init] Attente initialisation SHM distante (elapsed=%u ms, epoch=%llu) ...\n", spin_ms, (unsigned long long)cdsm_get_epoch());
+        }
+        usleep(100000); /* 100 ms */
+        spin_ms += 100;
+    }
+    if (!shm_info->shm_initialized && count <= 1) {
+        /* Considérer initialisé (vide) si seul */
+        pthread_mutex_lock(&shm_info->lock);
+        if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
+        pthread_mutex_unlock(&shm_info->lock);
+    }
+    if (shm_info->shm_initialized)
+        printf("[cdsm_init] Initialisation SHM confirmée (epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
+    else
+        printf("[cdsm_init] Initialisation SHM quittée sans snapshot (arrêt ou seul).\n");
     return shm_info;
 }
 
