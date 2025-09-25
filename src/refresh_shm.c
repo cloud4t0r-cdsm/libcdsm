@@ -11,7 +11,7 @@
 #include <sys/socket.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include "cdsm_common.h"
+#include "cdsm_common.h" /* macros IPS_* disponibles */
 #include "cdsm_proto.h"
 unsigned long calculate_crc32(const void *, size_t);
 

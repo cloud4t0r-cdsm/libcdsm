@@ -115,19 +115,23 @@ extern volatile int cdsm_global_stop;
 extern char *find_local_ip_in_network_cidr(const char *);
 
 static int find_local_index() {
-    if (!open_ips || count == 0) return -1;
+    pthread_rwlock_rdlock(&ips_rwlock);
+    if (!open_ips || count == 0) { pthread_rwlock_unlock(&ips_rwlock); return -1; }
     char *local = find_local_ip_in_network_cidr(cidr);
-    if (!local) return -1;
+    if (!local) { pthread_rwlock_unlock(&ips_rwlock); return -1; }
     for (int i=0;i<count;i++) {
-        if (strcmp(open_ips[i], local)==0) { free(local); return i; }
+        if (strcmp(open_ips[i], local)==0) { free(local); pthread_rwlock_unlock(&ips_rwlock); return i; }
     }
     free(local);
+    pthread_rwlock_unlock(&ips_rwlock);
     return -1;
 }
 
 // Fonction pour attendre la réception du jeton
 static int elect_initial_token_holder() {
+    pthread_rwlock_rdlock(&ips_rwlock);
     if (!open_ips || count <= 1) {
+        pthread_rwlock_unlock(&ips_rwlock);
         has_jeton = 1;
         printf("[jeton] Aucun/unique noeud détecté (count=%d) -> possession immédiate du jeton\n", count);
         return 1;
@@ -142,9 +146,11 @@ static int elect_initial_token_holder() {
             /*printf("[jeton] Élu détenteur initial (IP minimale %s)\n", local);*/
         }
         free(local);
+        pthread_rwlock_unlock(&ips_rwlock);
         return 1; // détient le jeton
     }
     free(local);
+    pthread_rwlock_unlock(&ips_rwlock);
     return 0; // doit attendre
 }
 
@@ -194,12 +200,15 @@ void wait_for_jeton() {
 
 // Fonction pour envoyer le jeton au prochain nœud de l'anneau
 void release_jeton() {
-    if (!open_ips || count <= 1) { has_jeton = 1; return; }
+    pthread_rwlock_rdlock(&ips_rwlock);
+    if (!open_ips || count <= 1) { pthread_rwlock_unlock(&ips_rwlock); has_jeton = 1; return; }
     int my_index = find_local_index();
+    /* find_local_index already releases lock; reacquire for consistent view */
+    if (my_index >=0) pthread_rwlock_rdlock(&ips_rwlock);
     if (my_index < 0) { fprintf(stderr, "[jeton] Impossible de déterminer l'index local\n"); return; }
     if (count == 1) { /* single node cluster */
         has_jeton = 1; // on garde le jeton
-        return;
+        pthread_rwlock_unlock(&ips_rwlock); return;
     }
     int next = (my_index + 1) % count;
     if (next == my_index) { has_jeton = 1; return; }
@@ -209,7 +218,7 @@ void release_jeton() {
     struct sockaddr_in server_addr; memset(&server_addr,0,sizeof(server_addr));
     server_addr.sin_family = AF_INET;
     server_addr.sin_port = htons(8081);
-    if (inet_pton(AF_INET, open_ips[next], &server_addr.sin_addr) != 1) { perror("inet_pton"); close(sockfd); return; }
+    if (inet_pton(AF_INET, open_ips[next], &server_addr.sin_addr) != 1) { perror("inet_pton"); close(sockfd); pthread_rwlock_unlock(&ips_rwlock); return; }
     if (connect(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) == -1) { perror("connect"); close(sockfd); return; }
     char buffer[1] = {'1'};
     if (send(sockfd, buffer, 1, 0) == 1) {
@@ -218,6 +227,7 @@ void release_jeton() {
     } else {
         perror("send");
     }
+    pthread_rwlock_unlock(&ips_rwlock);
     close(sockfd);
 }
 
