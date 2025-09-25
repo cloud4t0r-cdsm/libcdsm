@@ -61,7 +61,7 @@ Exemple d’utilisation :
 
 ```sh
 ./sample <cidr> <port>
-```text
+```
 
 Dans votre code :
 
@@ -274,56 +274,6 @@ Pseudo-code parsing:
    if (epoch > local_epoch) accept
    else if (epoch == local_epoch && !initialized) accept
    else ignore
-   ```text
-
-## Troubleshooting
-
-Cas fréquents et résolutions.
-
-```text
-Symptôme: cdsm_init semble bloqué indéfiniment
-Cause possible:
-   - Aucun snapshot reçu et pas de mutation locale
-   - Pas encore de first_scan_done (si scan initial échoué)
-Action:
-   - Vérifier logs [cdsm_init] + forcer une mutation locale
-   - Vérifier que le port token (8081) est ouvert
-
-Symptôme: epoch ne change jamais
-Cause:
-   - Aucune écriture significative (SHM toujours zéro)
-Action:
-   - Écrire un octet != 0
-   - Vérifier update_dsm actif
-
-Symptôme: CRC invalide récurrent
-Causes:
-   - Corruption réseau
-   - Mauvaise clé (token différent sur un nœud)
-Action:
-   - Vérifier que tous les nœuds utilisent le même token
-   - Activer traces supplémentaires sur émission/réception
-
-Symptôme: Nœud tardif reste avec SHM vide
-Cause:
-   - Producteur n'a pas encore flush pending_init (pas eu le jeton)
-Action:
-   - Attendre une rotation complète
-   - Confirmer que pending_init contient l'IP (log debug à ajouter si besoin)
-
-Symptôme: Ordre IP surprenant (42 avant 5)
-Cause:
-   - Tri lexicographique
-Action:
-   - Implémenter tri numérique (parse octets) si crucial
-
-Symptôme: Pas de réception de jeton
-Causes:
-   - Port 8081 filtré
-   - Jeton perdu (crash émetteur)
-Action:
-   - Relancer le nœud supposé détenteur initial (IP min)
-   - Ajouter future logique de ré-élection (TODO)
 ```
 
 ## Schéma cycle du jeton
@@ -533,6 +483,56 @@ Termes clés utilisés dans la bibliothèque.
 - Anneau logique: Ordre déterministe (tri lexical d'IP) utilisé pour circulation du jeton.
 - Broadcast: Diffusion (actuelle point-à-point vers tous les pairs) d'un snapshot suite à une mutation.
 
+```
+
+## Troubleshooting
+
+Cas fréquents et résolutions.
+
+```text
+Symptôme: cdsm_init semble bloqué indéfiniment
+Cause possible:
+   - Aucun snapshot reçu et pas de mutation locale
+   - Pas encore de first_scan_done (si scan initial échoué)
+Action:
+   - Vérifier logs [cdsm_init] + forcer une mutation locale
+   - Vérifier que le port token (8081) est ouvert
+
+Symptôme: epoch ne change jamais
+Cause:
+   - Aucune écriture significative (SHM toujours zéro)
+Action:
+   - Écrire un octet != 0
+   - Vérifier update_dsm actif
+
+Symptôme: CRC invalide récurrent
+Causes:
+   - Corruption réseau
+   - Mauvaise clé (token différent sur un nœud)
+Action:
+   - Vérifier que tous les nœuds utilisent le même token
+   - Activer traces supplémentaires sur émission/réception
+
+Symptôme: Nœud tardif reste avec SHM vide
+Cause:
+   - Producteur n'a pas encore flush pending_init (pas eu le jeton)
+Action:
+   - Attendre une rotation complète
+   - Confirmer que pending_init contient l'IP (log debug à ajouter si besoin)
+
+Symptôme: Ordre IP surprenant (42 avant 5)
+Cause:
+   - Tri lexicographique
+Action:
+   - Implémenter tri numérique (parse octets) si crucial
+
+Symptôme: Pas de réception de jeton
+Causes:
+   - Port 8081 filtré
+   - Jeton perdu (crash émetteur)
+Action:
+   - Relancer le nœud supposé détenteur initial (IP min)
+   - Ajouter future logique de ré-élection (TODO)
 ```
 
 ## Changelog synthetique recent
