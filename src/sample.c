@@ -1,5 +1,6 @@
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include "libcdsm.h"
 
 
@@ -13,25 +14,36 @@ int main(int argc, char *argv[]) {
     int cport = atoi(argv[2]);
     //
     // Initialisation de la mémoire partagée
-    cdsm_shm_info_t* shm_info = cdsm_init(ctoken,ccidr,cport,sizeof(int));
+    struct memvars {
+	    int count;
+	    char text[256];
+    };
+    typedef struct memvars *SHARED;
+    SHARED mem;
+
+    cdsm_shm_info_t* shm_info = cdsm_init(ctoken,ccidr,cport,sizeof(struct memvars));
     if (!shm_info) {
         return EXIT_FAILURE;
     }
 
     // Exemple d'utilisation : lire la valeur du compteur
-    int* counter = (int*) shm_info->shm_ptr;
-    *counter = 0; // Initialisation
+    /*int* counter = (int*) shm_info->shm_ptr; */
+    mem=(SHARED)shm_info->shm_ptr; 
 
+while (mem->count < 10) {
     // Laisser le thread s'exécuter pendant un moment
     getchar();
 
-    (*counter)++;
+    mem->count++;
+    strcpy(mem->text,"test cloud4t0r ");
+    mem->text[14]=(char)(mem->count + 31);
 
     getchar();
 
-    printf("[counter=%d]\n",*counter);
-
-    getchar();
+    printf("[counter=%d]\n",mem->count);
+    printf("[text=%s]\n",mem->text);
+}
+    /*getchar();*/
 
     printf("[avant cdsm_cleanup]\n");
     // Nettoyage
