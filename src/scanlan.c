@@ -192,59 +192,50 @@ void* update_ips(void* arg) {
     unsigned int old_count=count;
     while (! shm_info->stop_thread) {
         unsigned int previous_count = count; /* capture avant scan */
-        int new_count = 0;
-        char** new_ips = generate_ips(cidr, port, &new_count);
-        pthread_rwlock_rdlock(&ips_rwlock);
-        unsigned int snapshot_old_count = count; /* existing global count for diff */
-        char **snapshot_open_ips = open_ips;
-        pthread_rwlock_unlock(&ips_rwlock);
+        char** new_ips = generate_ips(cidr, port, &count);
         if (new_ips) {
             // Déterminer les nouvelles IP ajoutées (avant libération de l'ancienne liste)
             char **added = NULL; int added_cnt = 0;
             char *local_ip_tmp = find_local_ip_in_network_cidr(cidr);
-            if (snapshot_open_ips && snapshot_old_count > 0) {
-                added = malloc(new_count * sizeof(char*));
-                for (int i=0;i<new_count;i++) {
+            if (open_ips && old_count > 0) {
+                added = malloc(count * sizeof(char*));
+                for (int i=0;i<count;i++) {
                     int found = 0;
-                    for (int j=0;j<snapshot_old_count;j++) {
-                        if (strcmp(new_ips[i], snapshot_open_ips[j])==0) { found = 1; break; }
+                    for (int j=0;j<old_count;j++) {
+                        if (strcmp(new_ips[i], open_ips[j])==0) { found = 1; break; }
                     }
                     if (!found) {
                         if (local_ip_tmp && strcmp(new_ips[i], local_ip_tmp)==0) continue; /* ne pas s'ajouter soi-même */
                         added[added_cnt++] = new_ips[i];
                     }
                 }
-            } else if (new_count > 0) {
+            } else if (count > 0) {
                 // Cas: premier scan de CE processus. Il vient d'arriver, il ne doit PAS initialiser les autres.
                 // -> Ne rien mettre dans added (les autres le verront sur leur prochain scan et l'initialiseront).
             }
-            // Mise à jour atomique protégée par write lock
-            pthread_rwlock_wrlock(&ips_rwlock);
-            char **old_list = open_ips; int old_list_count = count;
-            open_ips = new_ips; count = new_count;
+            // Libération de l'ancienne liste
+            if (open_ips){
+               for (int i = 0; i < old_count; ++i) free(open_ips[i]);
+               free(open_ips);
+	    }
+            // Mise à jour des variables globales
+            open_ips = new_ips;
+            // Tri lexicographique déterministe de l'anneau via qsort
             if (count > 1) qsort(open_ips, count, sizeof(char*), cmp_ip_ptr);
-            pthread_rwlock_unlock(&ips_rwlock);
-            // Libération en dehors de la section critique
-            if (old_list){
-               for (int i = 0; i < old_list_count; ++i) free(old_list[i]);
-               free(old_list);
-            }
             printf("Liste des IPs mise à jour (triée).\n");
-            old_count = new_count; /* synchroniser pour prochaine libération */
+            old_count = count; /* synchroniser pour prochaine libération */
             // Ensemencement du jeton si nous étions seuls et que des pairs apparaissent
-            if (previous_count <= 1 && new_count > 1 && has_jeton) {
-                printf("[jeton] Pairs découverts (count=%u) -> passage initial du jeton\n", new_count);
+            if (previous_count <= 1 && count > 1 && has_jeton) {
+                printf("[jeton] Pairs découverts (count=%u) -> passage initial du jeton\n", count);
                 release_jeton();
             }
             // Ajout des nouveaux noeuds dans la file d'attente d'initialisation (flush plus tard si pas le jeton)
             if (added_cnt > 0) {
                 int eligible_immediate = 0;
                 if (has_jeton) eligible_immediate = 1;
-                else if (new_count > 1) {
+                else if (count > 1) {
                     // Vérifier si nous serions élu (IP minimale) => alors on peut pousser immédiatement pour accélérer
-                    pthread_rwlock_rdlock(&ips_rwlock);
                     if (open_ips && open_ips[0] && local_ip_tmp && strcmp(open_ips[0], local_ip_tmp)==0) eligible_immediate = 1;
-                    pthread_rwlock_unlock(&ips_rwlock);
                 }
                 // Vérifier contenu SHM non vide (au moins un octet != 0) avant d'envoyer
                 int shm_non_vide = 0;

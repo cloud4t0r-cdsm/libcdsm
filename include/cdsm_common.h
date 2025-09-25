@@ -5,7 +5,7 @@ uint64_t cdsm_get_epoch();
 #include <semaphore.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
-#include <pthread.h> /* nécessaire pour pthread_rwlock_t */
+#include <pthread.h>
 
 // Structure pour stocker les informations de la mémoire partagée
 #include "cdsm_shm.h"
@@ -57,14 +57,7 @@ int port;
 int count;
 char** open_ips;
 /* Protection RW pour open_ips + count (accès concurrents multi-threads) */
-pthread_rwlock_t ips_rwlock; /* writer: update_ips, readers: broadcast/jeton/initialisation */
 extern volatile int cdsm_global_stop; /* drapeau d'arrêt global pour threads blocants */
-
-/* Macros d'aide pour accès protégés à la liste des IPs */
-#define IPS_RDLOCK()   pthread_rwlock_rdlock(&ips_rwlock)
-#define IPS_RDUNLOCK() pthread_rwlock_unlock(&ips_rwlock)
-#define IPS_WRLOCK()   pthread_rwlock_wrlock(&ips_rwlock)
-#define IPS_WRUNLOCK() pthread_rwlock_unlock(&ips_rwlock)
 #else
 extern int has_jeton;
 extern const char * token;
@@ -73,7 +66,6 @@ extern int port;
 extern int count;
 extern char** open_ips;
 extern volatile int cdsm_global_stop;
-extern pthread_rwlock_t ips_rwlock; /* rwlock partagé (lecteurs multiples) */
 #endif
 
 /* Prototypes pour gestion file d'attente initialisation nouveaux noeuds */

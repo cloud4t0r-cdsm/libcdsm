@@ -41,7 +41,6 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     port=cl_port;
     count=0;
     open_ips=NULL;
-    pthread_rwlock_init(&ips_rwlock, NULL);
     sprintf(shm_name,"/cdsm_shm_%s",token);
     sprintf(sem_name,"/cdsm_sem_%s",token);
 
@@ -137,13 +136,11 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         /* Vérifier si nous sommes l'IP minimale (détenteur initial potentiel du jeton) */
         char *local = find_local_ip_in_network_cidr(cidr);
         int is_min = 0;
-        pthread_rwlock_rdlock(&ips_rwlock);
         if (local && open_ips && count > 0) {
             const char *min_ip = open_ips[0];
             for (int i=1;i<count;i++) if (strcmp(open_ips[i], min_ip) < 0) min_ip = open_ips[i];
             if (min_ip && strcmp(local, min_ip)==0) is_min = 1;
         }
-        pthread_rwlock_unlock(&ips_rwlock);
         if (local) free(local);
         if (is_min) break; /* nous allons produire l'init à la première mutation */
         /* Sinon on attend qu'un snapshot arrive */
@@ -153,10 +150,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         usleep(100000); /* 100 ms */
         spin_ms += 100;
     }
-    pthread_rwlock_rdlock(&ips_rwlock);
-    int local_count_snapshot = count;
-    pthread_rwlock_unlock(&ips_rwlock);
-    if (!shm_info->shm_initialized && local_count_snapshot <= 1) {
+    if (!shm_info->shm_initialized && count <= 1) {
         /* Considérer initialisé (vide) si seul */
         pthread_mutex_lock(&shm_info->lock);
         if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
@@ -209,7 +203,6 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
        for (int i = 0; i < count; ++i) free(open_ips[i]);
        free(open_ips);
        }
-    pthread_rwlock_destroy(&ips_rwlock);
 }
 
 /*int main() {

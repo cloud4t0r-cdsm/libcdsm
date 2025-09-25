@@ -29,11 +29,7 @@ void* update_dsm(void* );
 
 // Nouvelle fonction : diffusion à tous les noeuds connus sauf soi
 static void broadcast_shm_to_cluster(void* data, size_t size) {
-    pthread_rwlock_rdlock(&ips_rwlock);
-    int local_count = count;
-    char **local_open_ips = open_ips;
-    if (!local_open_ips || local_count == 0) {
-        pthread_rwlock_unlock(&ips_rwlock);
+    if (!open_ips || count == 0) {
         printf("[broadcast] Aucun noeud découvert -> diffusion ignorée.\n");
         return;
     }
@@ -61,8 +57,8 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
     memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
     memcpy(w, cipher, cipher_len);
-    for (int i=0; i<local_count; ++i) {
-        const char *ip = local_open_ips[i];
+    for (int i=0; i<count; ++i) {
+        const char *ip = open_ips[i];
         if (local && strcmp(local, ip)==0) continue; // ne pas s'auto-envoyer
         attempts++;
         connection_info_t conn_info;
@@ -79,7 +75,6 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
         close(conn_info.sockfd);
     }
     if (local) free(local);
-    pthread_rwlock_unlock(&ips_rwlock);
     free(obuf);
     free(cipher);
     printf("[broadcast] Terminé: %d/%d succès.\n", success, attempts);
