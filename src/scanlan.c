@@ -258,6 +258,11 @@ void* update_ips(void* arg) {
                 if (added) free(added);
             } else if (added) free(added);
             if (local_ip_tmp) free(local_ip_tmp);
+            if (!shm_info->first_scan_done) {
+                pthread_mutex_lock(&shm_info->lock);
+                if (!shm_info->first_scan_done) shm_info->first_scan_done = 1;
+                pthread_mutex_unlock(&shm_info->lock);
+            }
         }
 
         // Pause avant la prochaine mise à jour

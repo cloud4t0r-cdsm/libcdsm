@@ -140,7 +140,13 @@ void* update_dsm(void* arg) {
                 release_jeton();
             }
         } else if (changed) {
-            previous_crc = current_crc; // single node: juste mettre à jour
+            /* Seul dans le cluster : on considère la mutation comme donnant un état initial significatif.
+               Incrémenter aussi l'epoch pour conserver la monotonie quand un pair arrivera plus tard. */
+            pthread_mutex_lock(&shm_info->lock);
+            shm_info->shm_epoch++;
+            if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
+            pthread_mutex_unlock(&shm_info->lock);
+            previous_crc = current_crc; // single node: mémoriser le nouvel état
         }
 
         usleep(100000); // 100 ms

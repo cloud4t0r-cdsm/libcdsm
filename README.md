@@ -7,6 +7,30 @@ Bibliothèque C pour la synchronisation et le partage de mémoire distribuée su
 
 libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluster via la mémoire partagée POSIX, des sémaphores, des threads et des communications réseau TCP. Elle intègre la découverte automatique des membres du cluster, la gestion d’un jeton de coordination, la compression/chiffrement des données échangées, et un système de logs avancé.
 
+## Table des matières
+
+1. [Fonctionnalités principales](#fonctionnalités-principales)
+2. [Installation](#installation)
+3. [Utilisation](#utilisation)
+4. [Architecture](#architecture)
+5. [Flux d'initialisation des nouveaux nœuds](#flux-dinitialisation-des-nouveaux-nœuds)
+6. [Versionnement / Epoch](#versionnement--epoch-de-la-shm-et-initialisation-bloquante)
+7. [Réinitialisation proactive de la SHM](#réinitialisation-proactive-de-la-shm)
+8. [Gestion du jeton](#gestion-du-jeton)
+9. [Schéma élection IP](#schema-election-ip)
+10. [Schéma cycle du jeton](#schema-cycle-du-jeton)
+11. [Format header binaire](#format-header-binaire)
+12. [FAQ](#faq-extraits)
+13. [Schéma protocole réseau](#schema-protocole-reseau)
+14. [Schéma global](#schema-global)
+15. [Glossaire](#glossaire)
+16. [Troubleshooting](#troubleshooting)
+17. [Changelog](#changelog-synthetique-recent)
+18. [Securite](#securite)
+19. [Contribuer](#contribuer)
+20. [Licence](#licence)
+
+
 ## Fonctionnalités principales
 
 - Découverte automatique des nœuds du cluster (scan réseau CIDR)
@@ -37,7 +61,7 @@ Exemple d’utilisation :
 
 ```sh
 ./sample <cidr> <port>
-```
+```text
 
 Dans votre code :
 
@@ -56,27 +80,31 @@ cdsm_cleanup(shm_info);
 
 ## Flux d'initialisation des nouveaux nœuds
 
-Lorsqu'un nouveau nœud rejoint le cluster, il doit recevoir l'état courant de la mémoire partagée (SHM) pour être cohérent. Ce processus est volontairement découplé de la découverte réseau afin d'éviter des envois précipités ou redondants.
+Lorsqu'un nouveau nœud rejoint le cluster, il doit recevoir l'état courant de la mémoire partagée (SHM) pour être cohérent. Le processus combine désormais un SCAN INITIAL SYNCHRONISÉ (effectué dans `cdsm_init`) puis des scans périodiques parallèles. L'objectif est de réduire la latence décisionnelle (savoir rapidement si l'on est seul ou IP minimale) et d'éviter des envois précipités ou redondants.
 
 ### Étapes
 
-1. Scan réseau périodique (`update_ips`)
-   - Découvre les nœuds accessibles via le CIDR fourni.
-   - Construit une liste triée d'IP (`open_ips`) pour l'anneau logique du jeton.
-   - Sur un nœud déjà présent : il détecte les nouvelles IP et les ajoute à la file d'attente d'initialisation (`pending_init`).
-   - Sur un nœud qui démarre et voit déjà plusieurs pairs : il NE met personne en file (il attend d'être initialisé par eux).
-2. File d'attente (`pending_init`)
+1. Scan initial synchronisé (NOUVEAU)
+   - Exécuté une seule fois dans `cdsm_init` juste après le lancement des threads.
+   - Remplit immédiatement `open_ips` / `count` et marque `first_scan_done=1`.
+   - Permet d'éviter d'attendre jusqu'à 20s (intervalle du scan périodique) avant de savoir si l'on est seul.
+2. Scan réseau périodique (`update_ips`)
+   - Continue ensuite son cycle (ex: toutes les 20s) pour détecter arrivées / départs.
+   - Construit / maintient la liste triée d'IP (`open_ips`).
+   - Sur un nœud déjà présent : nouvelles IP -> ajout potentiel à `pending_init` (si SHM non vide ou snapshot vide autorisé).
+   - Sur un nœud entrant : il n'enfile pas les autres (il attend d'être initialisé).
+3. File d'attente (`pending_init`)
    - Stocke les IP des nœuds à synchroniser.
    - Pas de duplication (filtrage interne).
    - Pas d'ajout de l'IP locale.
-3. Déclenchement d'un flush
+4. Déclenchement d'un flush
    - Le flush (envoi de la SHM ou d'un snapshot vide) se produit quand le nœud détient le jeton.
-   - NOUVEAU : tant qu'aucune mutation « significative » n'a eu lieu (SHM entièrement zéro), un snapshot INITIAL VIDE est quand même envoyé à chaque nouveau nœud découvert (un par IP) afin qu'il ne reste pas bloqué.
+   - Tant qu'aucune mutation « significative » n'a eu lieu (SHM entière zéro), un snapshot INITIAL VIDE est quand même envoyé (un par IP) pour lever le blocage des entrants.
    - Dès qu'au moins un octet change, les prochains flush contiennent la SHM réelle.
-4. Snapshot sécurisé
+5. Snapshot sécurisé
    - La SHM est copiée sous sémaphore, puis envoyée en TCP aux nouveaux nœuds.
    - Chaque diffusion réussie retire l'IP de la file; en cas d'échec, l'IP reste pour une tentative future.
-5. Circulation continue du jeton
+6. Circulation continue du jeton
    - Même en absence de changements locaux, le jeton circule régulièrement pour permettre à d'autres nœuds de flusher leur file.
 
 ### Pourquoi envoyer désormais un snapshot vide ?
@@ -98,12 +126,15 @@ Le nœud entrant n'essaie jamais d'initialiser les autres : il attend passivemen
 ### Résumé visuel (mis à jour)
 
 ```text
-Découverte IP -> (nouvelle?) -> ajout à pending_init
-                        | (jeton détenu)
-                        +----------> flush (snapshot vide si SHM toute zéro, sinon contenu)
-                        | (sinon)
-                        v
-             Attente rotation du jeton -> flush différé
+SCAN INITIAL (cdsm_init) -> première liste open_ips
+   |
+   v
+Scan périodique -> (nouvelle IP ?) -> enqueue pending_init (si conditions)
+               | (jeton détenu)
+               +--> flush (vide ou plein)
+               | (sinon)
+               v
+          attente rotation jeton -> flush différé
 ```
 
 ### Robustesse et extensions possibles
@@ -141,12 +172,13 @@ Principes :
 - Intégrité : CRC32 (non cryptographiquement forte) + AES-CBC (pas d'authentification) — améliorable via AES-GCM.
 - Pas d’anti-rejeu dédié (l’epoch monotonique couvre les cas simples).
 
-Blocage dans `cdsm_init` :
+Blocage dans `cdsm_init` (MISE À JOUR) :
 
-- Les nœuds non minimaux attendent soit un snapshot (même vide) soit de devenir seuls, soit d'être l'IP minimale.
-- L'IP minimale peut sortir immédiatement et servira de source initiale.
+- Les nœuds non minimaux attendent un snapshot (vidé ou plein) OU qu'une mutation locale survienne (s'ils deviennent producteurs), OU qu'ils soient confirmés seuls (après first_scan).
+- L'IP minimale peut continuer sans snapshot mais ne se marque plus `initialized` tant qu'aucune mutation locale n'a eu lieu (évite de bloquer l'acceptation d'un snapshot égal provenant d'un pair tardif).
+- Une mutation locale en mode solo incrémente immédiatement l'epoch et marque la SHM initialisée (source d'état pour futurs arrivants).
 
-### Réinitialisation proactive de la SHM (NOUVEAU)
+### Réinitialisation proactive de la SHM
 
 Au tout début de `cdsm_init` (immédiatement après le `mmap` du segment POSIX), la zone
 est désormais remise à zéro via `memset(...,0)`. Objectif :
@@ -160,8 +192,7 @@ est désormais remise à zéro via `memset(...,0)`. Objectif :
 Impact :
 
 - Un nœud redémarré ne « ressuscite » pas des données obsolètes localement.
-- Si plusieurs nœuds redémarrent simultanément alors qu'aucun n'avait persisté un état
-   ailleurs, l'état partagé repart légitimement de zéro.
+- Si plusieurs nœuds redémarrent simultanément (sans persistance externe), l'état repart proprement de zéro.
 
 Edge cases / Limitations :
 
@@ -180,6 +211,166 @@ restauration applicative.
 - Rotation : envoi point-à-point sur port 8081 TCP.
 - Utilisation : sérialise les flushs et diffusions.
 - Amélioration potentielle : comparer les IP en format numérique pour un ordre plus intuitif.
+
+## Schéma élection IP
+
+Tri et sélection de l'IP minimale pour déterminer le détenteur initial du jeton.
+
+```text
+Input: open_ips non triée (issue du premier scan)
+Processus:
+   1. Collecte des IP détectées (y compris locale)
+   2. Filtre doublons
+   3. Tri lexicographique croissant (strcmp)
+   4. IP minimale => détention implicite du jeton initial (has_jeton=1)
+
+Cas dynamique:
+   - Arrivée nouvelle IP > min : n'affecte pas le détenteur actuel.
+   - Arrivée nouvelle IP < min : ne « préempte » pas immédiatement; le jeton circule selon ordre actuel.
+   - (Future amélioration) Ré-ordonnancement ou ré-élection possible si besoin de stricte cohérence d'ordre.
+
+Exemple:
+   Découvert: [192.168.0.42, 192.168.0.5, 192.168.0.77]
+   Trié:      [192.168.0.42, 192.168.0.5, 192.168.0.77]  (lexical) -> Note: lexical diffère de tri numérique souhaité
+   (Tri numérique attendu serait: 5 < 42 < 77)
+
+Limitation actuelle: tri purement textuel. Pour un ordre numérique, parser chaque octet.
+```
+
+## Format header binaire
+
+Structure envoyée avant le bloc chiffré+compressé.
+
+```text
+Offset  Taille   Champ           Description
+0       8        epoch (LE)      Compteur logique 64 bits
+8       4        orig_size (LE)  Taille du payload clair (avant compress+chiffre)
+12      4        cipher_size(LE) Taille du bloc chiffré (E)
+16      4        crc32 (LE)      CRC32 calculé sur le bloc chiffré (E)
+20      N        E               Données compressées puis chiffrées
+
+Total header fixe: 20 octets.
+
+Pipeline émission:
+   SHM -> copie -> compress -> encrypt(AES-256-CBC) -> crc32(E) -> header + E -> send
+
+Pipeline réception:
+   recv -> parse header -> valider tailles -> recalcul crc32(E) == crc ? -> epoch logic -> decrypt -> uncompress -> appliquer
+
+Exemple hex (valeurs fictives):
+   epoch=0x0000000000000005
+   orig_size=0x00000100 (256)
+   cipher_size=0x00000138 (312)
+   crc32=0x3A7BC9E1
+   Frame (hex) prefix:
+      05 00 00 00 00 00 00 00 00 01 00 00 38 01 00 00 E1 C9 7B 3A ...
+      |<---- epoch ---->| |orig| |cipher| | crc32  |
+
+Pseudo-code parsing:
+   read(20) -> hdr
+   epoch = le64(hdr[0:8])
+   if (remaining != cipher_size) reject
+   if (crc32(cipher) != hdr_crc) reject
+   if (epoch > local_epoch) accept
+   else if (epoch == local_epoch && !initialized) accept
+   else ignore
+   ```text
+
+## Troubleshooting
+
+Cas fréquents et résolutions.
+
+```text
+Symptôme: cdsm_init semble bloqué indéfiniment
+Cause possible:
+   - Aucun snapshot reçu et pas de mutation locale
+   - Pas encore de first_scan_done (si scan initial échoué)
+Action:
+   - Vérifier logs [cdsm_init] + forcer une mutation locale
+   - Vérifier que le port token (8081) est ouvert
+
+Symptôme: epoch ne change jamais
+Cause:
+   - Aucune écriture significative (SHM toujours zéro)
+Action:
+   - Écrire un octet != 0
+   - Vérifier update_dsm actif
+
+Symptôme: CRC invalide récurrent
+Causes:
+   - Corruption réseau
+   - Mauvaise clé (token différent sur un nœud)
+Action:
+   - Vérifier que tous les nœuds utilisent le même token
+   - Activer traces supplémentaires sur émission/réception
+
+Symptôme: Nœud tardif reste avec SHM vide
+Cause:
+   - Producteur n'a pas encore flush pending_init (pas eu le jeton)
+Action:
+   - Attendre une rotation complète
+   - Confirmer que pending_init contient l'IP (log debug à ajouter si besoin)
+
+Symptôme: Ordre IP surprenant (42 avant 5)
+Cause:
+   - Tri lexicographique
+Action:
+   - Implémenter tri numérique (parse octets) si crucial
+
+Symptôme: Pas de réception de jeton
+Causes:
+   - Port 8081 filtré
+   - Jeton perdu (crash émetteur)
+Action:
+   - Relancer le nœud supposé détenteur initial (IP min)
+   - Ajouter future logique de ré-élection (TODO)
+```
+
+## Schéma cycle du jeton
+
+Diagramme montrant la rotation du jeton, l'utilisation pour les flushs init et la diffusion des mutations.
+
+```text
+Légende:
+   [T]   thread détenteur du jeton actuellement
+   {Q}   pending_init
+   (*)   mutation détectée
+
+Initialisation (plusieurs nœuds):
+   IP triées lexicographiquement -> jeton implicite commence chez IP minimale.
+
+Boucle générale (vue abstraite):
+
+      [T:update_dsm]         {Q vide?}   Mutation?   Action
+      --------------------------------------------------------------
+            oui (jeton)          non         non       -> Passe jeton (tour rapide)
+            oui (jeton)          oui         non       -> Flush init (snapshots) puis passe jeton
+            oui (jeton)          (any)       oui       -> Incr epoch, broadcast snapshot (puis flush init résiduelle), passe jeton
+            non (pas jeton)      (any)       (any)     -> Attend (poll / condition interne)
+
+Séquence rotation (N nœuds triés: A,B,C,...):
+   A détient jeton -> actions -> envoi jeton à B -> B -> ... -> dernier -> renvoi à A.
+
+Cas cluster=1:
+   Jeton resté local (has_jeton=1). Diffusions seulement locales (epoch++) jusqu'à arrivée d'un pair.
+
+Arrivée d'un nouveau nœud D:
+   Découvert par scan d'un détenteur du jeton actuel ou futur.
+   Ajout D -> {Q}. Prochain passage du jeton chez un nœud avec SHM non vide -> flush vers D.
+
+Simultanéité mutation + pending_init:
+   Priorité: (a) flush init avant de diffuser mutation si la mutation transforme la première version non vide? (selon impl actuelle flush puis mutation).
+   Impl actuelle: flush pending_init juste avant l'envoi de la frame mutation (garantit que les nouveaux reçoivent soit snapshot vide, soit snapshot déjà à jour avant l'explosion d'epoch).
+
+Protection contre starvation:
+   Même sans mutation, le jeton tourne périodiquement (en fonction de la logique d'envoi du thread token) permettant de vider {Q}.
+
+Échecs d'envoi de jeton:
+   Si un pair unreachable -> prochain scan peut retirer l'IP; ré-essais simplistes actuellement.
+
+Future amélioration:
+   Timeout explicit sur réception jeton + ré-élection (non implémenté).
+```
 
 ## Bonnes pratiques d'intégration
 
@@ -201,16 +392,159 @@ Q: Pourquoi mon nouveau nœud ne reçoit rien immédiatement ?
 R: Soit la SHM est encore vide, soit le nœud qui vous a détecté n'avait pas le jeton au moment de la découverte. L'envoi interviendra lors d'un prochain passage du jeton.
 
 Q: Et si la SHM ne change jamais ?
-R: Chaque nouveau nœud recevra quand même un snapshot vide (non bloquant). Une écriture réelle déclenchera les incréments d'epoch.
+R: Chaque nouveau nœud recevra quand même un snapshot vide (non bloquant). Une écriture réelle (premier octet != 0) déclenchera l'incrément d'epoch et fige l'initialisation locale.
 
 Q: Peut-on forcer un flush manuel ?
 R: Une fonction utilitaire pourrait être ajoutée (ex: `cdsm_force_flush_pending()`), non implémentée actuellement.
 
 Q: Pourquoi accepter un epoch égal ?
-R: Uniquement pour lever le blocage initial d'un nœud encore non initialisé (`shm_initialized == 0`). Ensuite les epochs égales sont ignorées.
+R: Uniquement pour lever le blocage initial d'un nœud encore non initialisé (`shm_initialized == 0`). Après initialisation, les epochs égales sont ignorées (protection contre relecture tardive ou duplication).
+
+Q: Pourquoi incrémenter l'epoch même quand on est seul ?
+R: Pour garantir qu'un pair rejoignant plus tard avec une SHM vide ne supplantera pas un état déjà produit localement (monotonie stricte de l'epoch).
+
+Q: Que se passe-t-il si deux nœuds démarrent simultanément sans écrire ?
+R: Tous deux restent non initialisés jusqu'à ce que l'un écrive (ou qu'un snapshot vide circule depuis l'IP minimale). Le premier à écrire devient source.
+
+## Schéma global
+
+Diagramme ASCII détaillé du cycle de vie: découverte, initialisation, mutation, diffusion, réception.
+
+```text
+Légende:
+   [TH] thread interne   (update_ips / update_dsm / update_shm / token listener)
+   (Evt) événement       (scan, mutation, réception, jeton)
+   {Q}  file             pending_init
+
+PHASE 1 : Démarrage
+----------------------------------------------
+Process A:
+   cdsm_init()
+      mmap + memset 0 SHM
+      start threads (token, update_dsm, update_shm, update_ips)
+      (Scan initial synchronisé) -> open_ips=[A] count=1 first_scan_done=1
+      Bloque en attente: pas snapshot, pas mutation, seul mais pas encore muté -> reste shm_initialized=0
+
+Process B (plus tard):
+   cdsm_init() -> scan initial -> open_ips=[A,B] (sur B) count=2
+   B n'est pas IP minimale -> B attend snapshot (shm_initialized=0)
+
+PHASE 2 : Découverte côté A (scan périodique)
+----------------------------------------------
+[TH update_ips A] scan -> voit B -> ajoute B à pending_init {Q}
+[TH token / update_dsm A] reçoit jeton -> flush pending_init
+   Cas SHM vide: envoie SNAPSHOT VIDE chiffré/compressé epoch=0 à B
+
+PHASE 3 : Réception côté B
+----------------------------------------------
+[TH update_shm B] reçoit frame
+   Header: epoch=0, crc OK
+   Condition: epoch == local (0) & shm_initialized=0 -> accept
+   Copie SHM (reste vide mais state officialisé) -> shm_initialized=1
+
+PHASE 4 : Première mutation côté A
+----------------------------------------------
+Application écrit octet non nul -> update_dsm détecte changement
+   A est seul détenteur du changement ->
+      lock: shm_epoch++ (devient 1) ; shm_initialized=1
+      broadcast frame epoch=1 aux pairs (dont B)
+
+PHASE 5 : Mise à jour côté B
+----------------------------------------------
+Réception epoch=1 > local(0) -> accepte, remplace SHM, shm_epoch=1
+
+PHASE 6 : Arrivée d'un Process C tardif
+----------------------------------------------
+C scan initial -> open_ips=[A,B,C] ; C attend (non IP min) shm_initialized=0
+Prochain jeton coté A ou B -> pending_init inclut C -> flush snapshot (epoch courant, ex 1)
+C reçoit epoch=1 > 0 -> adopte directement l'état.
+
+Cas mutation solo anticipé:
+   Si A avait muté avant l'arrivée de tout pair:
+      epoch serait passé de 0 -> 1 ; B rejoignant plus tard ne pourrait pas "écraser" A avec epoch=0.
+
+Résumé flux concurrent:
+   update_ips : peuple open_ips et alimente {Q}
+   update_dsm : détecte deltas, incrémente epoch, flush (après jeton)
+   update_shm : reçoit snapshots, applique si epoch supérieur ou égal (condition init)
+   token      : séquence les flushs
+
+## Schéma protocole réseau
+
+Diagramme du pipeline d'émission / réception d'un snapshot (compression + chiffrement + intégrité + décision d'acceptation).
+
+```text
+ÉMISSION (producteur)                                RÉCEPTION (consommateur)
+----------------------                               -------------------------
+Application écrit -> update_dsm détecte ->           Socket listener accepte connexion
+   lock: shm_epoch++                                  recv() toutes les octets
+   copie SHM protégée (sem_wait)                      Extraire header minimal
+   |                                                  |-- epoch (8 octets LE)
+   |--> Buffer clair (plain)                          |-- orig_size (4 LE)
+          compress(zlib) -> cbuf                        |-- cipher_size (4 LE)
+          derive key/iv (SHA256(token))                 |-- crc32 (4 LE)
+          encrypt (AES-256-CBC) -> E                    |-- payload chiffré (E)
+          crc32(E) -> crc                               Vérifier taille attendue
+          Construire frame:                             Recalcul crc32(E)
+             [epoch|orig|cipher|crc|E]                   if crc mismatch -> rejet
+          send(frame)                                   if epoch > local_epoch -> ACCEPT
+                                                                               else if epoch == local_epoch & !shm_initialized -> ACCEPT (init)
+                                                                               else -> IGNORE
+                                                                               Si ACCEPT: decrypt(E) -> decompress -> plain
+                                                                                                sem_wait -> memcpy SHM -> zero tail
+                                                                                                shm_initialized=1 si nouveau
+
+Cas erreurs:
+   - CRC invalide        => log rejet (intégrité)
+   - decrypt fail        => log (clé/IV incohérents ?)
+   - taille header < min => log paquet trop court
+   - epoch obsolète      => log ignoré
+
+Garanties actuelles:
+   - Monotonicité epoch (local increment sur mutation)
+   - Protection lecture après crash (SHM zero init)
+   - Confidentialité (AES-256-CBC) & compression
+   - Intégrité basique (CRC32 sur bloc chiffré)
+
+Limites:
+   - Pas d'authentification forte (pas HMAC / GCM)
+   - Pas d'anti-rejeu hors monotonie epoch
+   - Pas de négociation algo (format figé)
+```
+
+## Glossaire
+
+Termes clés utilisés dans la bibliothèque.
+
+- SHM (Shared Memory): Segment de mémoire partagé POSIX utilisé comme source d'état logique.
+- Snapshot: Copie complète courante de la SHM envoyée à un nœud non initialisé (vide ou pleine).
+- Flush: Action d'envoyer les pending init snapshots lorsque le jeton est détenu.
+- Jeton (Token): Droit logique temporaire de diffuser des snapshots et de sérialiser certaines actions.
+- Epoch: Compteur logique monotonique associé à l'état partagé, incrémenté avant diffusion d'une mutation.
+- pending_init: File d'IP en attente de réception d'un snapshot initial.
+- first_scan_done: Indique qu'au moins un scan réseau (initial ou périodique) a eu lieu.
+- shm_initialized: Flag local confirmant qu'un snapshot (ou une mutation locale) a fixé l'état.
+- Mutation significative: Toute écriture rendant au moins un octet de la SHM non nul (première transition hors « tout zéro »).
+- CRC32: Contrôle de redondance cyclique simple appliqué au bloc chiffré transmis.
+- Compression: Étape zlib appliquée avant chiffrement pour réduire la taille (et améliorer diffusion).
+- Chiffrement: AES-256-CBC avec dérivation clé/IV via SHA256(token).
+- Late joiner: Nœud qui arrive après que des mutations ont déjà eu lieu.
+- Snapshot vide: Paquet d'initialisation dont le payload décompressé est entièrement nul (cas avant première mutation).
+- Anneau logique: Ordre déterministe (tri lexical d'IP) utilisé pour circulation du jeton.
+- Broadcast: Diffusion (actuelle point-à-point vers tous les pairs) d'un snapshot suite à une mutation.
+
+```
+
+## Changelog synthetique recent
+
+- Scan initial synchronisé dans `cdsm_init` (réduction latence de découverte).
+- Suppression de l'auto-initialisation « seul après premier scan » ; initialisation locale seulement après mutation réelle ou snapshot.
+- Incrément de l'epoch désormais effectué aussi en mode solo lors de la première mutation.
+- Acceptation des snapshots `epoch == local` uniquement tant que `shm_initialized == 0`.
+- Réinitialisation proactive de la SHM juste après `mmap` (zéroisation) pour éviter états fantômes.
 
 
-## Sécurité
+## Securite
 
 - Les échanges sont compressés et chiffrés (AES-256)
 - Pensez à sécuriser la gestion des clés et à authentifier les nœuds

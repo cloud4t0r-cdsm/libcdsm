@@ -99,6 +99,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     shm_info->shm_epoch = 1ULL; // epoch initiale
     shm_info->initial_populate_done = 0;
     shm_info->shm_initialized = 0;
+    shm_info->first_scan_done = 0;
     if (pthread_mutex_init(&shm_info->lock, NULL) != 0) {
         perror("pthread_mutex_init");
         sem_unlink(sem_name);
@@ -124,6 +125,38 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     pthread_create(&shm_info->shm_thread2, NULL, update_shm, shm_info); 
     pthread_create(&shm_info->shm_thread3, NULL, update_ips, shm_info);
 
+    /* Comparateur local si non visible depuis scanlan.c */
+    int cmp_ip_ptr(const void *a, const void *b) {
+        const char *const *ia = (const char *const *)a;
+        const char *const *ib = (const char *const *)b;
+        return strcmp(*ia, *ib);
+    }
+
+    /* Scan initial synchronisé (accélère la prise de décision d'initialisation).
+       On exécute une passe de scan ici pour peupler immédiatement open_ips / count
+       sans attendre le premier cycle du thread périodique. */
+    extern char** generate_ips(const char *net_cidr, int port, int* out_count);
+    if (cidr && port > 0) {
+        int initial_count = 0;
+        char **initial_ips = generate_ips(cidr, port, &initial_count);
+        if (initial_ips) {
+            /* Remplacer proprement open_ips existant si déjà alloué (edge case improbable juste après démarrage) */
+            if (open_ips) {
+                for (int i=0;i<count;i++) free(open_ips[i]);
+                free(open_ips);
+            }
+            open_ips = initial_ips;
+            count = initial_count;
+            if (count > 1) qsort(open_ips, count, sizeof(char*), cmp_ip_ptr);
+            pthread_mutex_lock(&shm_info->lock);
+            if (!shm_info->first_scan_done) shm_info->first_scan_done = 1;
+            pthread_mutex_unlock(&shm_info->lock);
+            printf("[cdsm_init] Scan initial effectué (%d hôtes détectés).\n", count);
+        } else {
+            printf("[cdsm_init] Scan initial impossible (generate_ips a retourné NULL).\n");
+        }
+    }
+
     // Enregistrer instance globale pour fonctions auxiliaires (pending init)
     extern cdsm_shm_info_t* cdsm_current_instance;
     cdsm_current_instance = shm_info;
@@ -133,13 +166,15 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     extern char *find_local_ip_in_network_cidr(const char *);
     unsigned int spin_ms = 0;
     while (1) {
-        int initialized; 
+        int initialized, first_scan_local;
         pthread_mutex_lock(&shm_info->lock);
-        initialized = shm_info->shm_initialized; 
+        initialized = shm_info->shm_initialized;
+        first_scan_local = shm_info->first_scan_done;
         pthread_mutex_unlock(&shm_info->lock);
         if (initialized) break; /* snapshot reçu ou écriture locale diffusée */
         if (cdsm_global_stop) break; /* arrêt global */
-        if (count <= 1) break; /* seul dans le cluster -> pas besoin d'attendre */
+        /* Ne conclure "seul" qu'après le premier scan effectif */
+        if (count <= 1 && first_scan_local) break;
         /* Vérifier si nous sommes l'IP minimale (détenteur initial potentiel du jeton) */
         char *local = find_local_ip_in_network_cidr(cidr);
         int is_min = 0;
@@ -157,16 +192,10 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         usleep(100000); /* 100 ms */
         spin_ms += 100;
     }
-    if (!shm_info->shm_initialized && count <= 1) {
-        /* Considérer initialisé (vide) si seul */
-        pthread_mutex_lock(&shm_info->lock);
-        if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
-        pthread_mutex_unlock(&shm_info->lock);
-    }
     if (shm_info->shm_initialized)
         printf("[cdsm_init] Initialisation SHM confirmée (epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
     else
-        printf("[cdsm_init] Initialisation SHM quittée sans snapshot (arrêt ou seul).\n");
+        printf("[cdsm_init] Attente de première mutation locale ou snapshot distant (shm_initialized=0, epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
     return shm_info;
 }
 
