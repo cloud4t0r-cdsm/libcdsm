@@ -757,7 +757,7 @@ Les contributions sont les bienvenues ! Merci de documenter vos modifications 
 
 ## Auteur
 
-- Superbezo (<superbezo@gmail.com>)
+- cloud4t0r (<superbezo@gmail.com>)
 
 ## Licence
 

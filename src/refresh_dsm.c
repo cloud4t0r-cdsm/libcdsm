@@ -14,10 +14,8 @@
 #include <zlib.h> // Pour le calcul du CRC32
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
-extern cdsm_shm_info_t* cdsm_current_instance; /* instance globale */
 
-extern volatile int cdsm_global_stop; /* drapeau d'arrêt défini ailleurs */
-
+extern void Log(unsigned short int mode,char *message);
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void wait_for_jeton();
 extern void release_jeton();
@@ -27,10 +25,17 @@ void cdsm_flush_pending_init();
 unsigned long calculate_crc32(const void *, size_t );
 void* update_dsm(void* );
 
+extern cdsm_shm_info_t* cdsm_current_instance; /* instance globale */
+//
+// Globales
+static char buff[4096]; /* buffer de Logging (file-local) */
+extern volatile int cdsm_global_stop; /* drapeau d'arrêt défini ailleurs */
+
 // Nouvelle fonction : diffusion à tous les noeuds connus sauf soi
 static void broadcast_shm_to_cluster(void* data, size_t size) {
     if (!open_ips || count == 0) {
-        printf("[broadcast] Aucun noeud découvert -> diffusion ignorée.\n");
+        sprintf(buff,"[refres_dsm.c][broadcast] Aucun noeud découvert -> diffusion ignorée.");
+	Log(LOG_INFO,buff);
         return;
     }
     char *local = find_local_ip_in_network_cidr(cidr);
@@ -63,21 +68,25 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
         attempts++;
         connection_info_t conn_info;
         if (establish_connection(&conn_info, ip, port) != 0) {
-            fprintf(stderr, "[broadcast] Connexion échouée vers %s\n", ip);
+            sprintf(buff, "[refres_dsm.c][broadcast] Connexion échouée vers %s\n", ip);
+	    Log(LOG_ERR,buff);
             continue;
         }
         if (cdsm_send_block(conn_info.sockfd, obuf, total) == 0) {
-            printf("[broadcast] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, size, cipher_len, (unsigned long)crc);
+           /* sprintf(buff,"[refres_dsm.c][broadcast] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, size, cipher_len, (unsigned long)crc);
+	    Log(LOG_INFO,buff); */
             success++;
         } else {
-            perror("cdsm_send_block");
+            sprintf(buff,"[refres_dsm.c][broadcast] envoi SHM erreur [%s]", strerror(errno));
+	    Log(LOG_ERR,buff); 
         }
         close(conn_info.sockfd);
     }
     if (local) free(local);
     free(obuf);
     free(cipher);
-    printf("[broadcast] Terminé: %d/%d succès.\n", success, attempts);
+    /*sprintf(buff,"[refres_dsm.c][broadcast] Terminé: %d/%d succès.\n", success, attempts);
+    Log(LOG_INFO,buff); */
 }
 
 // Fonction pour calculer le checksum CRC32
@@ -98,7 +107,7 @@ void* update_dsm(void* arg) {
         sem_post(shm_info->shm_sem);
 
         int changed = (current_crc != previous_crc);
-        if (changed) {
+        /*if (changed) {
             printf("Changement détecté dans la mémoire partagée !\n");
             if (shm_info->shm_size > 0) {
                 printf("Nouveau contenu : ");
@@ -108,7 +117,7 @@ void* update_dsm(void* arg) {
                 if (dump_len < shm_info->shm_size) printf("...");
                 printf("\n");
             }
-        }
+        }*/
 
         if (!cdsm_global_stop && count > 1) {
             wait_for_jeton(); // circulation régulière

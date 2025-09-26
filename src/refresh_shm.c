@@ -20,6 +20,8 @@ extern int establish_connection(connection_info_t* , const char* , int );
 extern char *find_local_ip_in_network_cidr(const char *);
 void* update_shm(void* ); 
 
+//Globales
+static char buff[4096]; /* buffer de Logging (file-local) */
 
 // Prépare le socket d'écoute s'il n'est pas déjà créé
 static int ensure_listener(cdsm_shm_info_t *shm_info) {
@@ -30,13 +32,15 @@ static int ensure_listener(cdsm_shm_info_t *shm_info) {
     char* local_ip = find_local_ip_in_network_cidr(cidr); // Récupération de l'IP
 
     if (!local_ip) {
-        fprintf(stderr, "Aucune IP trouvée pour le CIDR\n");
+        sprintf(buff, "[refresh_shm.c] Aucune IP trouvée pour le CIDR");
+        Log(LOG_ERR,buff);
         return -1;
     }
 
     // Création du socket
     if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == -1) {
-        perror("socket failed");
+        sprintf(buff, "[refresh_shm.c] Error socket : %s",strerror(errno));
+        Log(LOG_ERR,buff);
         free(local_ip);
         return -1;
     }
@@ -47,7 +51,8 @@ static int ensure_listener(cdsm_shm_info_t *shm_info) {
     
     // Conversion de l'IP locale en format réseau
     if (inet_pton(AF_INET, local_ip, &address.sin_addr) != 1) {
-        perror("inet_pton");
+        sprintf(buff, "[refresh_shm.c] Error inet_pton : %s",strerror(errno));
+        Log(LOG_ERR,buff);
         free(local_ip);
         close(server_fd);
         return -1;
@@ -55,7 +60,8 @@ static int ensure_listener(cdsm_shm_info_t *shm_info) {
 
     // Options du socket
     if (setsockopt(server_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt))) {
-        perror("setsockopt");
+        sprintf(buff, "[refresh_shm.c] Error setsockopt : %s",strerror(errno));
+        Log(LOG_ERR,buff);
         free(local_ip);
         close(server_fd);
         return -1;
@@ -63,7 +69,8 @@ static int ensure_listener(cdsm_shm_info_t *shm_info) {
 
     // Bind spécifique à l'interface
     if (bind(server_fd, (struct sockaddr*)&address, sizeof(address)) < 0) {
-        perror("bind failed");
+        sprintf(buff, "[refresh_shm.c] Error bind : %s",strerror(errno));
+        Log(LOG_ERR,buff);
         free(local_ip);
         close(server_fd);
         return -1;
@@ -73,7 +80,8 @@ static int ensure_listener(cdsm_shm_info_t *shm_info) {
 
     // Mise en écoute des connexions entrantes
     if (listen(server_fd, 5) < 0) {
-        perror("listen");
+        sprintf(buff, "[refresh_shm.c] Error listen : %s",strerror(errno));
+        Log(LOG_ERR,buff);
         close(server_fd);
         return -1;
     }
@@ -81,7 +89,8 @@ static int ensure_listener(cdsm_shm_info_t *shm_info) {
     int flags = fcntl(server_fd, F_GETFL, 0);
     fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
     shm_info->listener_fd = server_fd;
-    printf("Listener prêt sur %d.\n", port);
+    sprintf(buff, "[refresh_shm.c] Listener prêt sur %d.",port);
+    Log(LOG_INFO,buff);
     return 0;
 }
 
@@ -162,19 +171,24 @@ void* update_shm(void* arg) {
                             pthread_mutex_lock(&shm_info->lock);
                             if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
                             pthread_mutex_unlock(&shm_info->lock);
-                            if (accept_equal_epoch_uninit)
-                                printf("[recv] SHM initialisée (epoch identique=%llu accepté car local non initialisé, orig=%u, chiffré=%u, crc32=0x%08x)\n", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
+                            /*if (accept_equal_epoch_uninit) {
+                                sprintf(buff,"[refresh_shm.c][recv] SHM initialisée (epoch identique=%llu accepté car local non initialisé, orig=%u, chiffré=%u, crc32=0x%08x)", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
+                                Log(LOG_INFO,buff);
                             else
-                                printf("[recv] SHM mise à jour (epoch=%llu, orig=%u, chiffré=%u, crc32=0x%08x)\n", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
+                                sprintf(buff,"[refresh_shm.c][recv] SHM mise à jour (epoch=%llu, orig=%u, chiffré=%u, crc32=0x%08x)", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
+                                Log(LOG_INFO,buff);
+			    }*/
                         } else {
-                            printf("[recv] Échec déchiffrement/décompression (epoch=%llu)\n", (unsigned long long)incoming_epoch);
+                            sprintf(buff,"[refresh_shm.c][recv] Echec déchiffrement/décompression (epoch=%llu)", (unsigned long long)incoming_epoch);
+                            Log(LOG_ERR,buff);
                         }
                         if (plain) free(plain);
                     } else if (bad_crc) {
-                        printf("[recv] SHM ignorée: CRC invalide (epoch=%llu, attendu=0x%08lx, reçu=0x%08x)\n", (unsigned long long)incoming_epoch, calc_crc, incoming_crc);
-                    } else {
-                        printf("[recv] SHM ignorée: epoch obsolète ou égale (reçue=%llu, locale=%llu)\n", (unsigned long long)incoming_epoch, (unsigned long long)shm_info->shm_epoch);
-                    }
+                        sprintf(buff,"[refresh_shm.c][recv] SHM ignorée: CRC invalide (epoch=%llu, attendu=0x%08lx, reçu=0x%08x)", (unsigned long long)incoming_epoch, calc_crc, incoming_crc);
+                        Log(LOG_ERR,buff);
+                    } /*else {
+                        sprintf(buff,"[refresh_shm.c][recv] SHM ignorée: epoch obsolète ou égale (reçue=%llu, locale=%llu)", (unsigned long long)incoming_epoch, (unsigned long long)shm_info->shm_epoch);
+                    }*/
                 }
             }
         }

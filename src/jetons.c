@@ -20,6 +20,20 @@ extern cdsm_shm_info_t* cdsm_current_instance;
 // Accès global à la structure partagée pour flush init (exposé via prototypes existants)
 extern char *find_local_ip_in_network_cidr(const char *);
 
+// Variables globales
+extern int has_jeton;
+extern char **open_ips;
+extern int count;
+extern const char *cidr;
+extern volatile int cdsm_global_stop;
+extern char *find_local_ip_in_network_cidr(const char *);
+static char buff[4096]; /* buffer de Logging (file-local) */
+/* Tables dynamiques alignées sur open_ips (reconstruites lors des scans) */
+int *cdsm_token_fail_counts = NULL; /* échecs consécutifs d'envoi du jeton */
+time_t cdsm_last_token_sent = 0;
+time_t cdsm_last_token_recv = 0;
+int cdsm_relection_in_progress = 0;
+
 // Enqueue d'une IP à initialiser
 static int ip_already_pending(cdsm_shm_info_t *inst, const char *ip) {
     for (int i=0;i<inst->pending_init_count;i++) if (strcmp(inst->pending_init[i], ip)==0) return 1; return 0;
@@ -34,7 +48,8 @@ void cdsm_enqueue_pending_init(const char *ip) {
         inst->pending_init = n; inst->pending_init_capacity = newcap;
     }
     inst->pending_init[inst->pending_init_count++] = strdup(ip);
-    printf("[init-queue] Ajout %s (total=%d)\n", ip, inst->pending_init_count);
+    sprintf(buff,"[jeton.c][init-queue] Ajout %s (total=%d)\n", ip, inst->pending_init_count);
+    Log(LOG_INFO,buff);
     pthread_mutex_unlock(&inst->lock);
 }
 
@@ -62,7 +77,8 @@ void cdsm_flush_pending_init() {
         // Ne pas initialiser soi-même
         char *local = find_local_ip_in_network_cidr(cidr); int self = (local && strcmp(local, ip)==0); if (local) free(local); if (self) { free(inst->pending_init[i]); continue; }
         connection_info_t ci; if (establish_connection(&ci, ip, port) != 0) {
-            fprintf(stderr, "[init-queue] Connexion échouée vers %s (sera retentée)\n", ip);
+            sprintf(buff, "[jeton.c][init-queue] Connexion échouée vers %s (sera retentée)\n", ip);
+            Log(LOG_ERR,buff);
             inst->pending_init[write_idx++] = inst->pending_init[i];
             continue;
         }
@@ -86,10 +102,14 @@ void cdsm_flush_pending_init() {
             memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
             memcpy(w, cipher, cipher_len);
             if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
-                if (sending_empty)
-                    printf("[init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, cipher_len, (unsigned long)crc);
-                else
-                    printf("[init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len, (unsigned long)crc);
+                if (sending_empty){
+                    sprintf(buff,"[jeton.c][init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, cipher_len, (unsigned long)crc);
+                    Log(LOG_INFO,buff);
+		}
+                else{
+                    sprintf(buff,"[jeton.c][init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len, (unsigned long)crc);
+                    Log(LOG_INFO,buff);
+		}
                 free(inst->pending_init[i]);
             } else {
                 perror("[init-queue] envoi");
@@ -107,19 +127,7 @@ void cdsm_flush_pending_init() {
 }
 
 
-// Variables globales
-extern int has_jeton;
-extern char **open_ips;
-extern int count;
-extern const char *cidr;
-extern volatile int cdsm_global_stop;
-extern char *find_local_ip_in_network_cidr(const char *);
 
-/* Tables dynamiques alignées sur open_ips (reconstruites lors des scans) */
-int *cdsm_token_fail_counts = NULL; /* échecs consécutifs d'envoi du jeton */
-time_t cdsm_last_token_sent = 0;
-time_t cdsm_last_token_recv = 0;
-int cdsm_relection_in_progress = 0;
 
 static void cdsm_reset_fail_table() {
     if (cdsm_token_fail_counts) { free(cdsm_token_fail_counts); cdsm_token_fail_counts = NULL; }
@@ -148,7 +156,8 @@ static int find_local_index() {
 static int elect_initial_token_holder() {
     if (!open_ips || count <= 1) {
         has_jeton = 1;
-        printf("[jeton] Aucun/unique noeud détecté (count=%d) -> possession immédiate du jeton\n", count);
+        sprintf(buff,"[jeton.c] Aucun/unique noeud détecté (count=%d) -> possession immédiate du jeton\n", count);
+	Log(LOG_INFO,buff);
         return 1;
     }
     char *local = find_local_ip_in_network_cidr(cidr);
@@ -158,7 +167,8 @@ static int elect_initial_token_holder() {
     if (strcmp(local, min_ip)==0) {
         if (!has_jeton) {
             has_jeton = 1;
-            /*printf("[jeton] Élu détenteur initial (IP minimale %s)\n", local);*/
+            sprintf(buff,"[jeton.c] Élu détenteur initial (IP minimale %s)\n", local);
+	    Log(LOG_INFO,buff);
         }
         free(local);
         return 1; // détient le jeton
@@ -170,7 +180,7 @@ static int elect_initial_token_holder() {
 // Attente passive tant que le listener n'a pas attribué le jeton
 static void wait_passive_for_token() {
     if (has_jeton) return;
-    printf("[jeton] Attente passive d'obtention du jeton...\n");
+    /*printf("[jeton.c] Attente passive d'obtention du jeton...\n");*/
     while (!has_jeton && !cdsm_global_stop) usleep(50000); // 50ms
 }
 
@@ -185,7 +195,8 @@ void* token_listener_thread(void *arg) {
     if (bind(sockfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("[jeton-listener] bind"); close(sockfd); return NULL; }
     if (listen(sockfd, 16) < 0) { perror("[jeton-listener] listen"); close(sockfd); return NULL; }
     shm_info->token_listener_fd = sockfd;
-    printf("[jeton-listener] Écoute sur 8081 prête.\n");
+    sprintf(buff,"[jeton.c][listener] Écoute sur 8081 prête.\n");
+    Log(LOG_INFO,buff);
     while (!cdsm_global_stop && !shm_info->stop_thread) {
         fd_set rfds; FD_ZERO(&rfds); FD_SET(sockfd, &rfds);
         struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0;
@@ -216,7 +227,11 @@ void wait_for_jeton() {
 void release_jeton() {
     if (!open_ips || count <= 1) { has_jeton = 1; return; }
     int my_index = find_local_index();
-    if (my_index < 0) { fprintf(stderr, "[jeton] Impossible de déterminer l'index local\n"); return; }
+    if (my_index < 0) { 
+	    sprintf(buff, "[jeton.c] Impossible de déterminer l'index local\n"); 
+            Log(LOG_INFO,buff);
+	    return;
+            }
     if (count == 1) { /* single node cluster */
         has_jeton = 1; // on garde le jeton
         return;
@@ -276,7 +291,8 @@ void cdsm_maybe_trigger_reelection() {
             if (strcmp(local, min_ip)==0) {
                 cdsm_relection_in_progress = 1;
                 has_jeton = 1;
-                fprintf(stderr, "[jeton] Re-election: absence de rotation depuis %lds, IP minimale %s reprend le jeton\n", (long)(now - cdsm_last_token_recv), local);
+                sprintf(buff, "[jeton.c] Re-election: absence de rotation depuis %lds, IP minimale %s reprend le jeton\n", (long)(now - cdsm_last_token_recv), local);
+		Log(LOG_ERR,buff);
                 cdsm_relection_in_progress = 0;
             }
         }

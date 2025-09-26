@@ -1,15 +1,6 @@
 #include "cdsm_common.h"
-cdsm_shm_info_t* cdsm_current_instance = NULL; /* instance active */
 #include <stdint.h>
 #include "cdsm_shm.h"
-uint64_t cdsm_get_epoch() {
-    if (!cdsm_current_instance) return 0;
-    uint64_t val;
-    pthread_mutex_lock(&cdsm_current_instance->lock);
-    val = cdsm_current_instance->shm_epoch;
-    pthread_mutex_unlock(&cdsm_current_instance->lock);
-    return val;
-}
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -26,7 +17,20 @@ uint64_t cdsm_get_epoch() {
 #define LIBCDSM
 #include "cdsm_common.h"
 
+extern void Log(unsigned short int mode,char *message);
+
 volatile int cdsm_global_stop = 0;
+//globales
+static char buff[4096]; /* buffer de Logging (file-local) */
+uint64_t cdsm_get_epoch() {
+    if (!cdsm_current_instance) return 0;
+    uint64_t val;
+    pthread_mutex_lock(&cdsm_current_instance->lock);
+    val = cdsm_current_instance->shm_epoch;
+    pthread_mutex_unlock(&cdsm_current_instance->lock);
+    return val;
+}
+cdsm_shm_info_t* cdsm_current_instance = NULL; /* instance active */
 
 /* Comparateur lexicographique d'IPs (chaînes) pour qsort */
 static int cmp_ip_ptr(const void *a, const void *b) {
@@ -156,9 +160,11 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
             pthread_mutex_lock(&shm_info->lock);
             if (!shm_info->first_scan_done) shm_info->first_scan_done = 1;
             pthread_mutex_unlock(&shm_info->lock);
-            printf("[cdsm_init] Scan initial effectué (%d hôtes détectés).\n", count);
+            sprintf(buff,"[libcdsm.c][cdsm_init] Scan initial effectué (%d hôtes détectés).\n", count);
+	    Log(LOG_INFO,buff);
         } else {
-            printf("[cdsm_init] Scan initial impossible (generate_ips a retourné NULL).\n");
+            sprintf(buff,"[libcdsm.c][cdsm_init] Scan initial impossible (generate_ips a retourné NULL).\n");
+	    Log(LOG_INFO,buff);
         }
     }
 
@@ -191,16 +197,21 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         if (local) free(local);
         if (is_min) break; /* nous allons produire l'init à la première mutation */
         /* Sinon on attend qu'un snapshot arrive */
-        if ((spin_ms % 1000) == 0) {
-            printf("[cdsm_init] Attente initialisation SHM distante (elapsed=%u ms, epoch=%llu) ...\n", spin_ms, (unsigned long long)cdsm_get_epoch());
+        if ((spin_ms % 10000) == 0) {
+            sprintf(buff,"[libcdsm.c][cdsm_init] Attente initialisation SHM distante (elapsed=%u ms, epoch=%llu) ...\n", spin_ms, (unsigned long long)cdsm_get_epoch());
+	    Log(LOG_INFO,buff);
         }
         usleep(100000); /* 100 ms */
         spin_ms += 100;
     }
-    if (shm_info->shm_initialized)
-        printf("[cdsm_init] Initialisation SHM confirmée (epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
-    else
-        printf("[cdsm_init] Attente de première mutation locale ou snapshot distant (shm_initialized=0, epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
+    if (shm_info->shm_initialized){
+        sprintf(buff,"[libcdsm.c][cdsm_init] Initialisation SHM confirmée (epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
+	Log(LOG_INFO,buff);
+    }
+    else{
+        sprintf(buff,"[libcdsm.c][cdsm_init] Attente de première mutation locale ou snapshot distant (shm_initialized=0, epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
+	Log(LOG_INFO,buff);
+    }
     return shm_info;
 }
 
@@ -224,8 +235,8 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
             shm_info->listener_fd = -1;
         }
     pthread_join(shm_info->shm_thread, NULL);  // Attendre la fin du thread 1
-        pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2 
-        pthread_join(shm_info->shm_thread3, NULL); // Attendre la fin du thread 3
+    pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2 
+    pthread_join(shm_info->shm_thread3, NULL); // Attendre la fin du thread 3
     pthread_join(shm_info->token_thread, NULL); // Attendre fin listener jeton
     pthread_join(shm_info->handshake_thread, NULL); // Attendre fin listener handshake
 

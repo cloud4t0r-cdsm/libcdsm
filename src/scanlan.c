@@ -27,7 +27,7 @@ extern int has_jeton;
 extern void release_jeton();
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void cdsm_flush_pending_init();
-char aux[1024];
+char aux[4096];
 void* scan_port(void* );
 void* update_ips(void*); 
 char** generate_ips(const char *, int , int* ); 
@@ -106,8 +106,8 @@ void* scan_port(void* arg) {
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock == -1) {
         perror("socket");
-        sprintf(aux,"Erreur socket pour %s\n", sarg->ip);
-	Log(LOG_ERR|LOG_STR,aux);
+        sprintf(aux,"[scanlan.c] Erreur socket pour %s\n", sarg->ip);
+	Log(LOG_ERR,aux);
         free(arg); // N'oubliez pas de libérer la mémoire
         return NULL;
     }
@@ -119,8 +119,8 @@ void* scan_port(void* arg) {
 
     if (inet_pton(AF_INET, sarg->ip, &serv_addr.sin_addr) <= 0) {
         perror("inet_pton");
-        sprintf(aux,"Erreur inet_pton pour %s\n", sarg->ip);
-	Log(LOG_ERR|LOG_STR,aux);
+        sprintf(aux,"[scanlan.c] Erreur inet_pton pour %s\n", sarg->ip);
+	Log(LOG_ERR,aux);
         close(sock);
         free(arg); // N'oubliez pas de libérer la mémoire
         return NULL;
@@ -180,7 +180,7 @@ static int launch_scan_threads(int first_ip, int last_ip, int port, pthread_t **
         scan_arg *arg = malloc(sizeof(scan_arg));
         strcpy(arg->ip, current_ip); arg->port = port;
         if (pthread_create(&threads[thread_count], NULL, scan_port, arg) != 0) {
-            perror("pthread_create"); Log(LOG_ERR|LOG_STR, "Erreur creation thread scan"); free(arg); continue; }
+            perror("pthread_create"); Log(LOG_ERR, "Erreur creation thread scan"); free(arg); continue; }
         results[thread_count] = NULL; thread_count++;
     }
     *threads_out = threads; *results_out = results; return thread_count;
@@ -190,8 +190,16 @@ static char **collect_results(pthread_t *threads, void **results, int thread_cou
     for (int i=0;i<thread_count;i++) pthread_join(threads[i], &results[i]);
     int count_open = 0; for (int i=0;i<thread_count;i++) if (results[i]) count_open++;
     char **open_ips = malloc(count_open * sizeof(char*));
-    int j=0; for (int i=0;i<thread_count;i++) if (results[i]) { scan_arg *arg=(scan_arg*)results[i]; open_ips[j]=strdup(arg->ip); sprintf(aux,"found cdsm cluster ip : [%s] ",open_ips[j]); Log(LOG_INFO,aux); free(arg); j++; }
-    *open_count = count_open; return open_ips;
+    int j=0; for (int i=0;i<thread_count;i++) if (results[i]) { 
+	    scan_arg *arg=(scan_arg*)results[i];
+	    open_ips[j]=strdup(arg->ip);
+	    /*sprintf(aux,"[scanlan.c] found cdsm cluster ip : [%s] ",open_ips[j]);
+	      Log(LOG_INFO,aux);i*/
+	    free(arg);
+	    j++;
+            }
+    *open_count = count_open;
+    return open_ips;
 }
 
 char** generate_ips(const char *net_cidr, int port, int* count) {
@@ -247,8 +255,9 @@ void* update_ips(void* arg) {
             old_count = count; /* synchroniser pour prochaine libération */
             // Ensemencement du jeton si nous étions seuls et que des pairs apparaissent
             if (previous_count <= 1 && count > 1 && has_jeton) {
-                printf("[jeton] Pairs découverts (count=%u) -> passage initial du jeton\n", count);
-                release_jeton();
+               sprintf(aux,"[scanlan.c] Pairs découverts (count=%u) -> passage initial du jeton\n", count);
+	       Log(LOG_INFO,aux);
+               release_jeton();
             }
             // Ajout des nouveaux noeuds dans la file d'attente d'initialisation (flush plus tard si pas le jeton)
             if (added_cnt > 0) {
