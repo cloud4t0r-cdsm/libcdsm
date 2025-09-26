@@ -153,15 +153,15 @@ Lorsqu'un nouveau nœud rejoint le cluster, il doit recevoir l'état courant de 
 2. Scan reseau periodique (`update_ips`)
    - Continue ensuite son cycle (ex: toutes les 20s) pour détecter arrivées / départs.
    - Construit / maintient la liste triée d'IP (`open_ips`).
-   - Sur un nœud déjà présent : nouvelles IP -> ajout potentiel à `pending_init` (si SHM non vide ou snapshot vide autorisé).
+   - Nouvelles IP: désormais ENFILEES SYSTEMATIQUEMENT dans `pending_init` (même si la SHM locale est encore vide) pour déclencher l'envoi d'un snapshot vide.
    - Sur un nœud entrant : il n'enfile pas les autres (il attend d'être initialisé).
 3. File d'attente (`pending_init`)
    - Stocke les IP des nœuds à synchroniser.
    - Pas de duplication (filtrage interne).
    - Pas d'ajout de l'IP locale.
 4. Declenchement d'un flush
-   - Le flush (envoi de la SHM ou d'un snapshot vide) se produit quand le nœud détient le jeton.
-   - Tant qu'aucune mutation « significative » n'a eu lieu (SHM entière zéro), un snapshot INITIAL VIDE est quand même envoyé (un par IP) pour lever le blocage des entrants.
+   - Le flush (envoi de la SHM ou d'un snapshot vide) se produit quand le nœud détient le jeton (ou immédiatement si déjà détenteur à la découverte, via flush direct).
+   - Tant qu'aucune mutation « significative » n'a eu lieu (SHM entière zéro), un snapshot INITIAL VIDE est envoyé à chaque nouveau nœud ajouté.
    - Dès qu'au moins un octet change, les prochains flush contiennent la SHM réelle.
 5. Snapshot securise
    - La SHM est copiée sous sémaphore, puis envoyée en TCP aux nouveaux nœuds.
@@ -177,7 +177,7 @@ Pour éviter qu'un nœud secondaire reste indéfiniment bloqué dans `cdsm_init`
 
 Cas SHM vide :
 
-- Chaque nouveau nœud découvert est enfilé et recevra un snapshot vide lors d'un passage du jeton.
+- Chaque nouveau nœud découvert est immédiatement enfilé et recevra un snapshot vide au premier flush (jeton détenu ou rotation).
 
 Cas SHM non vide :
 
@@ -191,7 +191,7 @@ Le nœud entrant n'essaie jamais d'initialiser les autres : il attend passivemen
 SCAN INITIAL (cdsm_init) -> première liste open_ips
    |
    v
-Scan périodique -> (nouvelle IP ?) -> enqueue pending_init (si conditions)
+Scan périodique -> (nouvelle IP ?) -> enqueue pending_init (toujours, même SHM vide)
                | (jeton détenu)
                +--> flush (vide ou plein)
                | (sinon)
@@ -645,6 +645,7 @@ Action:
 - Ajout saut dynamique des IP mortes lors du passage du jeton.
 - Ajout compteurs d'échecs d'envoi de jeton par IP (reset sur succès, recréés après scan).
 - Ajout ré-élection basique du jeton (timeout rotation 10s, IP minimale reprend si silence).
+- Enqueue systématique des nouveaux nœuds même si SHM vide (flush snapshot vide immédiat pour débloquer cdsm_init des entrants).
 
 
 ## Modele de securite

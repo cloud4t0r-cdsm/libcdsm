@@ -264,17 +264,14 @@ void* update_ips(void* arg) {
                     unsigned char *p = (unsigned char*)shm_info->shm_ptr;
                     for (size_t bi=0; bi < shm_info->shm_size; ++bi) { if (p[bi] != 0) { shm_non_vide = 1; break; } }
                 }
-                if (shm_non_vide) {
-                    for (int k=0;k<added_cnt;k++) {
-                        extern void cdsm_enqueue_pending_init(const char *ip);
-                        cdsm_enqueue_pending_init(added[k]);
-                    }
-                    if (eligible_immediate) {
-                        cdsm_flush_pending_init();
-                    }
-                } else {
-                    // SHM vide: ne pas encore enregistrer les nouveaux noeuds, ils seront ajoutés lors de la première modification
-                    /* printf("[init-queue] Ajout différé (%d noeuds) car SHM vide\n", added_cnt); */
+                /* Nouvelle politique: ENVOI SYSTEMATIQUE d'un snapshot (vide si nécessaire) pour débloquer les entrants. */
+                for (int k=0;k<added_cnt;k++) {
+                    extern void cdsm_enqueue_pending_init(const char *ip);
+                    cdsm_enqueue_pending_init(added[k]);
+                }
+                if (eligible_immediate) {
+                    /* Si nous avons déjà le jeton (ou IP minimale) flush immédiatement, même si SHM vide -> snapshot vide */
+                    cdsm_flush_pending_init();
                 }
                 if (added) free(added);
             } else if (added) free(added);
