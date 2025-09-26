@@ -190,7 +190,7 @@ static char **collect_results(pthread_t *threads, void **results, int thread_cou
     for (int i=0;i<thread_count;i++) pthread_join(threads[i], &results[i]);
     int count_open = 0; for (int i=0;i<thread_count;i++) if (results[i]) count_open++;
     char **open_ips = malloc(count_open * sizeof(char*));
-    int j=0; for (int i=0;i<thread_count;i++) if (results[i]) { scan_arg *arg=(scan_arg*)results[i]; open_ips[j]=strdup(arg->ip); sprintf(aux,"found cdsm cluster ip : [%s] ",open_ips[j]); Log(LOG_INFO|LOG_STD,aux); free(arg); j++; }
+    int j=0; for (int i=0;i<thread_count;i++) if (results[i]) { scan_arg *arg=(scan_arg*)results[i]; open_ips[j]=strdup(arg->ip); sprintf(aux,"found cdsm cluster ip : [%s] ",open_ips[j]); Log(LOG_INFO,aux); free(arg); j++; }
     *open_count = count_open; return open_ips;
 }
 
@@ -198,12 +198,12 @@ char** generate_ips(const char *net_cidr, int port, int* count) {
     static int seeded = 0; if (!seeded) { srand((unsigned int)time(NULL) ^ getpid()); seeded = 1; }
     int first_ip, last_ip; build_ip_range(net_cidr, &first_ip, &last_ip);
     pthread_t *threads; void **results;
-    Log(LOG_INFO|LOG_STD, "Start of lan network scan for cluster members.");
+    Log(LOG_INFO, "Start of lan network scan for cluster members.");
     int thread_count = launch_scan_threads(first_ip, last_ip, port, &threads, &results);
     int open_count; char **open_ips = collect_results(threads, results, thread_count, &open_count);
     free(threads); free(results);
     *count = open_count;
-    Log(LOG_INFO|LOG_STD, "End of lan network scan for cluster members.");
+    Log(LOG_INFO, "End of lan network scan for cluster members.");
     return open_ips;
 }
 
@@ -242,7 +242,6 @@ void* update_ips(void* arg) {
             open_ips = new_ips;
             // Tri lexicographique déterministe de l'anneau via qsort
             if (count > 1) qsort(open_ips, count, sizeof(char*), cmp_ip_ptr);
-            printf("Liste des IPs mise à jour (triée).\n");
             old_count = count; /* synchroniser pour prochaine libération */
             // Ensemencement du jeton si nous étions seuls et que des pairs apparaissent
             if (previous_count <= 1 && count > 1 && has_jeton) {
