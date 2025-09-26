@@ -137,8 +137,8 @@ LTLIBRARIES = $(lib_LTLIBRARIES)
 libcdsm_la_DEPENDENCIES =
 am_libcdsm_la_OBJECTS = scanlan.lo logs.lo compress_mem.lo \
 	uncompress_mem.lo connect.lo jetons.lo refresh_dsm.lo \
-	refresh_shm.lo protocol.lo libcdsm.lo handshake.lo
-am_libcdsm_la_OBJECTS += cdsm_crypto.lo
+	refresh_shm.lo protocol.lo libcdsm.lo handshake.lo \
+	cdsm_crypto.lo
 libcdsm_la_OBJECTS = $(am_libcdsm_la_OBJECTS)
 AM_V_lt = $(am__v_lt_@AM_V@)
 am__v_lt_ = $(am__v_lt_@AM_DEFAULT_V@)
@@ -165,14 +165,13 @@ am__v_at_1 =
 DEFAULT_INCLUDES = -I.@am__isrc@ -I$(top_builddir)
 depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
-am__depfiles_remade = ./$(DEPDIR)/compress_mem.Plo \
-	./$(DEPDIR)/connect.Plo ./$(DEPDIR)/handshake.Plo \
-	./$(DEPDIR)/jetons.Plo ./$(DEPDIR)/libcdsm.Plo \
-	./$(DEPDIR)/logs.Plo ./$(DEPDIR)/protocol.Plo \
-	./$(DEPDIR)/refresh_dsm.Plo ./$(DEPDIR)/refresh_shm.Plo \
-	./$(DEPDIR)/sample.Po ./$(DEPDIR)/scanlan.Plo \
-	./$(DEPDIR)/uncompress_mem.Plo
-am__depfiles_remade += ./$(DEPDIR)/cdsm_crypto.Plo
+am__depfiles_remade = ./$(DEPDIR)/cdsm_crypto.Plo \
+	./$(DEPDIR)/compress_mem.Plo ./$(DEPDIR)/connect.Plo \
+	./$(DEPDIR)/handshake.Plo ./$(DEPDIR)/jetons.Plo \
+	./$(DEPDIR)/libcdsm.Plo ./$(DEPDIR)/logs.Plo \
+	./$(DEPDIR)/protocol.Plo ./$(DEPDIR)/refresh_dsm.Plo \
+	./$(DEPDIR)/refresh_shm.Plo ./$(DEPDIR)/sample.Po \
+	./$(DEPDIR)/scanlan.Plo ./$(DEPDIR)/uncompress_mem.Plo
 am__mv = mv -f
 COMPILE = $(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) \
 	$(CPPFLAGS) $(AM_CFLAGS) $(CFLAGS)
@@ -470,6 +469,7 @@ mostlyclean-compile:
 distclean-compile:
 	-rm -f *.tab.c
 
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cdsm_crypto.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/compress_mem.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/connect.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/handshake.Plo@am__quote@ # am--include-marker
@@ -645,6 +645,7 @@ clean-am: clean-binPROGRAMS clean-generic clean-libLTLIBRARIES \
 	clean-libtool mostlyclean-am
 
 distclean: distclean-am
+	-rm -f ./$(DEPDIR)/cdsm_crypto.Plo
 	-rm -f ./$(DEPDIR)/compress_mem.Plo
 	-rm -f ./$(DEPDIR)/connect.Plo
 	-rm -f ./$(DEPDIR)/handshake.Plo
@@ -702,6 +703,7 @@ install-ps-am:
 installcheck-am:
 
 maintainer-clean: maintainer-clean-am
+	-rm -f ./$(DEPDIR)/cdsm_crypto.Plo
 	-rm -f ./$(DEPDIR)/compress_mem.Plo
 	-rm -f ./$(DEPDIR)/connect.Plo
 	-rm -f ./$(DEPDIR)/handshake.Plo
