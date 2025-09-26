@@ -10,6 +10,7 @@
 #include <errno.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
+#include <time.h>
 unsigned long calculate_crc32(const void *, size_t);
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void Log(unsigned short int mode,char *message);
@@ -114,6 +115,24 @@ extern const char *cidr;
 extern volatile int cdsm_global_stop;
 extern char *find_local_ip_in_network_cidr(const char *);
 
+/* Tables dynamiques alignées sur open_ips (reconstruites lors des scans) */
+int *cdsm_token_fail_counts = NULL; /* échecs consécutifs d'envoi du jeton */
+time_t cdsm_last_token_sent = 0;
+time_t cdsm_last_token_recv = 0;
+int cdsm_relection_in_progress = 0;
+
+static void cdsm_reset_fail_table() {
+    if (cdsm_token_fail_counts) { free(cdsm_token_fail_counts); cdsm_token_fail_counts = NULL; }
+    if (count > 0) {
+        cdsm_token_fail_counts = calloc((size_t)count, sizeof(int));
+    }
+}
+
+/* Appelé par update_ips après mise à jour open_ips (hook léger via symbole weak si besoin) */
+void cdsm_notify_iplist_updated() {
+    cdsm_reset_fail_table();
+}
+
 static int find_local_index() {
     if (!open_ips || count == 0) return -1;
     char *local = find_local_ip_in_network_cidr(cidr);
@@ -178,6 +197,7 @@ void* token_listener_thread(void *arg) {
         char b;
         if (read(cfd, &b, 1) == 1 && b=='1') {
             has_jeton = 1;
+            cdsm_last_token_recv = time(NULL);
             /*printf("Jeton reçu !\n");*/
         }
         close(cfd);
@@ -201,23 +221,66 @@ void release_jeton() {
         has_jeton = 1; // on garde le jeton
         return;
     }
-    int next = (my_index + 1) % count;
-    if (next == my_index) { has_jeton = 1; return; }
-    /*printf("[jeton] Préparation envoi jeton: local_index=%d next_index=%d total=%d\n", my_index, next, count);*/
-    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd == -1) { perror("socket"); return; }
-    struct sockaddr_in server_addr; memset(&server_addr,0,sizeof(server_addr));
-    server_addr.sin_family = AF_INET;
-    server_addr.sin_port = htons(8081);
-    if (inet_pton(AF_INET, open_ips[next], &server_addr.sin_addr) != 1) { perror("inet_pton"); close(sockfd); return; }
-    if (connect(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) == -1) { perror("connect"); close(sockfd); return; }
-    char buffer[1] = {'1'};
-    if (send(sockfd, buffer, 1, 0) == 1) {
-        /*printf("Jeton envoyé à %s (index %d -> %d)\n", open_ips[next], my_index, next);*/
-        has_jeton = 0;
-    } else {
-        perror("send");
+    int attempts = 0;
+    int next = my_index;
+    const int max_attempts = count; /* ne pas boucler infiniment */
+    while (attempts < max_attempts) {
+        next = (next + 1) % count;
+        if (next == my_index) { /* boucle complète: personne? garder jeton */
+            has_jeton = 1;
+            return;
+        }
+        int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+        if (sockfd == -1) { perror("socket"); attempts++; continue; }
+        struct sockaddr_in server_addr; memset(&server_addr,0,sizeof(server_addr));
+        server_addr.sin_family = AF_INET;
+        server_addr.sin_port = htons(8081);
+        if (inet_pton(AF_INET, open_ips[next], &server_addr.sin_addr) != 1) { perror("inet_pton"); close(sockfd); attempts++; continue; }
+        struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0; /* timeout court */
+        setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
+        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+        if (connect(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) == -1) {
+            /* échec -> incr compteur */
+            if (cdsm_token_fail_counts && next < count) cdsm_token_fail_counts[next]++;
+            close(sockfd); attempts++; continue; /* sauter ip morte */
+        }
+        char buffer[1] = {'1'};
+        if (send(sockfd, buffer, 1, 0) == 1) {
+            has_jeton = 0;
+            if (cdsm_token_fail_counts && next < count) cdsm_token_fail_counts[next] = 0; /* reset après succès */
+            cdsm_last_token_sent = time(NULL);
+            close(sockfd);
+            return;
+        } else {
+            perror("send");
+            if (cdsm_token_fail_counts && next < count) cdsm_token_fail_counts[next]++;
+            close(sockfd); attempts++; continue;
+        }
     }
-    close(sockfd);
+    /* Si on arrive ici, personne n'a pris le jeton -> on le conserve */
+    has_jeton = 1;
+}
+
+/* Ré-élection simple: si plus de rotation depuis trop longtemps, IP minimale reprend le jeton */
+void cdsm_maybe_trigger_reelection() {
+    if (cdsm_relection_in_progress) return;
+    time_t now = time(NULL);
+    const int TIMEOUT_ROTATION = 10; /* secondes sans réception */
+    if (has_jeton) return; /* déjà détenteur */
+    if (cdsm_last_token_recv == 0) return; /* pas assez d'info */
+    if ((now - cdsm_last_token_recv) > TIMEOUT_ROTATION) {
+        /* tenter de redevenir détenteur si IP minimale */
+        char *local = find_local_ip_in_network_cidr(cidr);
+        if (local && open_ips && count > 0) {
+            const char *min_ip = open_ips[0];
+            if (strcmp(local, min_ip)==0) {
+                cdsm_relection_in_progress = 1;
+                has_jeton = 1;
+                fprintf(stderr, "[jeton] Re-election: absence de rotation depuis %lds, IP minimale %s reprend le jeton\n", (long)(now - cdsm_last_token_recv), local);
+                cdsm_relection_in_progress = 0;
+            }
+        }
+        if (local) free(local);
+    }
 }
 

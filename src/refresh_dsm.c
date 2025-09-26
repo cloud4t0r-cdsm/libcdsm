@@ -90,6 +90,8 @@ void* update_dsm(void* arg) {
 
     unsigned long previous_crc = 0;
     while (!shm_info->stop_thread) {
+        extern void cdsm_maybe_trigger_reelection();
+        cdsm_maybe_trigger_reelection();
         sem_wait(shm_info->shm_sem);
         unsigned long current_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
         if (!previous_crc) previous_crc = current_crc;

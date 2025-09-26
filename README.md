@@ -273,6 +273,9 @@ restauration applicative.
 - Rotation : envoi point-à-point sur port 8081 TCP.
 - Utilisation : sérialise les flushs et diffusions.
 - Amélioration potentielle : comparer les IP en format numérique pour un ordre plus intuitif.
+- Saut IP morte (NOUVEAU) : lors de l'envoi, si la connexion échoue, on essaie l'IP suivante jusqu'à un tour complet.
+- Compteurs d'échec (NOUVEAU) : un tableau aligne les échecs de passage; remis à zéro sur succès, reconstruit à chaque scan.
+- Ré-élection passive (NOUVEAU) : si aucune réception de jeton pendant un délai (10s) et que le nœud est IP minimale, il se réattribue le jeton.
 
 ## Handshake de decouverte et filtrage token
 
@@ -628,7 +631,8 @@ Causes:
    - Jeton perdu (crash émetteur)
 Action:
    - Relancer le nœud supposé détenteur initial (IP min)
-   - Ajouter future logique de ré-élection (TODO)
+   - Vérifier logs de ré-élection: IP minimale devrait se réattribuer le jeton après timeout
+   - Inspecter compteurs d'échec (actuellement internes) pour voir si toutes les IP échouent
 ```
 
 ## Changelog synthetique recent
@@ -638,6 +642,9 @@ Action:
 - Incrément de l'epoch désormais effectué aussi en mode solo lors de la première mutation.
 - Acceptation des snapshots `epoch == local` uniquement tant que `shm_initialized == 0`.
 - Réinitialisation proactive de la SHM juste après `mmap` (zéroisation) pour éviter états fantômes.
+- Ajout saut dynamique des IP mortes lors du passage du jeton.
+- Ajout compteurs d'échecs d'envoi de jeton par IP (reset sur succès, recréés après scan).
+- Ajout ré-élection basique du jeton (timeout rotation 10s, IP minimale reprend si silence).
 
 
 ## Modele de securite
@@ -722,7 +729,7 @@ Technique:
 - Tri IP numerique
 - Compression adaptative / seuil
 - Anti-rejeu (fenetre epochs)
-- Re-election jeton (timeouts)
+- Re-election jeton (timeouts) (PARTIEL: ré-attribution basique déjà implémentée, raffiner stratégie quorum / backoff)
 
 Observabilite:
 

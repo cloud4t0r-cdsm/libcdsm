@@ -56,6 +56,11 @@ const char * cidr;
 int port;
 int count;
 char** open_ips;
+/* Suivi des échecs d'envoi de jeton par IP (index aligné sur open_ips) */
+extern int *cdsm_token_fail_counts;    /* NULL ou tableau size=count */
+extern time_t cdsm_last_token_sent;    /* horodatage dernier envoi réussi */
+extern time_t cdsm_last_token_recv;    /* horodatage dernière réception */
+extern int cdsm_relection_in_progress; /* garde-fou pour éviter tempête */
 /* Protection RW pour open_ips + count (accès concurrents multi-threads) */
 extern volatile int cdsm_global_stop; /* drapeau d'arrêt global pour threads blocants */
 #else

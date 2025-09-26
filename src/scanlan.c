@@ -242,6 +242,8 @@ void* update_ips(void* arg) {
             open_ips = new_ips;
             // Tri lexicographique déterministe de l'anneau via qsort
             if (count > 1) qsort(open_ips, count, sizeof(char*), cmp_ip_ptr);
+            extern void cdsm_notify_iplist_updated();
+            cdsm_notify_iplist_updated();
             old_count = count; /* synchroniser pour prochaine libération */
             // Ensemencement du jeton si nous étions seuls et que des pairs apparaissent
             if (previous_count <= 1 && count > 1 && has_jeton) {
