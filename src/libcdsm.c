@@ -28,6 +28,13 @@ uint64_t cdsm_get_epoch() {
 
 volatile int cdsm_global_stop = 0;
 
+/* Comparateur lexicographique d'IPs (chaînes) pour qsort */
+static int cmp_ip_ptr(const void *a, const void *b) {
+    const char *const *ia = (const char *const *)a;
+    const char *const *ib = (const char *const *)b;
+    return strcmp(*ia, *ib);
+}
+
 
 void cdsm_cleanup(cdsm_shm_info_t*);
 cdsm_shm_info_t* cdsm_init(const char *, const char *, int, size_t ); 
@@ -93,6 +100,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     cdsm_global_stop = 0;
     shm_info->listener_fd = -1;
     shm_info->token_listener_fd = -1;
+    shm_info->handshake_listener_fd = -1;
     shm_info->pending_init = NULL;
     shm_info->pending_init_count = 0;
     shm_info->pending_init_capacity = 0;
@@ -121,16 +129,13 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
 
     // Démarrage des threads (diffusion, réception, scan IPs)
     pthread_create(&shm_info->token_thread, NULL, token_listener_thread, shm_info); // listener jeton (port 8081)
+    extern void* cdsm_handshake_listener_thread(void*);
+    pthread_create(&shm_info->handshake_thread, NULL, cdsm_handshake_listener_thread, shm_info); // listener handshake (port+1)
     pthread_create(&shm_info->shm_thread, NULL, update_dsm, shm_info);
     pthread_create(&shm_info->shm_thread2, NULL, update_shm, shm_info); 
     pthread_create(&shm_info->shm_thread3, NULL, update_ips, shm_info);
 
-    /* Comparateur local si non visible depuis scanlan.c */
-    int cmp_ip_ptr(const void *a, const void *b) {
-        const char *const *ia = (const char *const *)a;
-        const char *const *ib = (const char *const *)b;
-        return strcmp(*ia, *ib);
-    }
+    /* (comparateur ip déjà défini dans scanlan.c pour qsort; ici on suppose tri déjà cohérent) */
 
     /* Scan initial synchronisé (accélère la prise de décision d'initialisation).
        On exécute une passe de scan ici pour peupler immédiatement open_ips / count
@@ -222,6 +227,7 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
         pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2 
         pthread_join(shm_info->shm_thread3, NULL); // Attendre la fin du thread 3
     pthread_join(shm_info->token_thread, NULL); // Attendre fin listener jeton
+    pthread_join(shm_info->handshake_thread, NULL); // Attendre fin listener handshake
 
         // Nettoyage des ressources
     sem_close(shm_info->shm_sem);

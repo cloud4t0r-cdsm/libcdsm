@@ -1,4 +1,3 @@
-
 # libcdsm
 
 Bibliothèque C pour la synchronisation et le partage de mémoire distribuée sur un cluster local.
@@ -7,31 +6,33 @@ Bibliothèque C pour la synchronisation et le partage de mémoire distribuée su
 
 libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluster via la mémoire partagée POSIX, des sémaphores, des threads et des communications réseau TCP. Elle intègre la découverte automatique des membres du cluster, la gestion d’un jeton de coordination, la compression/chiffrement des données échangées, et un système de logs avancé.
 
-## Table des matières
+## Table des matieres
 
-1. [Fonctionnalités principales](#fonctionnalités-principales)
+1. [Fonctionnalites principales](#fonctionnalites-principales)
 2. [Installation](#installation)
-3. [Utilisation](#utilisation)
-4. [Architecture](#architecture)
-5. [Flux d'initialisation des nouveaux nœuds](#flux-dinitialisation-des-nouveaux-nœuds)
-6. [Versionnement / Epoch](#versionnement--epoch-de-la-shm-et-initialisation-bloquante)
-7. [Réinitialisation proactive de la SHM](#réinitialisation-proactive-de-la-shm)
-8. [Gestion du jeton](#gestion-du-jeton)
-9. [Schéma élection IP](#schema-election-ip)
-10. [Schéma cycle du jeton](#schema-cycle-du-jeton)
-11. [Format header binaire](#format-header-binaire)
-12. [FAQ](#faq-extraits)
-13. [Schéma protocole réseau](#schema-protocole-reseau)
-14. [Schéma global](#schema-global)
-15. [Glossaire](#glossaire)
-16. [Troubleshooting](#troubleshooting)
-17. [Changelog](#changelog-synthetique-recent)
-18. [Securite](#securite)
-19. [Contribuer](#contribuer)
-20. [Licence](#licence)
+3. [Quick start](#quick-start)
+4. [Utilisation](#utilisation)
+5. [Architecture](#architecture)
+6. [Flux d'initialisation des nouveaux noeuds](#flux-dinitialisation-des-nouveaux-noeuds)
+7. [Versionnement et Epoch](#versionnement-et-epoch)
+8. [Reinitialisation proactive de la SHM](#reinitialisation-proactive-de-la-shm)
+9. [Gestion du jeton](#gestion-du-jeton)
+10. [Handshake de decouverte](#handshake-de-decouverte-et-filtrage-token)
+11. [Schema election IP](#schema-election-ip)
+12. [Schema cycle du jeton](#schema-cycle-du-jeton)
+13. [Format header binaire](#format-header-binaire)
+14. [FAQ](#faq-extraits)
+15. [Schema protocole reseau](#schema-protocole-reseau)
+16. [Schema global](#schema-global)
+17. [Glossaire](#glossaire)
+18. [Troubleshooting](#troubleshooting)
+19. [Changelog](#changelog-synthetique-recent)
+20. [Securite](#securite)
+21. [Contribuer](#contribuer)
+22. [Licence](#licence)
 
 
-## Fonctionnalités principales
+## Fonctionnalites principales
 
 - Découverte automatique des nœuds du cluster (scan réseau CIDR)
 - Synchronisation de la mémoire partagée entre nœuds
@@ -41,7 +42,7 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 
 ## Installation
 
-### Prérequis
+### Prerequis
 
 - Linux (POSIX)
 - Bibliothèques : OpenSSL, zlib, pthread
@@ -53,6 +54,30 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 ./autoregenere.sh
 cd build
 make
+```
+
+## Quick start
+
+Lancer rapidement deux noeuds de test sur un /24 local (ex: 192.168.1.0/24) avec un token fort.
+
+```sh
+export CDSM_TOKEN="MySuperSecretToken123!"
+./sample 192.168.1.0/24 9000 &
+./sample 192.168.1.0/24 9000 &
+```
+
+Verifier dans les logs que le second recoit un snapshot (epoch identique ou superieur) et que le handshake valide le token (absence d'IP etrangere).
+
+Ecrire dans la SHM (adapter selon sample):
+
+```sh
+echo "(voir code sample pour mecanisme d'ecriture)"
+```
+
+Arreter proprement:
+
+```sh
+kill %1 %2
 ```
 
 ## Utilisation
@@ -78,17 +103,54 @@ cdsm_cleanup(shm_info);
 - `include/` : headers publics
 - `build/` : fichiers générés
 
-## Flux d'initialisation des nouveaux nœuds
+## Configuration
+
+Parametres principaux a l'initialisation (`cdsm_init(token, cidr, port, shm_size)`):
+
+
+| Parametre | Description | Exemple |
+|-----------|-------------|---------|
+| token | Identifiant/secret logique du cluster. Sert a nommer SHM/sem + derivation cle/IV + handshake. | `MyClusterSecret42!` |
+| cidr | Plage reseau scannee pour decouvrir les pairs. | `192.168.1.0/24` |
+| port | Port principal des snapshots SHM. Le handshake ecoute sur `port+1`. | `9000` |
+| shm_size | Taille du segment partage (octets). | `sizeof(struct memvars)` |
+
+Ports utilises:
+
+- `port`        : listener snapshots (SHM updates)
+- `port+1`      : handshake (nonce + SHA256) pour filtrage token
+- `8081` (fixe) : passage du jeton logique
+
+Derivation cle/IV chiffrement:
+
+- cle 32 octets = premiers 32 octets de SHA256(token)
+- IV 16 octets  = premiers 16 octets de SHA256(token||":iv")
+
+Variables d'environnement (futures possibles, non encore implementees):
+
+- `CDSM_PRESERVE_SHM=1` : ne pas zeroiser la SHM a l'init
+- `CDSM_SCAN_INTERVAL=SECONDS` : ajuster frequence scan reseau
+- `CDSM_LOG_LEVEL=...` : filtrer niveaux de logs
+- `CDSM_DISABLE_COMPRESSION=1` : desactiver compression si payload petit
+
+Bonnes pratiques:
+
+- Choisir un token long (>=16 chars entropiques) pour ralentir brute force.
+- Eviter de partager le meme token entre environnements (prod vs test).
+- Maintenir `cidr` le plus restreint possible (limite surface scan).
+
+
+## Flux d'initialisation des nouveaux noeuds
 
 Lorsqu'un nouveau nœud rejoint le cluster, il doit recevoir l'état courant de la mémoire partagée (SHM) pour être cohérent. Le processus combine désormais un SCAN INITIAL SYNCHRONISÉ (effectué dans `cdsm_init`) puis des scans périodiques parallèles. L'objectif est de réduire la latence décisionnelle (savoir rapidement si l'on est seul ou IP minimale) et d'éviter des envois précipités ou redondants.
 
-### Étapes
+### Etapes
 
-1. Scan initial synchronisé (NOUVEAU)
+1. Scan initial synchronise (NOUVEAU)
    - Exécuté une seule fois dans `cdsm_init` juste après le lancement des threads.
    - Remplit immédiatement `open_ips` / `count` et marque `first_scan_done=1`.
    - Permet d'éviter d'attendre jusqu'à 20s (intervalle du scan périodique) avant de savoir si l'on est seul.
-2. Scan réseau périodique (`update_ips`)
+2. Scan reseau periodique (`update_ips`)
    - Continue ensuite son cycle (ex: toutes les 20s) pour détecter arrivées / départs.
    - Construit / maintient la liste triée d'IP (`open_ips`).
    - Sur un nœud déjà présent : nouvelles IP -> ajout potentiel à `pending_init` (si SHM non vide ou snapshot vide autorisé).
@@ -97,17 +159,17 @@ Lorsqu'un nouveau nœud rejoint le cluster, il doit recevoir l'état courant de 
    - Stocke les IP des nœuds à synchroniser.
    - Pas de duplication (filtrage interne).
    - Pas d'ajout de l'IP locale.
-4. Déclenchement d'un flush
+4. Declenchement d'un flush
    - Le flush (envoi de la SHM ou d'un snapshot vide) se produit quand le nœud détient le jeton.
    - Tant qu'aucune mutation « significative » n'a eu lieu (SHM entière zéro), un snapshot INITIAL VIDE est quand même envoyé (un par IP) pour lever le blocage des entrants.
    - Dès qu'au moins un octet change, les prochains flush contiennent la SHM réelle.
-5. Snapshot sécurisé
+5. Snapshot securise
    - La SHM est copiée sous sémaphore, puis envoyée en TCP aux nouveaux nœuds.
    - Chaque diffusion réussie retire l'IP de la file; en cas d'échec, l'IP reste pour une tentative future.
 6. Circulation continue du jeton
    - Même en absence de changements locaux, le jeton circule régulièrement pour permettre à d'autres nœuds de flusher leur file.
 
-### Pourquoi envoyer désormais un snapshot vide ?
+### Pourquoi envoyer desormais un snapshot vide ?
 
 Pour éviter qu'un nœud secondaire reste indéfiniment bloqué dans `cdsm_init` tant que le producteur principal n'a pas encore écrit. Le coût réseau d'un snapshot vide compressé/chiffré est négligeable.
 
@@ -123,7 +185,7 @@ Cas SHM non vide :
 
 Le nœud entrant n'essaie jamais d'initialiser les autres : il attend passivement.
 
-### Résumé visuel (mis à jour)
+### Resume visuel (mis a jour)
 
 ```text
 SCAN INITIAL (cdsm_init) -> première liste open_ips
@@ -146,7 +208,7 @@ Scan périodique -> (nouvelle IP ?) -> enqueue pending_init (si conditions)
 - Versionnement (implémenté) : chaque diffusion inclut un numéro d'epoch croissant, permettant d'ignorer une initialisation tardive ou obsolète.
 - Option future : header "magic|version" pour compat ascendante.
 
-## Versionnement / Epoch de la SHM (et initialisation bloquante)
+## Versionnement et Epoch
 
 Un champ `shm_epoch` (64 bits) suit l'évolution logique de la mémoire partagée.
 
@@ -178,7 +240,7 @@ Blocage dans `cdsm_init` (MISE À JOUR) :
 - L'IP minimale peut continuer sans snapshot mais ne se marque plus `initialized` tant qu'aucune mutation locale n'a eu lieu (évite de bloquer l'acceptation d'un snapshot égal provenant d'un pair tardif).
 - Une mutation locale en mode solo incrémente immédiatement l'epoch et marque la SHM initialisée (source d'état pour futurs arrivants).
 
-### Réinitialisation proactive de la SHM
+## Reinitialisation proactive de la SHM
 
 Au tout début de `cdsm_init` (immédiatement après le `mmap` du segment POSIX), la zone
 est désormais remise à zéro via `memset(...,0)`. Objectif :
@@ -212,7 +274,41 @@ restauration applicative.
 - Utilisation : sérialise les flushs et diffusions.
 - Amélioration potentielle : comparer les IP en format numérique pour un ordre plus intuitif.
 
-## Schéma élection IP
+## Handshake de decouverte et filtrage token
+
+Afin d'empêcher qu'un nœud lancé avec un token différent apparaisse dans la topologie (`open_ips`), un handshake léger d'authentification symétrique a été ajouté.
+
+Principe (port découverte sécurisé = `port+1`):
+
+1. Le thread `handshake_listener` écoute sur TCP `(port+1)`.
+2. Le nœud scanne en se connectant sur `(port+1)` (au lieu de l'ancien simple connect sur `port`).
+3. Le client envoie un nonce aléatoire de 16 octets.
+4. Le serveur lit ce nonce et répond avec `H = SHA256( nonce || token )` (32 octets bruts).
+5. Le client recalcule localement le même hash et compare.
+6. Si égalité → l'IP est retenue; sinon l'IP est ignorée (pas ajoutée à `open_ips`).
+
+Avantages:
+
+- Le token ne transite plus en clair (seul un digest non réutilisable est observé).
+- Résistant à la simple écoute passive (le hash ne permet pas de retrouver le token sans brute force).
+
+Limitations / Securite:
+
+- Hash sans sel secret distinct: une attaque par dictionnaire reste possible si le token est faible.
+- Pas de protection anti-rejeu active (un attaquant pourrait rejouer hash si le même nonce était répété; probabilités faibles car nonce aléatoire 128 bits).
+- Pas de canal chiffré (TLS) — un MITM pourrait forcer des nonces contrôlés pour collecte d'équations (toujours nécessité brute force du token si assez entropique).
+
+Recommandations:
+
+- Utiliser un token long et aleatoire (>= 16 caracteres mixtes) pour rendre la brute force impraticable.
+- Evolution future: remplacer par HMAC(nonce, K) avec K = derivation SHA256(token) pour renforcer la resistance aux collisions structurees, voire passer en TLS mutuel.
+
+Compatibilite:
+
+- Versions anterieures (sans listener handshake) ne seront plus decouvertes.
+- Le scan continue d'utiliser le port cluster original pour le trafic SHM; seul le filtrage passe par `(port+1)`.
+
+## Schema election IP
 
 Tri et sélection de l'IP minimale pour déterminer le détenteur initial du jeton.
 
@@ -276,7 +372,7 @@ Pseudo-code parsing:
    else ignore
 ```
 
-## Schéma cycle du jeton
+## Schema cycle du jeton
 
 Diagramme montrant la rotation du jeton, l'utilisation pour les flushs init et la diffusion des mutations.
 
@@ -322,13 +418,13 @@ Future amélioration:
    Timeout explicit sur réception jeton + ré-élection (non implémenté).
 ```
 
-## Bonnes pratiques d'intégration
+## Bonnes pratiques d'integration
 
 - Toujours vérifier que la taille allouée correspond à la structure partagée réelle.
 - Limiter les écritures fréquentes (pour éviter diffusion inutile si vous ajoutez plus tard une propagation sur changement).
 - Instrumenter avec des logs conditionnels pour diagnostiquer les délais d'initialisation.
 
-## Exemple simplifié de cycle
+## Exemple simplifie de cycle
 
 ```text
 // Après cdsm_init()
@@ -356,7 +452,7 @@ R: Pour garantir qu'un pair rejoignant plus tard avec une SHM vide ne supplanter
 Q: Que se passe-t-il si deux nœuds démarrent simultanément sans écrire ?
 R: Tous deux restent non initialisés jusqu'à ce que l'un écrive (ou qu'un snapshot vide circule depuis l'IP minimale). Le premier à écrire devient source.
 
-## Schéma global
+## Schema global
 
 Diagramme ASCII détaillé du cycle de vie: découverte, initialisation, mutation, diffusion, réception.
 
@@ -419,7 +515,8 @@ Résumé flux concurrent:
    update_shm : reçoit snapshots, applique si epoch supérieur ou égal (condition init)
    token      : séquence les flushs
 
-## Schéma protocole réseau
+<a id="schema-protocole-reseau"></a>
+## Schema protocole reseau
 
 Diagramme du pipeline d'émission / réception d'un snapshot (compression + chiffrement + intégrité + décision d'acceptation).
 
@@ -460,8 +557,8 @@ Limites:
    - Pas d'authentification forte (pas HMAC / GCM)
    - Pas d'anti-rejeu hors monotonie epoch
    - Pas de négociation algo (format figé)
-```
 
+<a id="glossaire"></a>
 ## Glossaire
 
 Termes clés utilisés dans la bibliothèque.
@@ -483,8 +580,7 @@ Termes clés utilisés dans la bibliothèque.
 - Anneau logique: Ordre déterministe (tri lexical d'IP) utilisé pour circulation du jeton.
 - Broadcast: Diffusion (actuelle point-à-point vers tous les pairs) d'un snapshot suite à une mutation.
 
-```
-
+<a id="troubleshooting"></a>
 ## Troubleshooting
 
 Cas fréquents et résolutions.
@@ -544,10 +640,108 @@ Action:
 - Réinitialisation proactive de la SHM juste après `mmap` (zéroisation) pour éviter états fantômes.
 
 
+## Modele de securite
+
+Composants actuels:
+
+- Chiffrement: AES-256-CBC (cle/IV derives de SHA256(token))
+- Compression: zlib avant chiffrement
+- Integrite: CRC32 sur bloc chiffre
+- Filtrage cluster: Handshake nonce + SHA256(nonce||token) sur port+1
+- Isolation logique: noms SHM / semaphores derives du token
+
+Forces:
+
+- Mise en place legere, faible overhead
+- Token jamais envoye en clair
+- Zeroisation SHM au demarrage (evite etat fantome)
+
+Limites:
+
+- Pas d'authentification forte (CBC+CRC32)
+- IV deterministe (risque pattern) — attenuation partielle via compression
+- Pas de protection anti-rejeu dediee
+- Handshake non protege contre MITM actif
+- Token faible => brute force possible
+
+Recommandations:
+
+- Token long aleatoire (>=16 chars entropiques)
+- CIDR minimal
+- Surveiller logs CRC / decrypt
+- Rotations periodiques du token si sensible
+
+Roadmap securite (voir section Roadmap): AES-GCM, IV aleatoire par frame, HMAC handshake, re-election jeton robuste.
+
+## API Reference
+
+### cdsm_init
+
+```c
+cdsm_shm_info_t* cdsm_init(const char *token, const char *cidr, int port, size_t shm_size);
+```
+
+Demarre l'infrastructure (threads, scan initial) et retourne une instance ou NULL.
+
+### cdsm_cleanup
+
+```c
+void cdsm_cleanup(cdsm_shm_info_t* inst);
+```
+
+Arret ordonne: stop flags, join threads, fermeture/ unlink ressources.
+
+### Champs clefs (cdsm_shm_info_t)
+
+- shm_ptr / shm_size: segment partage
+- shm_sem: semaphore protection
+- shm_epoch: version logique
+- shm_initialized: etat init
+- first_scan_done: scan initial fait
+- pending_init[]: IPs a initialiser
+- listener_fd: socket snapshots
+- token_listener_fd: socket jeton (8081)
+- handshake_listener_fd: socket handshake (port+1)
+
+### Threads
+
+- update_dsm: detecte modifications locales
+- update_shm: recoit snapshots
+- update_ips: scan / detection pairs
+- token_listener_thread: circulation jeton
+- cdsm_handshake_listener_thread: filtrage token
+
+## Roadmap
+
+Technique:
+
+- AES-256-GCM (authenticite + integrite)
+- IV aleatoire par frame + stockage dans header
+- HMAC handshake (remplacer SHA256 simple)
+- Diffs incrementaux (delta sync) + fragmentation
+- Tri IP numerique
+- Compression adaptative / seuil
+- Anti-rejeu (fenetre epochs)
+- Re-election jeton (timeouts)
+
+Observabilite:
+
+- Compteurs: snapshots envoyes, recus, CRC fails, decrypt fails
+- Mode debug hexdump
+
+Resilience:
+
+- Retry progressif backoff reseau
+- Rattrapage en streaming si grande SHM
+
 ## Securite
 
-- Les échanges sont compressés et chiffrés (AES-256)
-- Pensez à sécuriser la gestion des clés et à authentifier les nœuds
+Resume rapide — details dans "Modele de securite".
+
+- Chiffrement: AES-256-CBC + Compression zlib
+- Handshake: nonce + SHA256(nonce||token)
+- Integrite basique: CRC32
+- Limitations: pas GCM, pas HMAC, IV fixe
 
 ## Contribuer
 

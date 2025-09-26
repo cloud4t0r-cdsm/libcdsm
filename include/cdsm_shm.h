@@ -11,10 +11,12 @@ typedef struct {
     pthread_t shm_thread2;  // Thread pour les mises à jour shm
     pthread_t shm_thread3;  // Thread pour les mises à jour des ips des noeuds du cluster
     pthread_t token_thread; // Thread listener jeton
+    pthread_t handshake_thread; // Thread listener handshake token discovery
     pthread_mutex_t lock;
     volatile int stop_thread;       // Flag pour arrêter le thread
     int listener_fd;       // Socket d'écoute pour réception SHM
     int token_listener_fd; // Socket d'écoute pour jeton
+    int handshake_listener_fd; // Socket d'écoute pour handshake (validation token)
     /* File d'attente d'initialisation des nouveaux noeuds (SHM à pousser) */
     char **pending_init;          // tableau d'IPs à initialiser
     int pending_init_count;       // nombre d'entrées utilisées

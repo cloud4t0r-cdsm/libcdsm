@@ -10,6 +10,8 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <openssl/sha.h>
+#include <time.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
 
@@ -97,6 +99,8 @@ char *find_local_ip_in_network_cidr(const char *lan_cidr)
 }
 
 
+extern const char *token;
+
 void* scan_port(void* arg) {
     scan_arg* sarg = (scan_arg*)arg;
     int sock = socket(AF_INET, SOCK_STREAM, 0);
@@ -110,7 +114,8 @@ void* scan_port(void* arg) {
 
     struct sockaddr_in serv_addr;
     serv_addr.sin_family = AF_INET;
-    serv_addr.sin_port = htons(sarg->port);
+    /* Handshake sur port+1 pour validation token */
+    serv_addr.sin_port = htons(sarg->port + 1);
 
     if (inet_pton(AF_INET, sarg->ip, &serv_addr.sin_addr) <= 0) {
         perror("inet_pton");
@@ -129,15 +134,29 @@ void* scan_port(void* arg) {
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof tv);
 
     int result = connect(sock, (struct sockaddr *)&serv_addr, sizeof(serv_addr));
-    close(sock); // Fermer le socket quoi qu'il arrive
-
-    if (result == 0) {
-        // Signaler que l'IP est ouverte
-        return sarg; // Retourner l'argument pour indiquer que l'IP est ouverte
-    } else {
-        free(arg); // Libérer la mémoire si l'IP n'est pas ouverte
-        return NULL;
+    if (result != 0) { close(sock); free(arg); return NULL; }
+    if (!token) { close(sock); free(arg); return NULL; }
+    /* Handshake v2: envoyer nonce 16 octets, recevoir SHA256(nonce||token) */
+    unsigned char nonce[16];
+    for (int i=0;i<16;i++) nonce[i] = (unsigned char)(rand() & 0xFF);
+    size_t sent = 0; while (sent < sizeof(nonce)) { ssize_t w = write(sock, nonce+sent, sizeof(nonce)-sent); if (w <= 0) { close(sock); free(arg); return NULL; } sent += (size_t)w; }
+    unsigned char rhash[32]; unsigned char *pr = rhash; size_t need = sizeof(rhash);
+    while (need > 0) {
+        ssize_t rr = read(sock, pr, need);
+        if (rr <= 0) { close(sock); free(arg); return NULL; }
+        pr += rr; need -= (size_t)rr;
     }
+    close(sock);
+    /* Recalcul local */
+    unsigned char lhash[32];
+    SHA256_CTX ctx; SHA256_Init(&ctx);
+    SHA256_Update(&ctx, nonce, sizeof(nonce));
+    SHA256_Update(&ctx, token, strlen(token));
+    SHA256_Final(lhash, &ctx);
+    if (memcmp(lhash, rhash, 32)==0) {
+        return sarg; /* token validé */
+    }
+    free(arg); return NULL;
 }
 
 static void build_ip_range(const char *net_cidr, int *first_ip, int *last_ip) {
@@ -176,6 +195,7 @@ static char **collect_results(pthread_t *threads, void **results, int thread_cou
 }
 
 char** generate_ips(const char *net_cidr, int port, int* count) {
+    static int seeded = 0; if (!seeded) { srand((unsigned int)time(NULL) ^ getpid()); seeded = 1; }
     int first_ip, last_ip; build_ip_range(net_cidr, &first_ip, &last_ip);
     pthread_t *threads; void **results;
     Log(LOG_INFO|LOG_STD, "Start of lan network scan for cluster members.");
