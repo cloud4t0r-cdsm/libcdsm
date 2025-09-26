@@ -14,6 +14,7 @@
 #include <time.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
+#include "cdsm_crypto.h"
 
 /* Comparateur pour tri lexicographique des pointeurs d'IP */
 static int cmp_ip_ptr(const void *a, const void *b) {
@@ -107,8 +108,8 @@ void* scan_port(void* arg) {
     if (sock == -1) {
         perror("socket");
         sprintf(aux,"[scanlan.c] Erreur socket pour %s\n", sarg->ip);
-	Log(LOG_ERR,aux);
-        free(arg); // N'oubliez pas de libérer la mémoire
+        Log(LOG_ERR,aux);
+        free(arg);
         return NULL;
     }
 
@@ -122,7 +123,7 @@ void* scan_port(void* arg) {
         sprintf(aux,"[scanlan.c] Erreur inet_pton pour %s\n", sarg->ip);
 	Log(LOG_ERR,aux);
         close(sock);
-        free(arg); // N'oubliez pas de libérer la mémoire
+        free(arg);
         return NULL;
     }
 
@@ -136,7 +137,6 @@ void* scan_port(void* arg) {
     int result = connect(sock, (struct sockaddr *)&serv_addr, sizeof(serv_addr));
     if (result != 0) { close(sock); free(arg); return NULL; }
     if (!token) { close(sock); free(arg); return NULL; }
-    /* Handshake v2: envoyer nonce 16 octets, recevoir SHA256(nonce||token) */
     unsigned char nonce[16];
     for (int i=0;i<16;i++) nonce[i] = (unsigned char)(rand() & 0xFF);
     size_t sent = 0; while (sent < sizeof(nonce)) { ssize_t w = write(sock, nonce+sent, sizeof(nonce)-sent); if (w <= 0) { close(sock); free(arg); return NULL; } sent += (size_t)w; }
@@ -147,12 +147,8 @@ void* scan_port(void* arg) {
         pr += rr; need -= (size_t)rr;
     }
     close(sock);
-    /* Recalcul local */
     unsigned char lhash[32];
-    SHA256_CTX ctx; SHA256_Init(&ctx);
-    SHA256_Update(&ctx, nonce, sizeof(nonce));
-    SHA256_Update(&ctx, token, strlen(token));
-    SHA256_Final(lhash, &ctx);
+    if (cdsm_sha256_nonce_token(nonce, sizeof(nonce), token, lhash) != 0) { free(arg); return NULL; }
     if (memcmp(lhash, rhash, 32)==0) {
         return sarg; /* token validé */
     }
