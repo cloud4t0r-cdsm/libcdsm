@@ -285,7 +285,7 @@ void* update_ips(void* arg) {
         }
 
         // Pause avant la prochaine mise à jour
-        unsigned int pause=20;// Mise à jour toutes les 20 secondes 
+        unsigned int pause=10;// Mise à jour toutes les 10 secondes 
         while (! shm_info->stop_thread && --pause ) sleep(1); 
     }
 }
