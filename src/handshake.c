@@ -9,6 +9,8 @@
 #include <fcntl.h>
 #include <sys/select.h>
 #include <openssl/sha.h>
+#include <openssl/opensslv.h>
+#include <openssl/evp.h>
 #include "cdsm_common.h"
 
 extern volatile int cdsm_global_stop;
@@ -45,15 +47,34 @@ void* cdsm_handshake_listener_thread(void *arg) {
         }
         if (!aborted && token) {
             unsigned char hash[SHA256_DIGEST_LENGTH];
+#if defined(OPENSSL_VERSION_MAJOR) && OPENSSL_VERSION_MAJOR >= 3
+            /* OpenSSL 3.x+: utiliser l'API EVP moderne pour éviter les warnings de dépréciation */
+            EVP_MD_CTX *mdctx = EVP_MD_CTX_new();
+            if (mdctx) {
+                if (EVP_DigestInit_ex(mdctx, EVP_sha256(), NULL) == 1 &&
+                    EVP_DigestUpdate(mdctx, nonce, sizeof(nonce)) == 1 &&
+                    EVP_DigestUpdate(mdctx, token, strlen(token)) == 1) {
+                    unsigned int outlen = 0;
+                    if (EVP_DigestFinal_ex(mdctx, hash, &outlen) == 1 && outlen == SHA256_DIGEST_LENGTH) {
+                        size_t sent = 0; while (sent < sizeof(hash)) {
+                            ssize_t w = write(cfd, hash + sent, sizeof(hash) - sent);
+                            if (w <= 0) break; sent += (size_t)w;
+                        }
+                    }
+                }
+                EVP_MD_CTX_free(mdctx);
+            }
+#else
+            /* Fallback legacy (OpenSSL < 3.0) */
             SHA256_CTX ctx; SHA256_Init(&ctx);
             SHA256_Update(&ctx, nonce, sizeof(nonce));
             SHA256_Update(&ctx, token, strlen(token));
             SHA256_Final(hash, &ctx);
-            /* envoyer 32 octets */
             size_t sent = 0; while (sent < sizeof(hash)) {
                 ssize_t w = write(cfd, hash + sent, sizeof(hash) - sent);
                 if (w <= 0) break; sent += (size_t)w;
             }
+#endif
         }
         close(cfd);
     }
