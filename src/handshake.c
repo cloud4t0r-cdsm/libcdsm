@@ -18,7 +18,7 @@ extern volatile int cdsm_global_stop;
 extern const char *token;
 extern int port; /* port de base cluster (données). Handshake utilise port+1 */
 extern void Log(unsigned short int mode,char *message);
-static char buff[4096]; /* buffer de Logging (file-local) */
+static __thread char buff[4096]; /* buffer de Logging thread-local */
 
 
 void* cdsm_handshake_listener_thread(void *arg) {

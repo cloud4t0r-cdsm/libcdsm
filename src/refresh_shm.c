@@ -21,7 +21,7 @@ extern char *find_local_ip_in_network_cidr(const char *);
 void* update_shm(void* ); 
 
 //Globales
-static char buff[4096]; /* buffer de Logging (file-local) */
+static __thread char buff[4096]; /* buffer de Logging thread-local */
 
 // Prépare le socket d'écoute s'il n'est pas déjà créé
 static int ensure_listener(cdsm_shm_info_t *shm_info) {

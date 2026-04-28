@@ -10,19 +10,32 @@
 #include <semaphore.h>
 #include <pthread.h>
 #include <errno.h>
-#include <zlib.h> // Pour le calcul du CRC32
+#include <zlib.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <string.h>
-#define LIBCDSM
-#include "cdsm_common.h"
 
 extern void Log(unsigned short int mode,char *message);
 
+/* ================================================================
+ * Définition unique des variables globales (déclarées extern dans cdsm_common.h)
+ * ================================================================ */
 volatile int cdsm_global_stop = 0;
-//globales
-static char buff[4096]; /* buffer de Logging (file-local) */
-uint64_t cdsm_get_epoch() {
+int has_jeton = 0;
+const char *token = NULL;
+const char *cidr = NULL;
+int port = 0;
+int count = 0;
+char **open_ips = NULL;
+cdsm_shm_info_t* cdsm_current_instance = NULL;
+
+/* Verrou RW global — initialisé dans cdsm_init(), détruit dans cdsm_cleanup() */
+pthread_rwlock_t cdsm_globals_rwlock = PTHREAD_RWLOCK_INITIALIZER;
+
+/* Buffer de log thread-local pour éviter les data races sur un buffer statique partagé */
+static __thread char buff[4096];
+
+uint64_t cdsm_get_epoch(void) {
     if (!cdsm_current_instance) return 0;
     uint64_t val;
     pthread_mutex_lock(&cdsm_current_instance->lock);
@@ -30,7 +43,6 @@ uint64_t cdsm_get_epoch() {
     pthread_mutex_unlock(&cdsm_current_instance->lock);
     return val;
 }
-cdsm_shm_info_t* cdsm_current_instance = NULL; /* instance active */
 
 /* Comparateur lexicographique d'IPs (chaînes) pour qsort */
 static int cmp_ip_ptr(const void *a, const void *b) {
@@ -47,11 +59,22 @@ cdsm_shm_info_t* cdsm_init(const char *, const char *, int, size_t );
 cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_port,size_t size) {
     char shm_name[BUFLEN1];
     char sem_name[BUFLEN1];
+
+    /* Initialiser le rwlock global (PTHREAD_RWLOCK_INITIALIZER suffit pour les statiques,
+       mais on le réinitialise proprement au cas où cdsm_cleanup aurait été appelé avant) */
+    pthread_rwlock_init(&cdsm_globals_rwlock, NULL);
+
+    CDSM_GLOBALS_WRLOCK();
     token=cl_token;
     cidr=cl_network;
     port=cl_port;
     count=0;
+    has_jeton=0;
+    if (open_ips) { /* nettoyage si réutilisation */
+        /* count est déjà 0 ici, pas de free nécessaire */
+    }
     open_ips=NULL;
+    CDSM_GLOBALS_WRUNLOCK();
     sprintf(shm_name,"/cdsm_shm_%s",token);
     sprintf(sem_name,"/cdsm_sem_%s",token);
 
@@ -149,7 +172,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         int initial_count = 0;
         char **initial_ips = generate_ips(cidr, port, &initial_count);
         if (initial_ips) {
-            /* Remplacer proprement open_ips existant si déjà alloué (edge case improbable juste après démarrage) */
+            CDSM_GLOBALS_WRLOCK();
+            /* Remplacer proprement open_ips existant */
             if (open_ips) {
                 for (int i=0;i<count;i++) free(open_ips[i]);
                 free(open_ips);
@@ -157,6 +181,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
             open_ips = initial_ips;
             count = initial_count;
             if (count > 1) qsort(open_ips, count, sizeof(char*), cmp_ip_ptr);
+            CDSM_GLOBALS_WRUNLOCK();
             pthread_mutex_lock(&shm_info->lock);
             if (!shm_info->first_scan_done) shm_info->first_scan_done = 1;
             pthread_mutex_unlock(&shm_info->lock);
@@ -182,18 +207,24 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         initialized = shm_info->shm_initialized;
         first_scan_local = shm_info->first_scan_done;
         pthread_mutex_unlock(&shm_info->lock);
-        if (initialized) break; /* snapshot reçu ou écriture locale diffusée */
-        if (cdsm_global_stop) break; /* arrêt global */
-        /* Ne conclure "seul" qu'après le premier scan effectif */
-        if (count <= 1 && first_scan_local) break;
+        if (initialized) break;
+        if (cdsm_global_stop) break;
+
+        CDSM_GLOBALS_RDLOCK();
+        int local_count = count;
+        CDSM_GLOBALS_RDUNLOCK();
+
+        if (local_count <= 1 && first_scan_local) break;
         /* Vérifier si nous sommes l'IP minimale (détenteur initial potentiel du jeton) */
         char *local = find_local_ip_in_network_cidr(cidr);
         int is_min = 0;
+        CDSM_GLOBALS_RDLOCK();
         if (local && open_ips && count > 0) {
             const char *min_ip = open_ips[0];
             for (int i=1;i<count;i++) if (strcmp(open_ips[i], min_ip) < 0) min_ip = open_ips[i];
             if (min_ip && strcmp(local, min_ip)==0) is_min = 1;
         }
+        CDSM_GLOBALS_RDUNLOCK();
         if (local) free(local);
         if (is_min) break; /* nous allons produire l'init à la première mutation */
         /* Sinon on attend qu'un snapshot arrive */
@@ -252,10 +283,15 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
         }
         free(shm_info); // Libérer le tableau des ips du cluster
         }
-    if (open_ips){ 
+    if (open_ips){
+       CDSM_GLOBALS_WRLOCK();
        for (int i = 0; i < count; ++i) free(open_ips[i]);
        free(open_ips);
+       open_ips = NULL;
+       count = 0;
+       CDSM_GLOBALS_WRUNLOCK();
        }
+    pthread_rwlock_destroy(&cdsm_globals_rwlock);
 }
 
 /*int main() {

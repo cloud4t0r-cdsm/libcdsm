@@ -25,19 +25,27 @@ void cdsm_flush_pending_init();
 unsigned long calculate_crc32(const void *, size_t );
 void* update_dsm(void* );
 
-extern cdsm_shm_info_t* cdsm_current_instance; /* instance globale */
+extern cdsm_shm_info_t* cdsm_current_instance;
 //
 // Globales
-static char buff[4096]; /* buffer de Logging (file-local) */
-extern volatile int cdsm_global_stop; /* drapeau d'arrêt défini ailleurs */
+static __thread char buff[4096]; /* buffer de Logging thread-local */
+extern volatile int cdsm_global_stop;
 
 // Nouvelle fonction : diffusion à tous les noeuds connus sauf soi
 static void broadcast_shm_to_cluster(void* data, size_t size) {
+    CDSM_GLOBALS_RDLOCK();
     if (!open_ips || count == 0) {
+        CDSM_GLOBALS_RDUNLOCK();
         sprintf(buff,"[refres_dsm.c][broadcast] Aucun noeud découvert -> diffusion ignorée.");
 	Log(LOG_INFO,buff);
         return;
     }
+    /* Copier la liste d'IPs sous rdlock pour ne pas la garder trop longtemps */
+    int local_count = count;
+    char **local_ips = malloc(local_count * sizeof(char*));
+    for (int i=0; i<local_count; i++) local_ips[i] = strdup(open_ips[i]);
+    CDSM_GLOBALS_RDUNLOCK();
+
     char *local = find_local_ip_in_network_cidr(cidr);
     int success = 0, attempts = 0;
     cdsm_shm_info_t *inst = cdsm_current_instance; // utiliser epoch
@@ -62,8 +70,8 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
     memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
     memcpy(w, cipher, cipher_len);
-    for (int i=0; i<count; ++i) {
-        const char *ip = open_ips[i];
+    for (int i=0; i<local_count; ++i) {
+        const char *ip = local_ips[i];
         if (local && strcmp(local, ip)==0) continue; // ne pas s'auto-envoyer
         attempts++;
         connection_info_t conn_info;
@@ -83,6 +91,8 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
         close(conn_info.sockfd);
     }
     if (local) free(local);
+    for (int i=0; i<local_count; i++) free(local_ips[i]);
+    free(local_ips);
     free(obuf);
     free(cipher);
     /*sprintf(buff,"[refres_dsm.c][broadcast] Terminé: %d/%d succès.\n", success, attempts);
@@ -119,45 +129,53 @@ void* update_dsm(void* arg) {
             }
         }*/
 
-        if (!cdsm_global_stop && count > 1) {
-            wait_for_jeton(); // circulation régulière
-            if (!cdsm_global_stop) {
-                // Si première mutation utile, enqueuer tous les pairs non encore initialisés (si SHM réellement non vide)
-                if (changed && !shm_info->initial_populate_done) {
-                    int shm_non_vide = 0;
-                    unsigned char *p = (unsigned char*)shm_info->shm_ptr;
-                    for (size_t bi=0; bi < shm_info->shm_size; ++bi) { if (p[bi] != 0) { shm_non_vide = 1; break; } }
-                    if (shm_non_vide && open_ips && count > 1) {
-                        char *local = find_local_ip_in_network_cidr(cidr);
-                        for (int i=0;i<count;i++) {
-                            if (local && strcmp(open_ips[i], local)==0) continue;
-                            cdsm_enqueue_pending_init(open_ips[i]);
+        if (!cdsm_global_stop) {
+            CDSM_GLOBALS_RDLOCK();
+            int cur_count = count;
+            CDSM_GLOBALS_RDUNLOCK();
+
+            if (cur_count > 1) {
+                wait_for_jeton(); // circulation régulière
+                if (!cdsm_global_stop) {
+                    // Si première mutation utile, enqueuer tous les pairs non encore initialisés
+                    if (changed && !shm_info->initial_populate_done) {
+                        int shm_non_vide = 0;
+                        unsigned char *p = (unsigned char*)shm_info->shm_ptr;
+                        for (size_t bi=0; bi < shm_info->shm_size; ++bi) { if (p[bi] != 0) { shm_non_vide = 1; break; } }
+
+                        CDSM_GLOBALS_RDLOCK();
+                        if (shm_non_vide && open_ips && count > 1) {
+                            char *local = find_local_ip_in_network_cidr(cidr);
+                            for (int i=0;i<count;i++) {
+                                if (local && strcmp(open_ips[i], local)==0) continue;
+                                cdsm_enqueue_pending_init(open_ips[i]);
+                            }
+                            if (local) free(local);
+                            shm_info->initial_populate_done = 1;
                         }
-                        if (local) free(local);
-                        shm_info->initial_populate_done = 1;
+                        CDSM_GLOBALS_RDUNLOCK();
                     }
+                    // Flush des initialisations en attente avant éventuelle diffusion de changement
+                    cdsm_flush_pending_init();
+                    if (changed) {
+                        // Incrémenter epoch avant diffusion
+                        pthread_mutex_lock(&shm_info->lock);
+                        shm_info->shm_epoch++;
+                        shm_info->shm_initialized = 1;
+                        pthread_mutex_unlock(&shm_info->lock);
+                        broadcast_shm_to_cluster(shm_info->shm_ptr, shm_info->shm_size);
+                        previous_crc = current_crc;
+                    }
+                    release_jeton();
                 }
-                // Flush des initialisations en attente avant éventuelle diffusion de changement
-                cdsm_flush_pending_init();
-                if (changed) {
-                    // Incrémenter epoch avant diffusion
-                    pthread_mutex_lock(&shm_info->lock);
-                    shm_info->shm_epoch++;
-                    shm_info->shm_initialized = 1; // première fois qu'on a un contenu significatif local
-                    pthread_mutex_unlock(&shm_info->lock);
-                    broadcast_shm_to_cluster(shm_info->shm_ptr, shm_info->shm_size);
-                    previous_crc = current_crc; // seulement après envoi
-                }
-                release_jeton();
+            } else if (changed) {
+                /* Seul dans le cluster */
+                pthread_mutex_lock(&shm_info->lock);
+                shm_info->shm_epoch++;
+                if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
+                pthread_mutex_unlock(&shm_info->lock);
+                previous_crc = current_crc;
             }
-        } else if (changed) {
-            /* Seul dans le cluster : on considère la mutation comme donnant un état initial significatif.
-               Incrémenter aussi l'epoch pour conserver la monotonie quand un pair arrivera plus tard. */
-            pthread_mutex_lock(&shm_info->lock);
-            shm_info->shm_epoch++;
-            if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
-            pthread_mutex_unlock(&shm_info->lock);
-            previous_crc = current_crc; // single node: mémoriser le nouvel état
         }
 
         usleep(100000); // 100 ms

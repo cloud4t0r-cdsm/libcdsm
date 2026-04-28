@@ -9,7 +9,7 @@
 #include "cdsm_common.h"
 
 extern void Log(unsigned short int mode,char *message);
-static char buff[4096]; /* buffer de Logging (file-local) */
+static __thread char buff[4096]; /* buffer de Logging thread-local */
 
 int establish_connection(connection_info_t* , const char* , int );
 

@@ -28,7 +28,7 @@ extern int has_jeton;
 extern void release_jeton();
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void cdsm_flush_pending_init();
-char aux[4096];
+static __thread char aux[4096]; /* buffer de log thread-local */
 void* scan_port(void* );
 void* update_ips(void*); 
 char** generate_ips(const char *, int , int* ); 
@@ -213,56 +213,71 @@ char** generate_ips(const char *net_cidr, int port, int* count) {
 
 void* update_ips(void* arg) {
     cdsm_shm_info_t* shm_info = (cdsm_shm_info_t*) arg;
+
+    CDSM_GLOBALS_RDLOCK();
     unsigned int old_count=count;
+    CDSM_GLOBALS_RDUNLOCK();
+
     while (! shm_info->stop_thread) {
-        unsigned int previous_count = count; /* capture avant scan */
-        char** new_ips = generate_ips(cidr, port, &count);
+        int new_count = 0;
+        char** new_ips = generate_ips(cidr, port, &new_count);
         if (new_ips) {
+            /* Prendre le verrou en écriture pour remplacer open_ips/count */
+            CDSM_GLOBALS_WRLOCK();
+            unsigned int previous_count = count;
+
             // Déterminer les nouvelles IP ajoutées (avant libération de l'ancienne liste)
             char **added = NULL; int added_cnt = 0;
             char *local_ip_tmp = find_local_ip_in_network_cidr(cidr);
             if (open_ips && old_count > 0) {
-                added = malloc(count * sizeof(char*));
-                for (int i=0;i<count;i++) {
+                added = malloc(new_count * sizeof(char*));
+                for (int i=0;i<new_count;i++) {
                     int found = 0;
-                    for (int j=0;j<old_count;j++) {
+                    for (int j=0;j<(int)old_count;j++) {
                         if (strcmp(new_ips[i], open_ips[j])==0) { found = 1; break; }
                     }
                     if (!found) {
-                        if (local_ip_tmp && strcmp(new_ips[i], local_ip_tmp)==0) continue; /* ne pas s'ajouter soi-même */
+                        if (local_ip_tmp && strcmp(new_ips[i], local_ip_tmp)==0) continue;
                         added[added_cnt++] = new_ips[i];
                     }
                 }
-            } else if (count > 0) {
-                // Cas: premier scan de CE processus. Il vient d'arriver, il ne doit PAS initialiser les autres.
-                // -> Ne rien mettre dans added (les autres le verront sur leur prochain scan et l'initialiseront).
             }
             // Libération de l'ancienne liste
             if (open_ips){
-               for (int i = 0; i < old_count; ++i) free(open_ips[i]);
+               for (int i = 0; i < (int)old_count; ++i) free(open_ips[i]);
                free(open_ips);
 	    }
-            // Mise à jour des variables globales
+            // Mise à jour des variables globales (sous wrlock)
             open_ips = new_ips;
-            // Tri lexicographique déterministe de l'anneau via qsort
+            count = new_count;
             if (count > 1) qsort(open_ips, count, sizeof(char*), cmp_ip_ptr);
+            old_count = count;
+            CDSM_GLOBALS_WRUNLOCK();
+
             extern void cdsm_notify_iplist_updated();
             cdsm_notify_iplist_updated();
-            old_count = count; /* synchroniser pour prochaine libération */
+
             // Ensemencement du jeton si nous étions seuls et que des pairs apparaissent
-            if (previous_count <= 1 && count > 1 && has_jeton) {
-               sprintf(aux,"[scanlan.c] Pairs découverts (count=%u) -> passage initial du jeton\n", count);
+            CDSM_GLOBALS_RDLOCK();
+            int cur_count = count;
+            int cur_has_jeton = has_jeton;
+            CDSM_GLOBALS_RDUNLOCK();
+
+            if (previous_count <= 1 && cur_count > 1 && cur_has_jeton) {
+               sprintf(aux,"[scanlan.c] Pairs découverts (count=%u) -> passage initial du jeton\n", cur_count);
 	       Log(LOG_INFO,aux);
                release_jeton();
             }
-            // Ajout des nouveaux noeuds dans la file d'attente d'initialisation (flush plus tard si pas le jeton)
+            // Ajout des nouveaux noeuds dans la file d'attente d'initialisation
             if (added_cnt > 0) {
                 int eligible_immediate = 0;
+
+                CDSM_GLOBALS_RDLOCK();
                 if (has_jeton) eligible_immediate = 1;
                 else if (count > 1) {
-                    // Vérifier si nous serions élu (IP minimale) => alors on peut pousser immédiatement pour accélérer
                     if (open_ips && open_ips[0] && local_ip_tmp && strcmp(open_ips[0], local_ip_tmp)==0) eligible_immediate = 1;
                 }
+                CDSM_GLOBALS_RDUNLOCK();
                 // Vérifier contenu SHM non vide (au moins un octet != 0) avant d'envoyer
                 int shm_non_vide = 0;
                 if (shm_info->shm_ptr && shm_info->shm_size > 0) {
