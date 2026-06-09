@@ -132,7 +132,7 @@ Variables d'environnement du scan reseau (implementees):
 |----------|--------|------|
 | `CDSM_SCAN_WORKERS` | `64` | Taille du pool de threads de scan. Le scan utilise un nombre fixe de workers qui se partagent la plage d'adresses, au lieu d'un thread par IP. |
 | `CDSM_SCAN_MAX_HOSTS` | `1024` | Garde-fou: nombre maximum d'adresses scannees (~ /22). Au-dela, le scan est refuse avec un log d'erreur (evite l'explosion sur /16 ou /8). |
-| `CDSM_CONNECT_TIMEOUT_MS` | `800` | Timeout (ms) du `connect()` non bloquant utilise pour sonder chaque IP via le handshake. Empeche un hote injoignable de bloquer un worker sur le timeout SYN du noyau. |
+| `CDSM_CONNECT_TIMEOUT_MS` | `800` | Timeout (ms) du `connect()` non bloquant utilise pour toutes les connexions sortantes : sonde de scan (handshake sur `port+1`), diffusion des snapshots et passage de la file `pending_init`. Empeche un hote injoignable de bloquer un worker ou la diffusion sur le timeout SYN du noyau. Les timeouts send/recv sont alignes (plancher 5 s pour ne pas tronquer un transfert legitime). |
 
 Notes:
 
@@ -680,6 +680,8 @@ Action:
 - Ajout ré-élection basique du jeton (timeout rotation 10s, IP minimale reprend si silence).
 - Enqueue systématique des nouveaux nœuds même si SHM vide (flush snapshot vide immédiat pour débloquer cdsm_init des entrants).
 - Refonte du scan réseau : pool de threads borné (`CDSM_SCAN_WORKERS`, défaut 64) au lieu d'un thread par IP, garde-fou de taille de plage (`CDSM_SCAN_MAX_HOSTS`, défaut 1024), `connect()` non bloquant avec timeout (`CDSM_CONNECT_TIMEOUT_MS`, défaut 800 ms) et parsing CIDR correct pour tout préfixe.
+- `establish_connection` (`connect.c`) : `connect()` non bloquant borné par `CDSM_CONNECT_TIMEOUT_MS` + timeouts send/recv, appliqué à la diffusion et au flush. Un pair injoignable ne bloque plus l'émetteur.
+- `cdsm_flush_pending_init` (`jetons.c`) : ne tient plus le mutex `inst->lock` pendant les I/O réseau. La file est drainée sous verrou, les envois se font hors verrou, et les échecs sont ré-enfilés sous verrou. La frame chiffrée est désormais construite une seule fois pour toutes les cibles.
 
 
 ## Modele de securite

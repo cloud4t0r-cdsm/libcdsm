@@ -36,100 +36,149 @@ int cdsm_relection_in_progress = 0;
 
 // Enqueue d'une IP à initialiser
 static int ip_already_pending(cdsm_shm_info_t *inst, const char *ip) {
-    for (int i=0;i<inst->pending_init_count;i++) if (strcmp(inst->pending_init[i], ip)==0) return 1; return 0;
+    for (int i=0;i<inst->pending_init_count;i++)
+        if (strcmp(inst->pending_init[i], ip)==0) return 1;
+    return 0;
 }
-void cdsm_enqueue_pending_init(const char *ip) {
-    cdsm_shm_info_t *inst = cdsm_current_instance; if (!inst || !ip) return;
-    pthread_mutex_lock(&inst->lock);
-    if (ip_already_pending(inst, ip)) { pthread_mutex_unlock(&inst->lock); return; }
+
+/* Ajoute une IP (déjà allouée, ownership transféré) à la file.
+   Suppose inst->lock détenu. Retourne 1 si ajoutée, 0 sinon (doublon/échec). */
+static int append_owned_locked(cdsm_shm_info_t *inst, char *ip_owned) {
+    if (ip_already_pending(inst, ip_owned)) return 0;
     if (inst->pending_init_count == inst->pending_init_capacity) {
         int newcap = inst->pending_init_capacity ? inst->pending_init_capacity*2 : 4;
-        char **n = realloc(inst->pending_init, newcap * sizeof(char*)); if (!n) { pthread_mutex_unlock(&inst->lock); return; }
+        char **n = realloc(inst->pending_init, newcap * sizeof(char*));
+        if (!n) return 0;
         inst->pending_init = n; inst->pending_init_capacity = newcap;
     }
-    inst->pending_init[inst->pending_init_count++] = strdup(ip);
-    sprintf(buff,"[jeton.c][init-queue] Ajout %s (total=%d)\n", ip, inst->pending_init_count);
-    Log(LOG_INFO,buff);
+    inst->pending_init[inst->pending_init_count++] = ip_owned;
+    return 1;
+}
+
+void cdsm_enqueue_pending_init(const char *ip) {
+    cdsm_shm_info_t *inst = cdsm_current_instance; if (!inst || !ip) return;
+    char *dup = strdup(ip);
+    if (!dup) return;
+    pthread_mutex_lock(&inst->lock);
+    int added = append_owned_locked(inst, dup);
+    int total = inst->pending_init_count;
     pthread_mutex_unlock(&inst->lock);
+    if (added) {
+        sprintf(buff,"[jeton.c][init-queue] Ajout %s (total=%d)\n", ip, total);
+        Log(LOG_INFO,buff);
+    } else {
+        free(dup); /* doublon ou échec d'agrandissement */
+    }
 }
 
 void cdsm_flush_pending_init() {
     cdsm_shm_info_t *inst = cdsm_current_instance; if (!inst) return;
-    pthread_mutex_lock(&inst->lock);
-    if (inst->pending_init_count == 0) { pthread_mutex_unlock(&inst->lock); return; }
 
+    /* Éligibilité: détenir le jeton et avoir au moins un pair. */
     CDSM_GLOBALS_RDLOCK();
     int local_has_jeton = has_jeton;
     int local_count = count;
     CDSM_GLOBALS_RDUNLOCK();
+    if (!local_has_jeton || local_count <= 1) return;
 
-    if (!local_has_jeton || local_count <= 1) { pthread_mutex_unlock(&inst->lock); return; }
-    // snapshot SHM + epoch
-    sem_wait(inst->shm_sem);
+    /* 1) Drainer la file sous verrou (transfert d'ownership) + lire l'epoch.
+          On ne conserve PAS inst->lock pendant les I/O réseau. */
+    pthread_mutex_lock(&inst->lock);
+    int n = inst->pending_init_count;
+    if (n == 0) { pthread_mutex_unlock(&inst->lock); return; }
+    char **targets = malloc((size_t)n * sizeof(char*));
+    if (!targets) { pthread_mutex_unlock(&inst->lock); return; }
+    for (int i=0;i<n;i++) targets[i] = inst->pending_init[i];
+    inst->pending_init_count = 0;
     unsigned long long epoch = inst->shm_epoch;
+    pthread_mutex_unlock(&inst->lock);
+
+    /* 2) Snapshot SHM sous sémaphore (hors inst->lock) */
     void *copy = malloc(inst->shm_size);
     int shm_non_vide = 0;
     if (copy) {
+        sem_wait(inst->shm_sem);
         memcpy(copy, inst->shm_ptr, inst->shm_size);
+        sem_post(inst->shm_sem);
         for (size_t bi=0; bi < inst->shm_size; ++bi) {
             if (((unsigned char*)copy)[bi] != 0) { shm_non_vide = 1; break; }
         }
     }
-    sem_post(inst->shm_sem);
     int sending_empty = (!shm_non_vide);
-    int write_idx = 0;
-    for (int i=0;i<inst->pending_init_count;i++) {
-        const char *ip = inst->pending_init[i];
-        // Ne pas initialiser soi-même
-        char *local = find_local_ip_in_network_cidr(cidr); int self = (local && strcmp(local, ip)==0); if (local) free(local); if (self) { free(inst->pending_init[i]); continue; }
-        connection_info_t ci; if (establish_connection(&ci, ip, port) != 0) {
-            sprintf(buff, "[jeton.c][init-queue] Connexion échouée vers %s (sera retentée)\n", ip);
-            Log(LOG_ERR,buff);
-            inst->pending_init[write_idx++] = inst->pending_init[i];
+
+    /* 3) Construire la frame compressée+chiffrée UNE seule fois (identique pour tous) */
+    unsigned char *obuf = NULL; size_t total = 0; size_t cipher_len = 0; unsigned long crc = 0;
+    if (copy) {
+        unsigned char key[AES_KEY_SIZE], iv[AES_BLOCK_SIZE];
+        cdsm_derive_key_iv(key, iv);
+        unsigned char *cipher = cdsm_compress_encrypt(copy, inst->shm_size, &cipher_len, key, iv);
+        if (cipher) {
+            crc = calculate_crc32(cipher, cipher_len);
+            size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
+            total = header + cipher_len;
+            obuf = malloc(total);
+            if (obuf) {
+                unsigned char *w = obuf;
+                uint32_t orig_size32 = (uint32_t)inst->shm_size;
+                uint32_t cipher_size32 = (uint32_t)cipher_len;
+                memcpy(w, &epoch, sizeof(unsigned long long)); w += sizeof(unsigned long long);
+                memcpy(w, &orig_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
+                memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
+                memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
+                memcpy(w, cipher, cipher_len);
+            }
+            free(cipher);
+        }
+    }
+
+    /* 4) Envoi à chaque cible SANS détenir inst->lock; collecte des échecs. */
+    char *local = find_local_ip_in_network_cidr(cidr);
+    char **failures = malloc((size_t)n * sizeof(char*));
+    int fail_cnt = 0;
+    for (int i=0;i<n;i++) {
+        char *ip = targets[i];
+        if (local && strcmp(local, ip)==0) { free(ip); continue; } /* ne pas s'initialiser soi-même */
+        if (!obuf) { /* frame indisponible -> retenter plus tard */
+            if (failures) failures[fail_cnt++] = ip; else free(ip);
             continue;
         }
-        if (copy) {
-            unsigned char key[AES_KEY_SIZE], iv[AES_BLOCK_SIZE];
-            cdsm_derive_key_iv(key, iv);
-            size_t cipher_len = 0;
-            unsigned char *cipher = cdsm_compress_encrypt(copy, inst->shm_size, &cipher_len, key, iv);
-            if (!cipher) { inst->pending_init[write_idx++] = inst->pending_init[i]; close(ci.sockfd); continue; }
-            unsigned long crc = calculate_crc32(cipher, cipher_len);
-            size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
-            size_t total = header + cipher_len;
-            unsigned char *obuf = malloc(total);
-            if (!obuf) { free(cipher); close(ci.sockfd); inst->pending_init[write_idx++] = inst->pending_init[i]; continue; }
-            unsigned char *w = obuf;
-            uint32_t orig_size32 = (uint32_t)inst->shm_size;
-            uint32_t cipher_size32 = (uint32_t)cipher_len;
-            memcpy(w, &epoch, sizeof(unsigned long long)); w += sizeof(unsigned long long);
-            memcpy(w, &orig_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
-            memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
-            memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
-            memcpy(w, cipher, cipher_len);
-            if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
-                if (sending_empty){
-                    sprintf(buff,"[jeton.c][init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, cipher_len, (unsigned long)crc);
-                    Log(LOG_INFO,buff);
-		}
-                else{
-                    sprintf(buff,"[jeton.c][init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len, (unsigned long)crc);
-                    Log(LOG_INFO,buff);
-		}
-                free(inst->pending_init[i]);
-            } else {
-                perror("[init-queue] envoi");
-                inst->pending_init[write_idx++] = inst->pending_init[i];
-            }
-            free(obuf); free(cipher);
+        connection_info_t ci;
+        if (establish_connection(&ci, ip, port) != 0) {
+            sprintf(buff, "[jeton.c][init-queue] Connexion échouée vers %s (sera retentée)\n", ip);
+            Log(LOG_ERR,buff);
+            if (failures) failures[fail_cnt++] = ip; else free(ip);
+            continue;
+        }
+        if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
+            if (sending_empty)
+                sprintf(buff,"[jeton.c][init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, cipher_len, (unsigned long)crc);
+            else
+                sprintf(buff,"[jeton.c][init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len, (unsigned long)crc);
+            Log(LOG_INFO,buff);
+            free(ip);
         } else {
-            inst->pending_init[write_idx++] = inst->pending_init[i];
+            sprintf(buff,"[jeton.c][init-queue] Envoi SHM échoué vers %s [%s] (sera retenté)\n", ip, strerror(errno));
+            Log(LOG_ERR,buff);
+            if (failures) failures[fail_cnt++] = ip; else free(ip);
         }
         close(ci.sockfd);
     }
-    inst->pending_init_count = write_idx;
+    if (local) free(local);
+    free(targets);
+
+    /* 5) Ré-enfiler les échecs sous verrou (ownership transféré). */
+    if (failures) {
+        if (fail_cnt > 0) {
+            pthread_mutex_lock(&inst->lock);
+            for (int i=0;i<fail_cnt;i++) {
+                if (!append_owned_locked(inst, failures[i])) free(failures[i]);
+            }
+            pthread_mutex_unlock(&inst->lock);
+        }
+        free(failures);
+    }
     if (copy) free(copy);
-    pthread_mutex_unlock(&inst->lock);
+    if (obuf) free(obuf);
 }
 
 

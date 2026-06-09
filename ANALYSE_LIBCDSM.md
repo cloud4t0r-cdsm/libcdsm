@@ -32,7 +32,7 @@ Manquent dans l’API publique:
 | `refresh_shm.c` | Serveur TCP qui reçoit un bloc mémoire complet et le copie dans la SHM locale. Thread `update_shm`. | Attend exactement `shm_size` octets; pas de protocole (pas d'entête, pas de version, pas de taille dynamique, pas d’intégrité). |
 | `refresh_dsm.c` | (Thread commenté pour l’instant) détecte changements via CRC32 et enverrait la mémoire aux pairs après obtention du jeton. | Non activé: la diffusion des modifications n’a donc pas lieu dans l’exécutable actuel. |
 | `jetons.c` | Attente / transfert d’un jeton via port fixe 8081 (hardcodé). | Pas d’algorithme complet de cycle (anneau) ni de choix de destinataire fiable; essaie séquentiellement les IP découvertes. |
-| `connect.c` | Création simple d’une connexion TCP. | Pas de timeout configurable ni de retry. |
+| `connect.c` | Connexion TCP avec `connect()` non bloquant + timeout configurable (`CDSM_CONNECT_TIMEOUT_MS`, défaut 800 ms) et timeouts send/recv. | Un hôte injoignable ne bloque plus l'appelant; pas encore de retry automatique au-delà de la file `pending_init`. |
 | `compress_mem.c` & `uncompress_mem.c` | Fonctions utilitaires pour compresser + chiffrer et l’inverse. | Non intégrées à la voie réseau actuelle (les échanges ne les utilisent pas). |
 | `logs.c` | Journalisation basique multi-flux avec verrou fichier. | Pas de rotation, pas de niveau dynamique, noms de fichiers dépendant du token. |
 | `libcdsm.c` | Initialisation SHM, sémaphore, threads `update_shm` + `update_ips`. | `update_dsm` est commenté, mutex non initialisé (!), race potentielle. |
@@ -74,7 +74,7 @@ Conclusion: la bibliothèque en l’état ne réalise pas encore la synchronisat
 - Réseau:
   - Aucun protocole structuré (pas d’entête taille, version, CRC transmis, identifiant de message).
   - Ports magiques: 8080 (envoi), 8081 (jeton), `port` paramétré (réception mémoire) → fragmentation logique.
-  - Pas de retries ni timeout raffinés.
+  - Connexions bornées par timeout (`connect()` non bloquant, défaut 800 ms) dans `connect.c`; retries gérés via la file `pending_init` (échecs ré-enfilés). Pas encore de back-off ni de purge des IP durablement injoignables.
 - Robustesse:
   - Pas de détection de partition réseau.
   - Pas de gestion d’échec partiel d’envoi.
