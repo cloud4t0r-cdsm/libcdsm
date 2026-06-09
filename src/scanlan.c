@@ -6,15 +6,30 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <sys/time.h>
+#include <sys/select.h>
 #include <ifaddrs.h>
 #include <errno.h>
 #include <pthread.h>
 #include <stddef.h>
+#include <stdint.h>
+#include <fcntl.h>
+#include <limits.h>
 #include <openssl/sha.h>
 #include <time.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
 #include "cdsm_crypto.h"
+
+/* ================================================================
+ * Paramètres de scan réseau — valeurs par défaut surchargeables
+ * par variables d'environnement :
+ *   CDSM_SCAN_WORKERS       : taille du pool de threads de scan
+ *   CDSM_SCAN_MAX_HOSTS     : nombre max d'adresses scannées (garde-fou)
+ *   CDSM_CONNECT_TIMEOUT_MS : timeout du connect non bloquant (handshake)
+ * ================================================================ */
+#define CDSM_SCAN_WORKERS_DEFAULT       64
+#define CDSM_SCAN_MAX_HOSTS_DEFAULT     1024  /* ~ /22 */
+#define CDSM_CONNECT_TIMEOUT_MS_DEFAULT 800
 
 /* Comparateur pour tri lexicographique des pointeurs d'IP */
 static int cmp_ip_ptr(const void *a, const void *b) {
@@ -28,17 +43,33 @@ extern int has_jeton;
 extern void release_jeton();
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void cdsm_flush_pending_init();
+extern const char *token;
 static __thread char aux[4096]; /* buffer de log thread-local */
-void* scan_port(void* );
-void* update_ips(void*); 
-char** generate_ips(const char *, int , int* ); 
+void* update_ips(void*);
+char** generate_ips(const char *, int , int* );
 char *find_local_ip_in_network_cidr(const char *);
 
-// Structure pour passer les arguments aux threads
+/* Contexte partagé par les workers du pool de scan */
 typedef struct {
-    char ip[16];
-    int port;
-} scan_arg;
+    uint32_t base;            /* adresse réseau (host order) */
+    uint32_t total;           /* nombre d'adresses à scanner */
+    int      port;            /* port cluster (handshake = port+1) */
+    int      timeout_ms;      /* timeout connect non bloquant */
+    uint32_t next;            /* prochain index à traiter (protégé par mtx) */
+    pthread_mutex_t mtx;
+    char   **found;           /* IPs validées (dimensionné à total) */
+    int      found_count;     /* protégé par mtx */
+} scan_ctx_t;
+
+/* Lecture d'un entier depuis l'environnement avec valeur par défaut et borne min */
+static int env_int(const char *name, int defval, int minval) {
+    const char *v = getenv(name);
+    if (!v || !*v) return defval;
+    char *end = NULL;
+    long n = strtol(v, &end, 10);
+    if (end == v || n < (long)minval || n > (long)INT_MAX) return defval;
+    return (int)n;
+}
 
 char *find_local_ip_in_network_cidr(const char *lan_cidr)
 {
@@ -50,6 +81,7 @@ char *find_local_ip_in_network_cidr(const char *lan_cidr)
 
     // Copie et découpage du CIDR
     strncpy(copie_cidr, lan_cidr, sizeof(copie_cidr)-1);
+    copie_cidr[sizeof(copie_cidr)-1] = '\0';
     char *barre = strchr(copie_cidr, '/');
     if (!barre) {
 	Log(LOG_ERR,"Format CIDR invalide");
@@ -71,7 +103,7 @@ char *find_local_ip_in_network_cidr(const char *lan_cidr)
     }
     uint32_t masque_host = prefixe ? (0xFFFFFFFF << (32 - prefixe)) : 0;
     masque_reseau = htonl(masque_host);
-    
+
     // Calcul partie réseau CIDR
     uint32_t partie_reseau = reseau_cidr.s_addr & masque_reseau;
 
@@ -99,116 +131,190 @@ char *find_local_ip_in_network_cidr(const char *lan_cidr)
     return ip_trouvee;
 }
 
+/* Parse un CIDR -> adresse réseau (host order) + nombre d'adresses.
+   Retourne 0 si OK, -1 si CIDR invalide, -2 si plage trop large. */
+static int parse_cidr(const char *net_cidr, uint32_t *net_out, uint32_t *count_out, uint32_t max_hosts) {
+    char ipbuf[64];
+    strncpy(ipbuf, net_cidr, sizeof(ipbuf)-1);
+    ipbuf[sizeof(ipbuf)-1] = '\0';
+    char *slash = strchr(ipbuf, '/');
+    if (!slash) return -1;
+    *slash = '\0';
+    int prefix = atoi(slash + 1);
+    if (prefix < 0 || prefix > 32) return -1;
 
-extern const char *token;
+    struct in_addr a;
+    if (inet_pton(AF_INET, ipbuf, &a) != 1) return -1;
 
-void* scan_port(void* arg) {
-    scan_arg* sarg = (scan_arg*)arg;
+    uint32_t ip   = ntohl(a.s_addr);
+    uint32_t mask = prefix ? (0xFFFFFFFFu << (32 - prefix)) : 0;
+    uint32_t base = ip & mask;
+    uint64_t hosts = (prefix == 32) ? 1ULL : (1ULL << (32 - prefix));
+
+    if (hosts > (uint64_t)max_hosts) return -2;
+
+    *net_out   = base;
+    *count_out = (uint32_t)hosts;
+    return 0;
+}
+
+/* connect() non bloquant avec timeout. Retourne 0 si connecté, -1 sinon.
+   Restaure le mode bloquant d'origine en cas de succès. */
+static int connect_timeout(int sock, struct sockaddr_in *addr, int timeout_ms) {
+    int flags = fcntl(sock, F_GETFL, 0);
+    if (flags == -1) return -1;
+    if (fcntl(sock, F_SETFL, flags | O_NONBLOCK) == -1) return -1;
+
+    int r = connect(sock, (struct sockaddr*)addr, sizeof(*addr));
+    if (r == 0) { fcntl(sock, F_SETFL, flags); return 0; }
+    if (errno != EINPROGRESS) return -1;
+
+    fd_set wf; FD_ZERO(&wf); FD_SET(sock, &wf);
+    struct timeval tv;
+    tv.tv_sec  = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    if (select(sock + 1, NULL, &wf, NULL, &tv) <= 0) return -1; /* timeout/erreur */
+
+    int err = 0; socklen_t len = sizeof(err);
+    if (getsockopt(sock, SOL_SOCKET, SO_ERROR, &err, &len) != 0) return -1;
+    if (err != 0) return -1;
+    fcntl(sock, F_SETFL, flags); /* retour en mode bloquant */
+    return 0;
+}
+
+/* Sonde une IP : connexion handshake (port+1) + validation token.
+   Retourne 1 si l'IP est un pair valide, 0 sinon. */
+static int probe_ip(const char *ip, int port, int timeout_ms) {
+    if (!token) return 0;
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock == -1) {
-        perror("socket");
-        sprintf(aux,"[scanlan.c] Erreur socket pour %s\n", sarg->ip);
+        sprintf(aux,"[scanlan.c] Erreur socket pour %s\n", ip);
         Log(LOG_ERR,aux);
-        free(arg);
-        return NULL;
+        return 0;
     }
 
     struct sockaddr_in serv_addr;
+    memset(&serv_addr, 0, sizeof(serv_addr));
     serv_addr.sin_family = AF_INET;
-    /* Handshake sur port+1 pour validation token */
-    serv_addr.sin_port = htons(sarg->port + 1);
+    serv_addr.sin_port   = htons(port + 1); /* handshake sur port+1 */
+    if (inet_pton(AF_INET, ip, &serv_addr.sin_addr) <= 0) { close(sock); return 0; }
 
-    if (inet_pton(AF_INET, sarg->ip, &serv_addr.sin_addr) <= 0) {
-        perror("inet_pton");
-        sprintf(aux,"[scanlan.c] Erreur inet_pton pour %s\n", sarg->ip);
-	Log(LOG_ERR,aux);
-        close(sock);
-        free(arg);
-        return NULL;
-    }
+    if (connect_timeout(sock, &serv_addr, timeout_ms) != 0) { close(sock); return 0; }
 
+    /* Timeouts read/write pour ne pas bloquer après connexion */
     struct timeval tv;
-    tv.tv_sec = 2; // Timeout de 2 secondes
-    tv.tv_usec = 0;
-
+    tv.tv_sec  = timeout_ms / 1000;
+    tv.tv_usec = (timeout_ms % 1000) * 1000;
+    if (tv.tv_sec == 0 && tv.tv_usec == 0) tv.tv_sec = 2; /* plancher de sécurité */
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof tv);
 
-    int result = connect(sock, (struct sockaddr *)&serv_addr, sizeof(serv_addr));
-    if (result != 0) { close(sock); free(arg); return NULL; }
-    if (!token) { close(sock); free(arg); return NULL; }
+    /* Envoi du nonce (16 octets) */
     unsigned char nonce[16];
     for (int i=0;i<16;i++) nonce[i] = (unsigned char)(rand() & 0xFF);
-    size_t sent = 0; while (sent < sizeof(nonce)) { ssize_t w = write(sock, nonce+sent, sizeof(nonce)-sent); if (w <= 0) { close(sock); free(arg); return NULL; } sent += (size_t)w; }
+    size_t sent = 0;
+    while (sent < sizeof(nonce)) {
+        ssize_t w = write(sock, nonce+sent, sizeof(nonce)-sent);
+        if (w <= 0) { close(sock); return 0; }
+        sent += (size_t)w;
+    }
+
+    /* Réception du hash distant (32 octets) */
     unsigned char rhash[32]; unsigned char *pr = rhash; size_t need = sizeof(rhash);
     while (need > 0) {
         ssize_t rr = read(sock, pr, need);
-        if (rr <= 0) { close(sock); free(arg); return NULL; }
+        if (rr <= 0) { close(sock); return 0; }
         pr += rr; need -= (size_t)rr;
     }
     close(sock);
+
     unsigned char lhash[32];
-    if (cdsm_sha256_nonce_token(nonce, sizeof(nonce), token, lhash) != 0) { free(arg); return NULL; }
-    if (memcmp(lhash, rhash, 32)==0) {
-        return sarg; /* token validé */
+    if (cdsm_sha256_nonce_token(nonce, sizeof(nonce), token, lhash) != 0) return 0;
+    return (memcmp(lhash, rhash, 32) == 0) ? 1 : 0;
+}
+
+/* Worker du pool : consomme les indices d'adresses et sonde chaque IP */
+static void* scan_worker(void *arg) {
+    scan_ctx_t *c = (scan_ctx_t*)arg;
+    for (;;) {
+        pthread_mutex_lock(&c->mtx);
+        uint32_t i = c->next++;
+        pthread_mutex_unlock(&c->mtx);
+        if (i >= c->total) break;
+
+        uint32_t v = c->base + i;
+        char ip[16];
+        snprintf(ip, sizeof ip, "%u.%u.%u.%u",
+                 (v>>24)&0xFF, (v>>16)&0xFF, (v>>8)&0xFF, v&0xFF);
+        if (probe_ip(ip, c->port, c->timeout_ms)) {
+            pthread_mutex_lock(&c->mtx);
+            c->found[c->found_count++] = strdup(ip);
+            pthread_mutex_unlock(&c->mtx);
+        }
     }
-    free(arg); return NULL;
-}
-
-static void build_ip_range(const char *net_cidr, int *first_ip, int *last_ip) {
-    char ip[16]; char mask[4];
-    sscanf(net_cidr, "%[^/]/%s", ip, mask);
-    int first_byte, second_byte, third_byte, fourth_byte;
-    int cidr_mask = atoi(mask);
-    sscanf(ip, "%d.%d.%d.%d", &first_byte, &second_byte, &third_byte, &fourth_byte);
-    *first_ip = (first_byte << 24) + (second_byte << 16) + (third_byte << 8) + (fourth_byte & ((1 << (32 - cidr_mask)) - 1));
-    *last_ip  = (first_byte << 24) + (second_byte << 16) + (third_byte << 8) + ((1 << (32 - cidr_mask)) - 1);
-}
-
-static int launch_scan_threads(int first_ip, int last_ip, int port, pthread_t **threads_out, void ***results_out) {
-    int total = last_ip - first_ip + 1;
-    pthread_t *threads = malloc(total * sizeof(pthread_t));
-    void **results = malloc(total * sizeof(void*));
-    int thread_count = 0;
-    for (int i = first_ip; i <= last_ip; i++) {
-        char current_ip[16];
-        sprintf(current_ip, "%d.%d.%d.%d", (i>>24)&0xFF, (i>>16)&0xFF, (i>>8)&0xFF, i & 0xFF);
-        scan_arg *arg = malloc(sizeof(scan_arg));
-        strcpy(arg->ip, current_ip); arg->port = port;
-        if (pthread_create(&threads[thread_count], NULL, scan_port, arg) != 0) {
-            perror("pthread_create"); Log(LOG_ERR, "Erreur creation thread scan"); free(arg); continue; }
-        results[thread_count] = NULL; thread_count++;
-    }
-    *threads_out = threads; *results_out = results; return thread_count;
-}
-
-static char **collect_results(pthread_t *threads, void **results, int thread_count, int *open_count) {
-    for (int i=0;i<thread_count;i++) pthread_join(threads[i], &results[i]);
-    int count_open = 0; for (int i=0;i<thread_count;i++) if (results[i]) count_open++;
-    char **open_ips = malloc(count_open * sizeof(char*));
-    int j=0; for (int i=0;i<thread_count;i++) if (results[i]) { 
-	    scan_arg *arg=(scan_arg*)results[i];
-	    open_ips[j]=strdup(arg->ip);
-	    /*sprintf(aux,"[scanlan.c] found cdsm cluster ip : [%s] ",open_ips[j]);
-	      Log(LOG_INFO,aux);i*/
-	    free(arg);
-	    j++;
-            }
-    *open_count = count_open;
-    return open_ips;
+    return NULL;
 }
 
 char** generate_ips(const char *net_cidr, int port, int* count) {
-    static int seeded = 0; if (!seeded) { srand((unsigned int)time(NULL) ^ getpid()); seeded = 1; }
-    int first_ip, last_ip; build_ip_range(net_cidr, &first_ip, &last_ip);
-    pthread_t *threads; void **results;
+    static int seeded = 0;
+    if (!seeded) { srand((unsigned int)time(NULL) ^ getpid()); seeded = 1; }
+
+    int max_hosts  = env_int("CDSM_SCAN_MAX_HOSTS", CDSM_SCAN_MAX_HOSTS_DEFAULT, 1);
+    int workers    = env_int("CDSM_SCAN_WORKERS", CDSM_SCAN_WORKERS_DEFAULT, 1);
+    int timeout_ms = env_int("CDSM_CONNECT_TIMEOUT_MS", CDSM_CONNECT_TIMEOUT_MS_DEFAULT, 1);
+
+    uint32_t base = 0, total = 0;
+    int rc = parse_cidr(net_cidr, &base, &total, (uint32_t)max_hosts);
+    if (rc != 0) {
+        if (rc == -2) {
+            sprintf(aux,"[scanlan.c] Plage CIDR trop large (> %d adresses, CDSM_SCAN_MAX_HOSTS) -> scan refusé\n", max_hosts);
+            Log(LOG_ERR,aux);
+        } else {
+            Log(LOG_ERR,"[scanlan.c] CIDR invalide -> scan impossible");
+        }
+        *count = 0;
+        return NULL;
+    }
+
+    scan_ctx_t c;
+    c.base = base; c.total = total; c.port = port;
+    c.timeout_ms = timeout_ms; c.next = 0; c.found_count = 0;
+    pthread_mutex_init(&c.mtx, NULL);
+    c.found = malloc((size_t)total * sizeof(char*));
+    if (!c.found) {
+        Log(LOG_ERR,"[scanlan.c] Allocation résultats scan impossible");
+        pthread_mutex_destroy(&c.mtx);
+        *count = 0;
+        return NULL;
+    }
+
+    int nworkers = ((uint32_t)workers < total) ? workers : (int)total;
+    if (nworkers < 1) nworkers = 1;
+    pthread_t *th = malloc((size_t)nworkers * sizeof(pthread_t));
+    if (!th) {
+        Log(LOG_ERR,"[scanlan.c] Allocation pool de threads impossible");
+        free(c.found);
+        pthread_mutex_destroy(&c.mtx);
+        *count = 0;
+        return NULL;
+    }
+
     Log(LOG_INFO, "Start of lan network scan for cluster members.");
-    int thread_count = launch_scan_threads(first_ip, last_ip, port, &threads, &results);
-    int open_count; char **open_ips = collect_results(threads, results, thread_count, &open_count);
-    free(threads); free(results);
-    *count = open_count;
+    int started = 0;
+    for (int i = 0; i < nworkers; i++) {
+        if (pthread_create(&th[i], NULL, scan_worker, &c) != 0) {
+            Log(LOG_ERR, "Erreur creation thread scan");
+            continue;
+        }
+        started++;
+    }
+    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
     Log(LOG_INFO, "End of lan network scan for cluster members.");
-    return open_ips;
+
+    free(th);
+    *count = c.found_count;
+    pthread_mutex_destroy(&c.mtx);
+    return c.found;
 }
 
 void* update_ips(void* arg) {
@@ -304,8 +410,8 @@ void* update_ips(void* arg) {
         }
 
         // Pause avant la prochaine mise à jour
-        unsigned int pause=10;// Mise à jour toutes les 10 secondes 
-        while (! shm_info->stop_thread && --pause ) sleep(1); 
+        unsigned int pause=10;// Mise à jour toutes les 10 secondes
+        while (! shm_info->stop_thread && --pause ) sleep(1);
     }
+    return NULL;
 }
-

@@ -126,10 +126,23 @@ Derivation cle/IV chiffrement:
 - cle 32 octets = premiers 32 octets de SHA256(token)
 - IV 16 octets  = premiers 16 octets de SHA256(token||":iv")
 
+Variables d'environnement du scan reseau (implementees):
+
+| Variable | Defaut | Role |
+|----------|--------|------|
+| `CDSM_SCAN_WORKERS` | `64` | Taille du pool de threads de scan. Le scan utilise un nombre fixe de workers qui se partagent la plage d'adresses, au lieu d'un thread par IP. |
+| `CDSM_SCAN_MAX_HOSTS` | `1024` | Garde-fou: nombre maximum d'adresses scannees (~ /22). Au-dela, le scan est refuse avec un log d'erreur (evite l'explosion sur /16 ou /8). |
+| `CDSM_CONNECT_TIMEOUT_MS` | `800` | Timeout (ms) du `connect()` non bloquant utilise pour sonder chaque IP via le handshake. Empeche un hote injoignable de bloquer un worker sur le timeout SYN du noyau. |
+
+Notes:
+
+- Les valeurs invalides ou inferieures au minimum (1) retombent silencieusement sur la valeur par defaut.
+- Le nombre effectif de workers est plafonne au nombre d'adresses de la plage.
+
 Variables d'environnement (futures possibles, non encore implementees):
 
 - `CDSM_PRESERVE_SHM=1` : ne pas zeroiser la SHM a l'init
-- `CDSM_SCAN_INTERVAL=SECONDS` : ajuster frequence scan reseau
+- `CDSM_SCAN_INTERVAL=SECONDS` : ajuster frequence scan reseau (actuellement fixe a 10s)
 - `CDSM_LOG_LEVEL=...` : filtrer niveaux de logs
 - `CDSM_DISABLE_COMPRESSION=1` : desactiver compression si payload petit
 
@@ -137,7 +150,7 @@ Bonnes pratiques:
 
 - Choisir un token long (>=16 chars entropiques) pour ralentir brute force.
 - Eviter de partager le meme token entre environnements (prod vs test).
-- Maintenir `cidr` le plus restreint possible (limite surface scan).
+- Maintenir `cidr` le plus restreint possible (limite surface scan) : la plage est de toute facon bornee par `CDSM_SCAN_MAX_HOSTS`.
 
 
 ## Flux d'initialisation des nouveaux noeuds
@@ -310,6 +323,26 @@ Compatibilite:
 
 - Versions anterieures (sans listener handshake) ne seront plus decouvertes.
 - Le scan continue d'utiliser le port cluster original pour le trafic SHM; seul le filtrage passe par `(port+1)`.
+
+## Architecture du scan reseau
+
+Le scan de decouverte (`scanlan.c`, fonction `generate_ips`) repose sur un **pool de threads borne** plutot qu'un thread par adresse.
+
+Principe:
+
+1. Le CIDR est parse proprement (adresse reseau + nombre d'adresses calcules via masque).
+2. Un garde-fou refuse les plages trop larges (> `CDSM_SCAN_MAX_HOSTS`, defaut 1024 ~ /22) avec un log d'erreur, evitant l'explosion de ressources sur un /16 ou /8.
+3. Un nombre fixe de workers (`CDSM_SCAN_WORKERS`, defaut 64) se partage la plage via un index partage protege par mutex. Le nombre de workers est plafonne au nombre d'adresses.
+4. Chaque worker sonde une IP via un `connect()` **non bloquant** avec timeout (`CDSM_CONNECT_TIMEOUT_MS`, defaut 800 ms) sur `port+1`, puis effectue le handshake token. Une IP injoignable ne bloque plus le worker sur le timeout SYN du noyau (qui pouvait atteindre plusieurs dizaines de secondes).
+5. Les IP validees sont collectees, puis triees (`qsort` lexicographique) par l'appelant.
+
+Avantages vs ancienne approche (1 thread/IP):
+
+- Consommation memoire et CPU bornee, independante de la taille de la plage.
+- Scan nettement plus rapide grace au timeout de connexion court.
+- Parsing CIDR correct pour tout prefixe (l'ancien calcul ne masquait que le dernier octet, faussant les prefixes < /24).
+
+Configuration: voir le tableau des variables d'environnement dans la section [Configuration](#configuration).
 
 ## Schema election IP
 
@@ -646,6 +679,7 @@ Action:
 - Ajout compteurs d'échecs d'envoi de jeton par IP (reset sur succès, recréés après scan).
 - Ajout ré-élection basique du jeton (timeout rotation 10s, IP minimale reprend si silence).
 - Enqueue systématique des nouveaux nœuds même si SHM vide (flush snapshot vide immédiat pour débloquer cdsm_init des entrants).
+- Refonte du scan réseau : pool de threads borné (`CDSM_SCAN_WORKERS`, défaut 64) au lieu d'un thread par IP, garde-fou de taille de plage (`CDSM_SCAN_MAX_HOSTS`, défaut 1024), `connect()` non bloquant avec timeout (`CDSM_CONNECT_TIMEOUT_MS`, défaut 800 ms) et parsing CIDR correct pour tout préfixe.
 
 
 ## Modele de securite

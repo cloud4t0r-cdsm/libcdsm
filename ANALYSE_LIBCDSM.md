@@ -28,7 +28,7 @@ Manquent dans l’API publique:
 
 | Composant | Rôle | Observations |
 |-----------|------|--------------|
-| `scanlan.c` | Scan du réseau (toutes IP dans plage CIDR) sur un port cible, découverte des pairs. Thread `update_ips`. | Approche très brutale: un thread par IP, aucun throttling, aucun filtrage de plage (/16 ou /8 serait catastrophique). |
+| `scanlan.c` | Scan du réseau (plage CIDR) via handshake, découverte des pairs. Thread `update_ips`. | REFONDU: pool de threads borné (`CDSM_SCAN_WORKERS`, défaut 64), garde-fou de plage (`CDSM_SCAN_MAX_HOSTS`, défaut 1024), `connect()` non bloquant avec timeout (`CDSM_CONNECT_TIMEOUT_MS`, défaut 800 ms), parsing CIDR correct pour tout préfixe. Plus de thread-par-IP ni de risque sur /16. |
 | `refresh_shm.c` | Serveur TCP qui reçoit un bloc mémoire complet et le copie dans la SHM locale. Thread `update_shm`. | Attend exactement `shm_size` octets; pas de protocole (pas d'entête, pas de version, pas de taille dynamique, pas d’intégrité). |
 | `refresh_dsm.c` | (Thread commenté pour l’instant) détecte changements via CRC32 et enverrait la mémoire aux pairs après obtention du jeton. | Non activé: la diffusion des modifications n’a donc pas lieu dans l’exécutable actuel. |
 | `jetons.c` | Attente / transfert d’un jeton via port fixe 8081 (hardcodé). | Pas d’algorithme complet de cycle (anneau) ni de choix de destinataire fiable; essaie séquentiellement les IP découvertes. |
@@ -70,7 +70,7 @@ Conclusion: la bibliothèque en l’état ne réalise pas encore la synchronisat
   - `pthread_mutex_t lock` jamais initialisé (UB sur lock/unlock).
   - Accès direct aux globals (`open_ips`, `count`) sans protection.
 - Gestion mémoire:
-  - `update_ips` recrée intensivement des threads (un par IP) toutes les 20s → risque sur grandes plages.
+  - `update_ips` relance un scan toutes les 10s; depuis la refonte, le scan utilise un pool de threads borné (`CDSM_SCAN_WORKERS`) au lieu d'un thread par IP, avec garde-fou de taille de plage (`CDSM_SCAN_MAX_HOSTS`) → plus de risque sur grandes plages.
 - Réseau:
   - Aucun protocole structuré (pas d’entête taille, version, CRC transmis, identifiant de message).
   - Ports magiques: 8080 (envoi), 8081 (jeton), `port` paramétré (réception mémoire) → fragmentation logique.
@@ -97,7 +97,7 @@ Prototype initial (~30–40% des promesses réelles). Priorité: rendre la synch
 
 ## 8. Recommandations prioritaires
 1. Fiabilisation base: init mutex, protection accès globals, réactiver `update_dsm`, protocole d’entête.
-2. Scan efficace: pool de threads fixe, limitation taille plage, cache des IP actives.
+2. Scan efficace: pool de threads fixe, limitation taille plage, cache des IP actives. (FAIT — pool borné, garde-fou de plage et connect non bloquant; cache des IP actives reste à faire.)
 3. Cohérence & jeton: anneau ordonné, gestion perte de jeton, intégration dans chemin d’écriture.
 4. Compression+Chiffrement réels: intégrer fonctions existantes + HMAC (SHA-256) + API clé.
 5. API évoluée: primitives read/write, list nodes, lock/unlock.
