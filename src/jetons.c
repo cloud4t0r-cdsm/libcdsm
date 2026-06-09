@@ -64,7 +64,7 @@ void cdsm_enqueue_pending_init(const char *ip) {
     int total = inst->pending_init_count;
     pthread_mutex_unlock(&inst->lock);
     if (added) {
-        sprintf(buff,"[jeton.c][init-queue] Ajout %s (total=%d)\n", ip, total);
+        snprintf(buff,sizeof(buff),"[jeton.c][init-queue] Ajout %s (total=%d)\n", ip, total);
         Log(LOG_INFO,buff);
     } else {
         free(dup); /* doublon ou échec d'agrandissement */
@@ -144,20 +144,20 @@ void cdsm_flush_pending_init() {
         }
         connection_info_t ci;
         if (establish_connection(&ci, ip, port) != 0) {
-            sprintf(buff, "[jeton.c][init-queue] Connexion échouée vers %s (sera retentée)\n", ip);
+            snprintf(buff,sizeof(buff), "[jeton.c][init-queue] Connexion échouée vers %s (sera retentée)\n", ip);
             Log(LOG_ERR,buff);
             if (failures) failures[fail_cnt++] = ip; else free(ip);
             continue;
         }
         if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
             if (sending_empty)
-                sprintf(buff,"[jeton.c][init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, cipher_len, (unsigned long)crc);
+                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, cipher_len, (unsigned long)crc);
             else
-                sprintf(buff,"[jeton.c][init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len, (unsigned long)crc);
+                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len, (unsigned long)crc);
             Log(LOG_INFO,buff);
             free(ip);
         } else {
-            sprintf(buff,"[jeton.c][init-queue] Envoi SHM échoué vers %s [%s] (sera retenté)\n", ip, strerror(errno));
+            snprintf(buff,sizeof(buff),"[jeton.c][init-queue] Envoi SHM échoué vers %s [%s] (sera retenté)\n", ip, strerror(errno));
             Log(LOG_ERR,buff);
             if (failures) failures[fail_cnt++] = ip; else free(ip);
         }
@@ -216,7 +216,7 @@ static int elect_initial_token_holder() {
         CDSM_GLOBALS_WRLOCK();
         has_jeton = 1;
         CDSM_GLOBALS_WRUNLOCK();
-        sprintf(buff,"[jeton.c] Aucun/unique noeud détecté (count=%d) -> possession immédiate du jeton\n", count);
+        snprintf(buff,sizeof(buff),"[jeton.c] Aucun/unique noeud détecté (count=%d) -> possession immédiate du jeton\n", count);
 	Log(LOG_INFO,buff);
         return 1;
     }
@@ -231,7 +231,7 @@ static int elect_initial_token_holder() {
         CDSM_GLOBALS_WRLOCK();
         if (!has_jeton) {
             has_jeton = 1;
-            sprintf(buff,"[jeton.c] Élu détenteur initial (IP minimale %s)\n", local);
+            snprintf(buff,sizeof(buff),"[jeton.c] Élu détenteur initial (IP minimale %s)\n", local);
 	    Log(LOG_INFO,buff);
         }
         CDSM_GLOBALS_WRUNLOCK();
@@ -268,7 +268,7 @@ void* token_listener_thread(void *arg) {
     if (bind(sockfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("[jeton-listener] bind"); close(sockfd); return NULL; }
     if (listen(sockfd, 16) < 0) { perror("[jeton-listener] listen"); close(sockfd); return NULL; }
     shm_info->token_listener_fd = sockfd;
-    sprintf(buff,"[jeton.c][listener] Écoute sur 8081 prête.\n");
+    snprintf(buff,sizeof(buff),"[jeton.c][listener] Écoute sur 8081 prête.\n");
     Log(LOG_INFO,buff);
     while (!cdsm_global_stop && !shm_info->stop_thread) {
         fd_set rfds; FD_ZERO(&rfds); FD_SET(sockfd, &rfds);
@@ -312,7 +312,7 @@ void release_jeton() {
     int local_count = count;
     if (my_index < 0) {
         CDSM_GLOBALS_RDUNLOCK();
-	sprintf(buff, "[jeton.c] Impossible de déterminer l'index local\n"); 
+	snprintf(buff,sizeof(buff), "[jeton.c] Impossible de déterminer l'index local\n"); 
         Log(LOG_INFO,buff);
 	return;
     }
@@ -404,7 +404,7 @@ void cdsm_maybe_trigger_reelection() {
             CDSM_GLOBALS_WRLOCK();
             has_jeton = 1;
             CDSM_GLOBALS_WRUNLOCK();
-            sprintf(buff, "[jeton.c] Re-election: absence de rotation depuis %lds, IP minimale %s reprend le jeton\n", (long)(now - cdsm_last_token_recv), local);
+            snprintf(buff,sizeof(buff), "[jeton.c] Re-election: absence de rotation depuis %lds, IP minimale %s reprend le jeton\n", (long)(now - cdsm_last_token_recv), local);
 	    Log(LOG_ERR,buff);
             cdsm_relection_in_progress = 0;
         }

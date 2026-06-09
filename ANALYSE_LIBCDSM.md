@@ -113,6 +113,7 @@ Prototype initial (~30–40% des promesses réelles). Priorité: rendre la synch
 - Corriger hex dump dans `refresh_dsm.c` (indexation). 
 - Encapsuler sem_wait/post dans petites fonctions internes.
 - Introduire struct d’entête simple (magic, ver, len, crc).
+- (FAIT) Remplacer tous les `sprintf` vers buffers fixes par `snprintf(..., sizeof(...), ...)` pour éviter les débordements (notamment noms SHM/sem/log dérivés du token).
 
 ## 10. Risques actuels
 - Conditions de course.

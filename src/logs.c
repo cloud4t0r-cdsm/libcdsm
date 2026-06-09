@@ -12,9 +12,7 @@
 
 void Log(unsigned short int mode,char *message);
 
-void Log(mode,message)
-unsigned short int mode ;
-char *message ;
+void Log(unsigned short int mode, char *message)
 {
   FILE *fpi=0,*fpe=0;
   int fdlock=-1 ;
@@ -25,9 +23,9 @@ char *message ;
   char  err_file[BUFLEN2+1];
   char  log_file[BUFLEN2+1];
 
-  sprintf(nlock,"/tmp/libcdsmlog_%s.lck",token);
-  sprintf(log_file,"libcdsmlog_%s.log",token);
-  sprintf(err_file,"libcdsmlog_%s.err",token);
+  snprintf(nlock,sizeof(nlock),"/tmp/libcdsmlog_%s.lck",token);
+  snprintf(log_file,sizeof(log_file),"libcdsmlog_%s.log",token);
+  snprintf(err_file,sizeof(err_file),"libcdsmlog_%s.err",token);
 
   umask(0);
 
@@ -50,7 +48,7 @@ char *message ;
 
   timelog = (time_t)time(NULL);
   t = (struct tm *)localtime(&timelog);
-   sprintf(buff,"[INFO][%d][%02u/%02u/%04u %02u:%02u:%02u] %s",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+   snprintf(buff,sizeof(buff),"[INFO][%d][%02u/%02u/%04u %02u:%02u:%02u] %s",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
 
 if ( mode & LOG_INFO ) {
    if ((fpi = fopen(log_file, "a")) == NULL) {
@@ -64,11 +62,11 @@ if ( mode & LOG_INFO ) {
 
 if (( mode & LOG_WARN )||( mode & LOG_ERR )) {
    if ( mode & LOG_ERR ){
-      sprintf(buff,"[ERROR][%d][%02u/%02u/%04u %02u:%02u:%02u] %s",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+      snprintf(buff,sizeof(buff),"[ERROR][%d][%02u/%02u/%04u %02u:%02u:%02u] %s",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
       /*QueueMail(buff,LOG_ERR);*/
       }
    else{
-      sprintf(buff,"[WARN][%d][%02u/%02u/%04u %02u:%02u:%02u] %s",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
+      snprintf(buff,sizeof(buff),"[WARN][%d][%02u/%02u/%04u %02u:%02u:%02u] %s",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
       /*QueueMail(buff,LOG_WARN);*/
       }
 
@@ -77,7 +75,7 @@ if (( mode & LOG_WARN )||( mode & LOG_ERR )) {
       perror("fprintf_err_file");
       goto theend ;
       }
-   fprintf(fpe,"%s",buff);
+   fprintf(fpe,"%s\n",buff);
    fflush(fpe);
    }
 

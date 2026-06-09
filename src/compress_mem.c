@@ -16,13 +16,13 @@ static unsigned char *compress_and_encrypt(const void *input, size_t input_len, 
     uLongf compressed_len = compressBound(input_len);
     unsigned char *compressed_data = malloc(compressed_len);
     if (!compressed_data) {
-	sprintf(buff,"[compress_mem.c] Erreur d'allocation mémoire pour la compression [%s]", strerror(errno));
+	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur d'allocation mémoire pour la compression [%s]", strerror(errno));
 	Log(LOG_ERR,buff);
         return NULL;
     }
 
     if (compress(compressed_data, &compressed_len, input, input_len) != Z_OK) {
-	sprintf(buff,"[compress_mem.c] Erreur lors de la compression [%s]", strerror(errno));
+	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur lors de la compression [%s]", strerror(errno));
 	Log(LOG_ERR,buff);
         free(compressed_data);
         return NULL;
@@ -31,14 +31,14 @@ static unsigned char *compress_and_encrypt(const void *input, size_t input_len, 
     // Étape 2 : Chiffrement avec AES-256-CBC
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (!ctx) {
-	sprintf(buff,"[compress_mem.c] Erreur lors de l'initialisation du contexte AES [%s]", strerror(errno));
+	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur lors de l'initialisation du contexte AES [%s]", strerror(errno));
 	Log(LOG_ERR,buff);
         free(compressed_data);
         return NULL;
     }
 
     if (EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, key, iv) != 1) {
-	sprintf(buff,"[compress_mem.c] Erreur lors de l'initialisation AES-256-CBC [%s]", strerror(errno));
+	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur lors de l'initialisation AES-256-CBC [%s]", strerror(errno));
 	Log(LOG_ERR,buff);
         EVP_CIPHER_CTX_free(ctx);
         free(compressed_data);
@@ -48,7 +48,7 @@ static unsigned char *compress_and_encrypt(const void *input, size_t input_len, 
     int cipher_len = compressed_len + AES_BLOCK_SIZE; // Taille max après chiffrement
     unsigned char *cipher_data = malloc(cipher_len);
     if (!cipher_data) {
-	sprintf(buff,"[compress_mem.c] Erreur d'allocation mémoire pour le chiffrement [%s]", strerror(errno));
+	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur d'allocation mémoire pour le chiffrement [%s]", strerror(errno));
 	Log(LOG_ERR,buff);
         EVP_CIPHER_CTX_free(ctx);
         free(compressed_data);
@@ -57,7 +57,7 @@ static unsigned char *compress_and_encrypt(const void *input, size_t input_len, 
 
     int len = 0;
     if (EVP_EncryptUpdate(ctx, cipher_data, &len, compressed_data, compressed_len) != 1) {
-	sprintf(buff,"[compress_mem.c] Erreur lors du chiffrement des données [%s]", strerror(errno));
+	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur lors du chiffrement des données [%s]", strerror(errno));
 	Log(LOG_ERR,buff);
         EVP_CIPHER_CTX_free(ctx);
         free(compressed_data);
@@ -67,7 +67,7 @@ static unsigned char *compress_and_encrypt(const void *input, size_t input_len, 
     
     int final_len = 0;
     if (EVP_EncryptFinal_ex(ctx, cipher_data + len, &final_len) != 1) {
-	sprintf(buff,"[compress_mem.c] Erreur lors de la finalisation du chiffrement [%s]", strerror(errno));
+	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur lors de la finalisation du chiffrement [%s]", strerror(errno));
 	Log(LOG_ERR,buff);
         EVP_CIPHER_CTX_free(ctx);
         free(compressed_data);

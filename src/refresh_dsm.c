@@ -36,7 +36,7 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     CDSM_GLOBALS_RDLOCK();
     if (!open_ips || count == 0) {
         CDSM_GLOBALS_RDUNLOCK();
-        sprintf(buff,"[refres_dsm.c][broadcast] Aucun noeud découvert -> diffusion ignorée.");
+        snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] Aucun noeud découvert -> diffusion ignorée.");
 	Log(LOG_INFO,buff);
         return;
     }
@@ -47,7 +47,6 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     CDSM_GLOBALS_RDUNLOCK();
 
     char *local = find_local_ip_in_network_cidr(cidr);
-    int success = 0, attempts = 0;
     cdsm_shm_info_t *inst = cdsm_current_instance; // utiliser epoch
     unsigned long long epoch = inst ? inst->shm_epoch : 0ULL;
     /* Dérivation clé+IV */
@@ -73,19 +72,17 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     for (int i=0; i<local_count; ++i) {
         const char *ip = local_ips[i];
         if (local && strcmp(local, ip)==0) continue; // ne pas s'auto-envoyer
-        attempts++;
         connection_info_t conn_info;
         if (establish_connection(&conn_info, ip, port) != 0) {
-            sprintf(buff, "[refres_dsm.c][broadcast] Connexion échouée vers %s\n", ip);
+            snprintf(buff,sizeof(buff), "[refres_dsm.c][broadcast] Connexion échouée vers %s\n", ip);
 	    Log(LOG_ERR,buff);
             continue;
         }
         if (cdsm_send_block(conn_info.sockfd, obuf, total) == 0) {
            /* sprintf(buff,"[refres_dsm.c][broadcast] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, size, cipher_len, (unsigned long)crc);
 	    Log(LOG_INFO,buff); */
-            success++;
         } else {
-            sprintf(buff,"[refres_dsm.c][broadcast] envoi SHM erreur [%s]", strerror(errno));
+            snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] envoi SHM erreur [%s]", strerror(errno));
 	    Log(LOG_ERR,buff); 
         }
         close(conn_info.sockfd);

@@ -35,7 +35,7 @@ while (mem->count < 10) {
     getchar();
 
     mem->count++;
-    strcpy(mem->text,"test cloud4t0r ");
+    snprintf(mem->text,sizeof(mem->text),"test cloud4t0r ");
     mem->text[14]=(char)(mem->count + 31);
 
     getchar();

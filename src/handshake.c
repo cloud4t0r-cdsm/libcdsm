@@ -25,7 +25,7 @@ void* cdsm_handshake_listener_thread(void *arg) {
     cdsm_shm_info_t *shm_info = (cdsm_shm_info_t*)arg;
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd == -1) {
-       sprintf(buff,"[handshaker.c] Erreur socket [%s]", strerror(errno));
+       snprintf(buff,sizeof(buff),"[handshaker.c] Erreur socket [%s]", strerror(errno));
        Log(LOG_ERR,buff);
        return NULL;
        }
@@ -33,13 +33,13 @@ void* cdsm_handshake_listener_thread(void *arg) {
     struct sockaddr_in addr; memset(&addr,0,sizeof(addr));
     addr.sin_family = AF_INET; addr.sin_addr.s_addr = INADDR_ANY; addr.sin_port = htons(port+1);
     if (bind(sockfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-       sprintf(buff,"[handshaker.c] Erreur bind [%s]", strerror(errno));
+       snprintf(buff,sizeof(buff),"[handshaker.c] Erreur bind [%s]", strerror(errno));
        Log(LOG_ERR,buff);
        close(sockfd);
        return NULL;
        }
     if (listen(sockfd, 16) < 0) {
-       sprintf(buff,"[handshaker.c] Erreur listen [%s]", strerror(errno));
+       snprintf(buff,sizeof(buff),"[handshaker.c] Erreur listen [%s]", strerror(errno));
        Log(LOG_ERR,buff);
        close(sockfd);
        return NULL;
@@ -54,7 +54,7 @@ void* cdsm_handshake_listener_thread(void *arg) {
         int cfd = accept(sockfd, (struct sockaddr*)&caddr, &clen);
         if (cfd < 0) {
 	   if (errno==EINTR) continue;
-           sprintf(buff,"[handshaker.c] Erreur accept [%s]", strerror(errno));
+           snprintf(buff,sizeof(buff),"[handshaker.c] Erreur accept [%s]", strerror(errno));
            Log(LOG_ERR,buff);
 	   continue;
            }
@@ -73,7 +73,8 @@ void* cdsm_handshake_listener_thread(void *arg) {
             if (cdsm_sha256_nonce_token(nonce, sizeof(nonce), token, hash) == 0) {
                 size_t sent = 0; while (sent < sizeof(hash)) {
                     ssize_t w = write(cfd, hash + sent, sizeof(hash) - sent);
-                    if (w <= 0) break; sent += (size_t)w;
+                    if (w <= 0) break;
+                    sent += (size_t)w;
                 }
             }
         }

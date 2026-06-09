@@ -75,8 +75,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     }
     open_ips=NULL;
     CDSM_GLOBALS_WRUNLOCK();
-    sprintf(shm_name,"/cdsm_shm_%s",token);
-    sprintf(sem_name,"/cdsm_sem_%s",token);
+    snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s",token);
+    snprintf(sem_name,sizeof(sem_name),"/cdsm_sem_%s",token);
 
     cdsm_shm_info_t* shm_info = malloc(sizeof(cdsm_shm_info_t));
     if (!shm_info) {
@@ -185,10 +185,10 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
             pthread_mutex_lock(&shm_info->lock);
             if (!shm_info->first_scan_done) shm_info->first_scan_done = 1;
             pthread_mutex_unlock(&shm_info->lock);
-            sprintf(buff,"[libcdsm.c][cdsm_init] Scan initial effectué (%d hôtes détectés).\n", count);
+            snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Scan initial effectué (%d hôtes détectés).\n", count);
 	    Log(LOG_INFO,buff);
         } else {
-            sprintf(buff,"[libcdsm.c][cdsm_init] Scan initial impossible (generate_ips a retourné NULL).\n");
+            snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Scan initial impossible (generate_ips a retourné NULL).\n");
 	    Log(LOG_INFO,buff);
         }
     }
@@ -229,18 +229,18 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         if (is_min) break; /* nous allons produire l'init à la première mutation */
         /* Sinon on attend qu'un snapshot arrive */
         if ((spin_ms % 10000) == 0) {
-            sprintf(buff,"[libcdsm.c][cdsm_init] Attente initialisation SHM distante (elapsed=%u ms, epoch=%llu) ...\n", spin_ms, (unsigned long long)cdsm_get_epoch());
+            snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Attente initialisation SHM distante (elapsed=%u ms, epoch=%llu) ...\n", spin_ms, (unsigned long long)cdsm_get_epoch());
 	    Log(LOG_INFO,buff);
         }
         usleep(100000); /* 100 ms */
         spin_ms += 100;
     }
     if (shm_info->shm_initialized){
-        sprintf(buff,"[libcdsm.c][cdsm_init] Initialisation SHM confirmée (epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Initialisation SHM confirmée (epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
 	Log(LOG_INFO,buff);
     }
     else{
-        sprintf(buff,"[libcdsm.c][cdsm_init] Attente de première mutation locale ou snapshot distant (shm_initialized=0, epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Attente de première mutation locale ou snapshot distant (shm_initialized=0, epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
 	Log(LOG_INFO,buff);
     }
     return shm_info;
@@ -250,8 +250,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
 void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     char shm_name[BUFLEN1];
     char sem_name[BUFLEN1];
-    sprintf(shm_name,"/cdsm_shm_%s",token);
-    sprintf(sem_name,"/cdsm_sem_%s",token);
+    snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s",token);
+    snprintf(sem_name,sizeof(sem_name),"/cdsm_sem_%s",token);
 
     if (shm_info) {
     cdsm_global_stop = 1;

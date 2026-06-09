@@ -682,6 +682,7 @@ Action:
 - Refonte du scan réseau : pool de threads borné (`CDSM_SCAN_WORKERS`, défaut 64) au lieu d'un thread par IP, garde-fou de taille de plage (`CDSM_SCAN_MAX_HOSTS`, défaut 1024), `connect()` non bloquant avec timeout (`CDSM_CONNECT_TIMEOUT_MS`, défaut 800 ms) et parsing CIDR correct pour tout préfixe.
 - `establish_connection` (`connect.c`) : `connect()` non bloquant borné par `CDSM_CONNECT_TIMEOUT_MS` + timeouts send/recv, appliqué à la diffusion et au flush. Un pair injoignable ne bloque plus l'émetteur.
 - `cdsm_flush_pending_init` (`jetons.c`) : ne tient plus le mutex `inst->lock` pendant les I/O réseau. La file est drainée sous verrou, les envois se font hors verrou, et les échecs sont ré-enfilés sous verrou. La frame chiffrée est désormais construite une seule fois pour toutes les cibles.
+- Sécurisation des écritures de chaînes : tous les `sprintf` vers des buffers fixes (noms SHM/sémaphore/fichiers de log dérivés du token, messages de log) remplacés par `snprintf(..., sizeof(...), ...)`; `strcpy` du programme `sample` borné. Élimine les débordements possibles avec un token long.
 
 
 ## Modele de securite

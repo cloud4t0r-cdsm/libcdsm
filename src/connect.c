@@ -34,7 +34,7 @@ static int connect_timeout_ms(void) {
 int establish_connection(connection_info_t* conn_info, const char* ip, int port) {
     conn_info->sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (conn_info->sockfd == -1) {
-        sprintf(buff,"[connect.c] Erreur socket [%s]", strerror(errno));
+        snprintf(buff,sizeof(buff),"[connect.c] Erreur socket [%s]", strerror(errno));
         Log(LOG_ERR,buff);
         return -1;
     }
@@ -43,7 +43,7 @@ int establish_connection(connection_info_t* conn_info, const char* ip, int port)
     conn_info->server_addr.sin_family = AF_INET;
     conn_info->server_addr.sin_port = htons(port);
     if (inet_pton(AF_INET, ip, &conn_info->server_addr.sin_addr) != 1) {
-        sprintf(buff,"[connect.c] Erreur inet_pton pour %s", ip);
+        snprintf(buff,sizeof(buff),"[connect.c] Erreur inet_pton pour %s", ip);
         Log(LOG_ERR,buff);
         close(conn_info->sockfd);
         return -1;
@@ -54,13 +54,13 @@ int establish_connection(connection_info_t* conn_info, const char* ip, int port)
     /* connect() non bloquant + select pour borner l'attente */
     int flags = fcntl(conn_info->sockfd, F_GETFL, 0);
     if (flags == -1) {
-        sprintf(buff,"[connect.c] Erreur fcntl(F_GETFL) [%s]", strerror(errno));
+        snprintf(buff,sizeof(buff),"[connect.c] Erreur fcntl(F_GETFL) [%s]", strerror(errno));
         Log(LOG_ERR,buff);
         close(conn_info->sockfd);
         return -1;
     }
     if (fcntl(conn_info->sockfd, F_SETFL, flags | O_NONBLOCK) == -1) {
-        sprintf(buff,"[connect.c] Erreur fcntl(O_NONBLOCK) [%s]", strerror(errno));
+        snprintf(buff,sizeof(buff),"[connect.c] Erreur fcntl(O_NONBLOCK) [%s]", strerror(errno));
         Log(LOG_ERR,buff);
         close(conn_info->sockfd);
         return -1;
@@ -69,7 +69,7 @@ int establish_connection(connection_info_t* conn_info, const char* ip, int port)
     int r = connect(conn_info->sockfd, (struct sockaddr*)&conn_info->server_addr, sizeof(conn_info->server_addr));
     if (r != 0) {
         if (errno != EINPROGRESS) {
-            sprintf(buff,"[connect.c] Erreur connect [%s] vers %s", strerror(errno), ip);
+            snprintf(buff,sizeof(buff),"[connect.c] Erreur connect [%s] vers %s", strerror(errno), ip);
             Log(LOG_ERR,buff);
             close(conn_info->sockfd);
             return -1;
@@ -80,14 +80,14 @@ int establish_connection(connection_info_t* conn_info, const char* ip, int port)
         tv.tv_usec = (timeout_ms % 1000) * 1000;
         int sel = select(conn_info->sockfd + 1, NULL, &wf, NULL, &tv);
         if (sel <= 0) {
-            sprintf(buff,"[connect.c] Timeout connect (%d ms) vers %s", timeout_ms, ip);
+            snprintf(buff,sizeof(buff),"[connect.c] Timeout connect (%d ms) vers %s", timeout_ms, ip);
             Log(LOG_ERR,buff);
             close(conn_info->sockfd);
             return -1;
         }
         int err = 0; socklen_t len = sizeof(err);
         if (getsockopt(conn_info->sockfd, SOL_SOCKET, SO_ERROR, &err, &len) != 0 || err != 0) {
-            sprintf(buff,"[connect.c] Erreur connect [%s] vers %s", strerror(err ? err : errno), ip);
+            snprintf(buff,sizeof(buff),"[connect.c] Erreur connect [%s] vers %s", strerror(err ? err : errno), ip);
             Log(LOG_ERR,buff);
             close(conn_info->sockfd);
             return -1;

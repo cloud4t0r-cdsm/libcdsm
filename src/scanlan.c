@@ -188,7 +188,7 @@ static int probe_ip(const char *ip, int port, int timeout_ms) {
     if (!token) return 0;
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock == -1) {
-        sprintf(aux,"[scanlan.c] Erreur socket pour %s\n", ip);
+        snprintf(aux,sizeof(aux),"[scanlan.c] Erreur socket pour %s\n", ip);
         Log(LOG_ERR,aux);
         return 0;
     }
@@ -267,7 +267,7 @@ char** generate_ips(const char *net_cidr, int port, int* count) {
     int rc = parse_cidr(net_cidr, &base, &total, (uint32_t)max_hosts);
     if (rc != 0) {
         if (rc == -2) {
-            sprintf(aux,"[scanlan.c] Plage CIDR trop large (> %d adresses, CDSM_SCAN_MAX_HOSTS) -> scan refusé\n", max_hosts);
+            snprintf(aux,sizeof(aux),"[scanlan.c] Plage CIDR trop large (> %d adresses, CDSM_SCAN_MAX_HOSTS) -> scan refusé\n", max_hosts);
             Log(LOG_ERR,aux);
         } else {
             Log(LOG_ERR,"[scanlan.c] CIDR invalide -> scan impossible");
@@ -370,7 +370,7 @@ void* update_ips(void* arg) {
             CDSM_GLOBALS_RDUNLOCK();
 
             if (previous_count <= 1 && cur_count > 1 && cur_has_jeton) {
-               sprintf(aux,"[scanlan.c] Pairs découverts (count=%u) -> passage initial du jeton\n", cur_count);
+               snprintf(aux,sizeof(aux),"[scanlan.c] Pairs découverts (count=%u) -> passage initial du jeton\n", cur_count);
 	       Log(LOG_INFO,aux);
                release_jeton();
             }
@@ -384,12 +384,6 @@ void* update_ips(void* arg) {
                     if (open_ips && open_ips[0] && local_ip_tmp && strcmp(open_ips[0], local_ip_tmp)==0) eligible_immediate = 1;
                 }
                 CDSM_GLOBALS_RDUNLOCK();
-                // Vérifier contenu SHM non vide (au moins un octet != 0) avant d'envoyer
-                int shm_non_vide = 0;
-                if (shm_info->shm_ptr && shm_info->shm_size > 0) {
-                    unsigned char *p = (unsigned char*)shm_info->shm_ptr;
-                    for (size_t bi=0; bi < shm_info->shm_size; ++bi) { if (p[bi] != 0) { shm_non_vide = 1; break; } }
-                }
                 /* Nouvelle politique: ENVOI SYSTEMATIQUE d'un snapshot (vide si nécessaire) pour débloquer les entrants. */
                 for (int k=0;k<added_cnt;k++) {
                     extern void cdsm_enqueue_pending_init(const char *ip);
