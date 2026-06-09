@@ -9,7 +9,7 @@
 #include "cdsm_common.h"
 
 extern void Log(unsigned short int mode,char *message);
-static char buff[4096]; /* buffer de Logging (file-local) */
+static __thread char buff[4096]; /* buffer de Logging thread-local */
 
 static unsigned char *compress_and_encrypt(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv) {
     // Étape 1 : Compression avec zlib

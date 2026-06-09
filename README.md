@@ -766,7 +766,7 @@ Technique:
 - Diffs incrementaux (delta sync) + fragmentation
 - Tri IP numerique
 - Compression adaptative / seuil
-- Anti-rejeu (fenetre epochs)
+- Anti-rejeu (fenetre epochs) (PARTIEL: la monotonie de l'epoch couvre les cas simples; pas encore de fenetre d'epochs dediee)
 - Re-election jeton (timeouts) (PARTIEL: ré-attribution basique déjà implémentée, raffiner stratégie quorum / backoff)
 
 Observabilite:
@@ -776,7 +776,7 @@ Observabilite:
 
 Resilience:
 
-- Retry progressif backoff reseau
+- Retry progressif backoff reseau (PARTIEL: ré-enfilement des IP en échec dans `pending_init` + compteurs d'échec de passage du jeton; pas encore de backoff progressif ni de purge des IP durablement injoignables)
 - Rattrapage en streaming si grande SHM
 
 ## Securite
