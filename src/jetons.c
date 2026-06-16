@@ -257,18 +257,18 @@ static void wait_passive_for_token() {
     }
 }
 
-// Thread listener permanent pour le jeton (port fixe 8081)
+// Thread listener permanent pour le jeton (port = base + 2)
 void* token_listener_thread(void *arg) {
     cdsm_shm_info_t *shm_info = (cdsm_shm_info_t*)arg;
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd == -1) { perror("[jeton-listener] socket"); return NULL; }
     int opt=1; setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     struct sockaddr_in addr; memset(&addr,0,sizeof(addr));
-    addr.sin_family = AF_INET; addr.sin_addr.s_addr = INADDR_ANY; addr.sin_port = htons(8081);
+    addr.sin_family = AF_INET; addr.sin_addr.s_addr = INADDR_ANY; addr.sin_port = htons(port + 2);
     if (bind(sockfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("[jeton-listener] bind"); close(sockfd); return NULL; }
     if (listen(sockfd, 16) < 0) { perror("[jeton-listener] listen"); close(sockfd); return NULL; }
     shm_info->token_listener_fd = sockfd;
-    snprintf(buff,sizeof(buff),"[jeton.c][listener] Écoute sur 8081 prête.\n");
+    snprintf(buff,sizeof(buff),"[jeton.c][listener] Écoute jeton sur %d prête.\n", port + 2);
     Log(LOG_INFO,buff);
     while (!cdsm_global_stop && !shm_info->stop_thread) {
         fd_set rfds; FD_ZERO(&rfds); FD_SET(sockfd, &rfds);
@@ -343,7 +343,7 @@ void release_jeton() {
         if (sockfd == -1) { perror("socket"); attempts++; continue; }
         struct sockaddr_in server_addr; memset(&server_addr,0,sizeof(server_addr));
         server_addr.sin_family = AF_INET;
-        server_addr.sin_port = htons(8081);
+        server_addr.sin_port = htons(port + 2);
         if (inet_pton(AF_INET, ips_copy[next], &server_addr.sin_addr) != 1) { perror("inet_pton"); close(sockfd); attempts++; continue; }
         struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0;
         setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));

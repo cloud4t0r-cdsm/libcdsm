@@ -12,24 +12,25 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 2. [Installation](#installation)
 3. [Quick start](#quick-start)
 4. [Utilisation](#utilisation)
-5. [Architecture](#architecture)
-6. [Flux d'initialisation des nouveaux noeuds](#flux-dinitialisation-des-nouveaux-noeuds)
-7. [Versionnement et Epoch](#versionnement-et-epoch)
-8. [Reinitialisation proactive de la SHM](#reinitialisation-proactive-de-la-shm)
-9. [Gestion du jeton](#gestion-du-jeton)
-10. [Handshake de decouverte](#handshake-de-decouverte-et-filtrage-token)
-11. [Schema election IP](#schema-election-ip)
-12. [Schema cycle du jeton](#schema-cycle-du-jeton)
-13. [Format header binaire](#format-header-binaire)
-14. [FAQ](#faq-extraits)
-15. [Schema protocole reseau](#schema-protocole-reseau)
-16. [Schema global](#schema-global)
-17. [Glossaire](#glossaire)
-18. [Troubleshooting](#troubleshooting)
-19. [Changelog](#changelog-synthetique-recent)
-20. [Securite](#securite)
-21. [Contribuer](#contribuer)
-22. [Licence](#licence)
+5. [Programmes de test](#programmes-de-test)
+6. [Architecture](#architecture)
+7. [Flux d'initialisation des nouveaux noeuds](#flux-dinitialisation-des-nouveaux-noeuds)
+8. [Versionnement et Epoch](#versionnement-et-epoch)
+9. [Reinitialisation proactive de la SHM](#reinitialisation-proactive-de-la-shm)
+10. [Gestion du jeton](#gestion-du-jeton)
+11. [Handshake de decouverte](#handshake-de-decouverte-et-filtrage-token)
+12. [Schema election IP](#schema-election-ip)
+13. [Schema cycle du jeton](#schema-cycle-du-jeton)
+14. [Format header binaire](#format-header-binaire)
+15. [FAQ](#faq-extraits)
+16. [Schema protocole reseau](#schema-protocole-reseau)
+17. [Schema global](#schema-global)
+18. [Glossaire](#glossaire)
+19. [Troubleshooting](#troubleshooting)
+20. [Changelog](#changelog-synthetique-recent)
+21. [Securite](#securite)
+22. [Contribuer](#contribuer)
+23. [Licence](#licence)
 
 
 ## Fonctionnalites principales
@@ -103,6 +104,79 @@ cdsm_cleanup(shm_info);
 - `include/` : headers publics
 - `build/` : fichiers générés
 
+## Programmes de test
+
+Trois exécutables de démonstration sont fournis dans `src/` et compilés avec la lib (`build/src/`). Ils utilisent tous le **même token, CIDR, port et la même structure partagée** (`cdsm_test_shared.h`), donc lance-les avec des paramètres cohérents sur tous les nœuds.
+
+> Contrainte de co-location : un cluster est identifié par le couple **(token, port de base)**. Le token nomme le segment SHM/sémaphore et les fichiers de log ; le port détermine `port`, `port+1` (handshake) et `port+2` (jeton). Deux processus cdsm peuvent donc tourner sur la **même machine** s'ils visent des **clusters distincts** : token différent **et** port de base différent (espacé d'au moins 3). Avec le même token (SHM partagée) ou des ports qui se chevauchent → collision.
+>
+> Deux limites à connaître :
+> - Un **même processus ne pilote qu'un seul cluster** : la lib utilise des variables globales (`token`, `port`, `open_ips`, `cdsm_current_instance`…), donc un seul `cdsm_init` actif par processus.
+> - Les **programmes de test** ci-dessous figent le token (`CDSM_TEST_TOKEN`) : même sur des ports différents, deux d'entre eux sur une même machine partageraient le même segment SHM. Pour les tests tels quels, on lance donc un seul de ces programmes par machine.
+
+### `sample`
+
+Démo minimale historique. Incrémente un compteur dans la SHM au fil des appuis sur Entrée.
+
+```sh
+./sample <cidr> <port>
+```
+
+### `cdsm_view` — moniteur live (lecture seule)
+
+Rejoint le cluster, n'écrit jamais, et affiche le contenu de la SHM rafraîchi ~3×/s (version globale, dernier writer, message, compteurs par writer). Arrêt par `Ctrl-C`.
+
+```sh
+cdsm_view <cidr> <port>
+# ex:
+./cdsm_view 192.168.0.0/24 9050
+```
+
+| Paramètre | Obligatoire | Description |
+|-----------|-------------|-------------|
+| `cidr` | oui | Plage réseau scannée, ex. `192.168.0.0/24`. |
+| `port` | oui | Port cluster (handshake sur `port+1`, jeton sur `port+2`). |
+
+### `cdsm_node` — client read/write
+
+Client de test paramétré par un *writer id*. Chaque écriture incrémente `version` (global), `slot[writer_id]`, et met à jour `last_writer` + `message`.
+
+```sh
+cdsm_node <cidr> <port> <writer_id> [auto <n> <delay_ms>]
+# ex interactif (writer id=1):
+./cdsm_node 192.168.0.0/24 9050 1
+# ex auto (20 écritures, une toutes les 500 ms):
+./cdsm_node 192.168.0.0/24 9050 2 auto 20 500
+```
+
+| Paramètre | Obligatoire | Défaut | Description |
+|-----------|-------------|--------|-------------|
+| `cidr` | oui | — | Plage réseau, ex. `192.168.0.0/24`. |
+| `port` | oui | — | Port cluster. |
+| `writer_id` | oui | — | Entier dans `[0, 7]` (taille `CDSM_TEST_SLOTS`). Détermine le `slot[]` incrémenté. |
+| `auto` | non | — | Active le mode automatique (sinon interactif). |
+| `n` | non | 10 | Nombre d'écritures en mode auto. |
+| `delay_ms` | non | 1000 | Délai entre écritures (ms) en mode auto. |
+
+Commandes du mode interactif (taper la lettre puis Entrée) :
+
+- `w` → écrire (incrémente `version` et `slot[writer_id]`, met à jour `message`/`last_writer`)
+- `r` → lire et afficher l'état courant
+- `q` → quitter
+
+### Exemple de topologie (4 machines)
+
+```sh
+# Machine A (observateur)
+./cdsm_view 192.168.0.0/24 9050
+# Machines B / C / D (writers)
+./cdsm_node 192.168.0.0/24 9050 1
+./cdsm_node 192.168.0.0/24 9050 2
+./cdsm_node 192.168.0.0/24 9050 3
+```
+
+Pense à ouvrir `port`, `port+1` et `port+2` (ex. `9050-9052/tcp`) dans le pare-feu de chaque nœud. Le token de test est défini en dur dans `cdsm_test_shared.h` (`CDSM_TEST_TOKEN`).
+
 ## Configuration
 
 Parametres principaux a l'initialisation (`cdsm_init(token, cidr, port, shm_size)`):
@@ -119,7 +193,7 @@ Ports utilises:
 
 - `port`        : listener snapshots (SHM updates)
 - `port+1`      : handshake (nonce + SHA256) pour filtrage token
-- `8081` (fixe) : passage du jeton logique
+- `port+2`      : passage du jeton logique
 
 Derivation cle/IV chiffrement:
 
@@ -283,7 +357,7 @@ restauration applicative.
 ## Gestion du jeton
 
 - Élection initiale : l'IP minimale (ordre lexicographique actuel) obtient le jeton si plusieurs pairs sont présents.
-- Rotation : envoi point-à-point sur port 8081 TCP.
+- Rotation : envoi point-à-point sur le port `port+2` TCP.
 - Utilisation : sérialise les flushs et diffusions.
 - Amélioration potentielle : comparer les IP en format numérique pour un ordre plus intuitif.
 - Saut IP morte (NOUVEAU) : lors de l'envoi, si la connexion échoue, on essaie l'IP suivante jusqu'à un tour complet.
@@ -628,7 +702,7 @@ Cause possible:
    - Pas encore de first_scan_done (si scan initial échoué)
 Action:
    - Vérifier logs [cdsm_init] + forcer une mutation locale
-   - Vérifier que le port token (8081) est ouvert
+   - Vérifier que le port token (`port+2`) est ouvert
 
 Symptôme: epoch ne change jamais
 Cause:
@@ -660,7 +734,7 @@ Action:
 
 Symptôme: Pas de réception de jeton
 Causes:
-   - Port 8081 filtré
+   - Port `port+2` (jeton) filtré
    - Jeton perdu (crash émetteur)
 Action:
    - Relancer le nœud supposé détenteur initial (IP min)
@@ -683,6 +757,7 @@ Action:
 - `establish_connection` (`connect.c`) : `connect()` non bloquant borné par `CDSM_CONNECT_TIMEOUT_MS` + timeouts send/recv, appliqué à la diffusion et au flush. Un pair injoignable ne bloque plus l'émetteur.
 - `cdsm_flush_pending_init` (`jetons.c`) : ne tient plus le mutex `inst->lock` pendant les I/O réseau. La file est drainée sous verrou, les envois se font hors verrou, et les échecs sont ré-enfilés sous verrou. La frame chiffrée est désormais construite une seule fois pour toutes les cibles.
 - Sécurisation des écritures de chaînes : tous les `sprintf` vers des buffers fixes (noms SHM/sémaphore/fichiers de log dérivés du token, messages de log) remplacés par `snprintf(..., sizeof(...), ...)`; `strcpy` du programme `sample` borné. Élimine les débordements possibles avec un token long.
+- Port du jeton : remplacement du `8081` en dur par `port+2` (dérivé du port de base), cohérent avec `port` (snapshots) et `port+1` (handshake). Permet plusieurs clusters sur des ports distincts sans collision.
 
 
 ## Modele de securite
@@ -745,7 +820,7 @@ Arret ordonne: stop flags, join threads, fermeture/ unlink ressources.
 - first_scan_done: scan initial fait
 - pending_init[]: IPs a initialiser
 - listener_fd: socket snapshots
-- token_listener_fd: socket jeton (8081)
+- token_listener_fd: socket jeton (port+2)
 - handshake_listener_fd: socket handshake (port+1)
 
 ### Threads

@@ -155,7 +155,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     }
 
     // Démarrage des threads (diffusion, réception, scan IPs)
-    pthread_create(&shm_info->token_thread, NULL, token_listener_thread, shm_info); // listener jeton (port 8081)
+    pthread_create(&shm_info->token_thread, NULL, token_listener_thread, shm_info); // listener jeton (port+2)
     extern void* cdsm_handshake_listener_thread(void*);
     pthread_create(&shm_info->handshake_thread, NULL, cdsm_handshake_listener_thread, shm_info); // listener handshake (port+1)
     pthread_create(&shm_info->shm_thread, NULL, update_dsm, shm_info);
