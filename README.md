@@ -113,6 +113,8 @@ Trois exécutables de démonstration sont fournis dans `src/` et compilés avec 
 > Deux limites à connaître :
 > - Un **même processus ne pilote qu'un seul cluster** : la lib utilise des variables globales (`token`, `port`, `open_ips`, `cdsm_current_instance`…), donc un seul `cdsm_init` actif par processus.
 > - Les **programmes de test** ci-dessous figent le token (`CDSM_TEST_TOKEN`) : même sur des ports différents, deux d'entre eux sur une même machine partageraient le même segment SHM. Pour les tests tels quels, on lance donc un seul de ces programmes par machine.
+>
+> En cas de conflit de port (autre processus cdsm déjà sur ce port) ou d'absence d'IP locale dans le CIDR, `cdsm_init` **échoue rapidement** en retournant `NULL`, avec un message explicite dans le fichier de log `.err`.
 
 ### `sample`
 
@@ -696,6 +698,17 @@ Termes clés utilisés dans la bibliothèque.
 Cas fréquents et résolutions.
 
 ```text
+Symptôme: cdsm_init retourne NULL immédiatement
+Cause possible:
+   - Un port du cluster (port, port+1 ou port+2) est déjà utilisé sur la machine
+     (autre processus cdsm sur le même port)
+   - Aucune IP locale ne correspond au CIDR fourni
+Action:
+   - Lire le fichier de log .err : message [cdsm_init] "Port N déjà utilisé..."
+     ou "Aucune IP locale dans le CIDR ..."
+   - Changer de port de base, ou arrêter le processus concurrent
+   - Vérifier l'interface/sous-réseau vs le CIDR passé à cdsm_init
+
 Symptôme: cdsm_init semble bloqué indéfiniment
 Cause possible:
    - Aucun snapshot reçu et pas de mutation locale
@@ -758,6 +771,7 @@ Action:
 - `cdsm_flush_pending_init` (`jetons.c`) : ne tient plus le mutex `inst->lock` pendant les I/O réseau. La file est drainée sous verrou, les envois se font hors verrou, et les échecs sont ré-enfilés sous verrou. La frame chiffrée est désormais construite une seule fois pour toutes les cibles.
 - Sécurisation des écritures de chaînes : tous les `sprintf` vers des buffers fixes (noms SHM/sémaphore/fichiers de log dérivés du token, messages de log) remplacés par `snprintf(..., sizeof(...), ...)`; `strcpy` du programme `sample` borné. Élimine les débordements possibles avec un token long.
 - Port du jeton : remplacement du `8081` en dur par `port+2` (dérivé du port de base), cohérent avec `port` (snapshots) et `port+1` (handshake). Permet plusieurs clusters sur des ports distincts sans collision.
+- Pré-vol de `cdsm_init` : avant toute allocation, vérifie qu'une IP locale existe dans le CIDR et que les ports `port`/`port+1`/`port+2` sont libres sur la machine. En cas d'échec → log explicite (ex. « Port 9090 déjà utilisé… ») et `cdsm_init` retourne `NULL` au lieu d'un démarrage « fantôme » (threads qui échouaient au bind en silence, init bloquée). Best-effort (fenêtre TOCTOU minime avant le bind réel des threads).
 
 
 ## Modele de securite
@@ -843,6 +857,7 @@ Technique:
 - Compression adaptative / seuil
 - Anti-rejeu (fenetre epochs) (PARTIEL: la monotonie de l'epoch couvre les cas simples; pas encore de fenetre d'epochs dediee)
 - Re-election jeton (timeouts) (PARTIEL: ré-attribution basique déjà implémentée, raffiner stratégie quorum / backoff)
+- Multi-cluster par processus : supprimer l'état global (`token`, `port`, `cidr`, `open_ips`, `count`, `has_jeton`, `cdsm_current_instance`) au profit d'un contexte porté par `cdsm_shm_info_t`, afin qu'un même processus puisse rejoindre plusieurs clusters. LIMITATION ASSUMÉE actuellement : un seul cluster par processus.
 
 Observabilite:
 

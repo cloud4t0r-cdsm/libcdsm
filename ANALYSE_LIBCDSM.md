@@ -78,6 +78,7 @@ Conclusion: la bibliothèque en l’état ne réalise pas encore la synchronisat
 - Robustesse:
   - Pas de détection de partition réseau.
   - Pas de gestion d’échec partiel d’envoi.
+  - Pré-vol au démarrage : `cdsm_init` vérifie IP locale dans le CIDR + disponibilité des ports (port, port+1, port+2) et retourne NULL avec log explicite en cas de conflit (au lieu d'un démarrage « fantôme »). Limitation assumée : un seul cluster (token+port) par processus, et un seul processus par cluster sur une machine donnée.
 - Sécurité:
   - Chiffrement non utilisé.
   - Pas de MAC/HMAC, risque corruption silencieuse.

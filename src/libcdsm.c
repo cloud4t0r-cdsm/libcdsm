@@ -13,6 +13,7 @@
 #include <zlib.h>
 #include <arpa/inet.h>
 #include <netinet/in.h>
+#include <sys/socket.h>
 #include <string.h>
 
 extern void Log(unsigned short int mode,char *message);
@@ -55,6 +56,53 @@ static int cmp_ip_ptr(const void *a, const void *b) {
 void cdsm_cleanup(cdsm_shm_info_t*);
 cdsm_shm_info_t* cdsm_init(const char *, const char *, int, size_t ); 
 
+/* Tente un bind temporaire sur (bind_ip|INADDR_ANY):p pour vérifier la dispo
+   du port. Retourne 0 si libre, -1 sinon (errno préservé). */
+static int cdsm_try_bind(const char *bind_ip, int p) {
+    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    if (fd == -1) return -1;
+    int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in a; memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = htons(p);
+    if (bind_ip) {
+        if (inet_pton(AF_INET, bind_ip, &a.sin_addr) != 1) { close(fd); errno = EINVAL; return -1; }
+    } else {
+        a.sin_addr.s_addr = INADDR_ANY;
+    }
+    int r = bind(fd, (struct sockaddr*)&a, sizeof(a));
+    int saved = errno;
+    close(fd);
+    errno = saved;
+    return r; /* 0 libre, -1 occupé */
+}
+
+/* Pré-vol : IP locale présente dans le CIDR + ports (base, base+1, base+2)
+   libres sur cette machine. Retourne 0 si OK, -1 sinon (log explicite).
+   Best-effort : fenêtre TOCTOU minime avant le bind réel des threads. */
+static int cdsm_preflight_ports(const char *cl_cidr, int base_port) {
+    extern char *find_local_ip_in_network_cidr(const char *);
+    char *local = find_local_ip_in_network_cidr(cl_cidr);
+    if (!local) {
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Aucune IP locale dans le CIDR %s — vérifie l'interface/sous-réseau.\n", cl_cidr ? cl_cidr : "(null)");
+        Log(LOG_ERR,buff);
+        return -1;
+    }
+    int rc = 0;
+    if (cdsm_try_bind(local, base_port) != 0) {
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Port %d (réception SHM) déjà utilisé sur %s [%s] — un autre processus cdsm tourne-t-il sur ce port ?\n", base_port, local, strerror(errno));
+        Log(LOG_ERR,buff); rc = -1;
+    } else if (cdsm_try_bind(NULL, base_port + 1) != 0) {
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Port %d (handshake) déjà utilisé [%s].\n", base_port + 1, strerror(errno));
+        Log(LOG_ERR,buff); rc = -1;
+    } else if (cdsm_try_bind(NULL, base_port + 2) != 0) {
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Port %d (jeton) déjà utilisé [%s].\n", base_port + 2, strerror(errno));
+        Log(LOG_ERR,buff); rc = -1;
+    }
+    free(local);
+    return rc;
+}
+
 // Fonction pour initialiser la mémoire partagée et démarrer le thread
 cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_port,size_t size) {
     char shm_name[BUFLEN1];
@@ -75,6 +123,16 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     }
     open_ips=NULL;
     CDSM_GLOBALS_WRUNLOCK();
+
+    /* Pré-vol : effectué après l'affectation du global `token` (pour que les logs
+       aillent dans le bon fichier) mais AVANT toute création de SHM/sémaphore
+       (donc aucune ressource potentiellement partagée à nettoyer en cas d'échec).
+       Échec rapide et explicite si aucune IP locale n'est dans le CIDR ou si les
+       ports du cluster (port, port+1, port+2) sont déjà pris sur cette machine. */
+    if (cdsm_preflight_ports(cl_network, cl_port) != 0) {
+        return NULL;
+    }
+
     snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s",token);
     snprintf(sem_name,sizeof(sem_name),"/cdsm_sem_%s",token);
 
