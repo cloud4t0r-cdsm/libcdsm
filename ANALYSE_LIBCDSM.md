@@ -13,9 +13,11 @@ Date: 2025-09-17
 
 ## 2. API publique actuelle
 Headers exposés:  
-- `libcdsm.h`: seulement 2 fonctions:
+- `libcdsm.h`: fonctions publiques:
   - `cdsm_shm_info_t* cdsm_init(const char *token,const char *cidr,int port,size_t size);`
   - `void cdsm_cleanup(cdsm_shm_info_t*);`
+  - `const char* cdsm_version(void);` (via `cdsm_version.h`)
+- `cdsm_version.h`: version de la bibliothèque (`CDSM_VERSION_MAJOR/MINOR/PATCH`, `CDSM_VERSION_STRING`, `CDSM_VERSION_NUMBER`), démarrage à 1.0.0. À distinguer de `CDSM_PROTO_VERSION` (protocole réseau) et de la version ABI libtool (`-version-info`).
 - Structures dans `cdsm_shm.h`: `cdsm_shm_info_t` (pointeur SHM, taille, sémaphore, 3 threads, mutex, flag stop).
 - `cdsm_common.h` exporte (via `extern`) plusieurs variables globales (token, cidr, port, count, open_ips, has_jeton). Cela réduit l’encapsulation.
 

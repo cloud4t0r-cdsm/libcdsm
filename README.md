@@ -775,6 +775,7 @@ Action:
 - Port du jeton : remplacement du `8081` en dur par `port+2` (dérivé du port de base), cohérent avec `port` (snapshots) et `port+1` (handshake). Permet plusieurs clusters sur des ports distincts sans collision.
 - Pré-vol de `cdsm_init` : avant toute allocation, vérifie qu'une IP locale existe dans le CIDR et que les ports `port`/`port+1`/`port+2` sont libres sur la machine. En cas d'échec → log explicite (ex. « Port 9090 déjà utilisé… ») et `cdsm_init` retourne `NULL` au lieu d'un démarrage « fantôme » (threads qui échouaient au bind en silence, init bloquée). Best-effort (fenêtre TOCTOU minime avant le bind réel des threads).
 - Validation du token dans `cdsm_init` : rejet (retour `NULL` + log) si le token est NULL/vide ou dépasse `CDSM_TOKEN_MAXLEN` (200 caractères). Évite toute troncature des noms dérivés (SHM, sémaphore, logs, verrou).
+- Versionnement de la bibliothèque : nouvel en-tête public `cdsm_version.h` (`CDSM_VERSION_MAJOR/MINOR/PATCH`, `CDSM_VERSION_STRING`, `CDSM_VERSION_NUMBER`) + fonction `cdsm_version()`, démarrage à **1.0.0**. La version est loggée par `cdsm_init`. `configure.ac` renommé `scanlan` → `libcdsm` (version 1.0.0). Distinction documentée entre version bibliothèque, version protocole (`CDSM_PROTO_VERSION`) et version ABI libtool.
 
 
 ## Modele de securite
@@ -829,12 +830,18 @@ Retourne `NULL` (sans rien démarrer) si :
 Dans tous ces cas, un message explicite est écrit dans le fichier de log `.err`.
 
 ### cdsm_cleanup
-
 ```c
 void cdsm_cleanup(cdsm_shm_info_t* inst);
 ```
 
 Arret ordonne: stop flags, join threads, fermeture/ unlink ressources.
+
+### cdsm_version
+```c
+const char* cdsm_version(void);
+```
+
+Retourne la version de la bibliothèque sous forme `"MAJOR.MINOR.PATCH"` (ex. `"1.0.0"`). Des macros équivalentes sont disponibles à la compilation dans `cdsm_version.h` : `CDSM_VERSION_MAJOR/MINOR/PATCH`, `CDSM_VERSION_STRING`, et `CDSM_VERSION_NUMBER` (entier comparable `MAJOR*10000 + MINOR*100 + PATCH`). `cdsm_init` loggue la version au démarrage.
 
 ### Champs clefs (cdsm_shm_info_t)
 
@@ -855,6 +862,27 @@ Arret ordonne: stop flags, join threads, fermeture/ unlink ressources.
 - update_ips: scan / detection pairs
 - token_listener_thread: circulation jeton
 - cdsm_handshake_listener_thread: filtrage token
+
+## Versionnement de la bibliotheque
+
+Trois versionnements indépendants coexistent ; ne pas les confondre.
+
+| Versionnement | Où | Valeur actuelle | Rôle |
+|---------------|-----|-----------------|------|
+| Version bibliothèque | `include/cdsm_version.h` (`CDSM_VERSION_*`) + `configure.ac` (`AC_INIT`) | **1.0.0** | Version « produit » de libcdsm, exposée par `cdsm_version()` et loggée au démarrage. |
+| Version protocole réseau | `include/cdsm_proto.h` (`CDSM_PROTO_VERSION`) | **1** | Transportée dans le header de frame, vérifiée à la réception (rejet si incompatible). |
+| Version ABI (libtool) | `src/Makefile.am` (`-version-info current:revision:age`) | **1:0:0** → `libcdsm.so.1` | Compatibilité binaire du `.so`. |
+
+Politique de bump suggérée :
+
+- **Version bibliothèque** : SemVer. Incrémenter `cdsm_version.h` **et** `configure.ac` ensemble (mêmes chiffres).
+  - PATCH : corrections sans changement d'API ni de protocole.
+  - MINOR : ajouts rétro-compatibles (nouvelle fonction, nouvelle option).
+  - MAJOR : rupture d'API ou de comportement.
+- **Version protocole** : incrémenter `CDSM_PROTO_VERSION` **dès que le format de frame change** (header, ordre des champs, algos). Deux nœuds de versions de protocole différentes se rejettent mutuellement — prévoir une montée de version coordonnée sur tout le cluster.
+- **Version ABI libtool** : suivre les règles libtool (`current`/`revision`/`age`) lors d'un changement de l'interface binaire de la `.so`, indépendamment de la version produit.
+
+> Note : `shm_epoch` n'est PAS une version de code — c'est un compteur logique runtime de l'état de la SHM.
 
 ## Roadmap
 

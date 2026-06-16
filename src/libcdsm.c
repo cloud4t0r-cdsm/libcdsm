@@ -1,6 +1,8 @@
 #include "cdsm_common.h"
 #include <stdint.h>
 #include "cdsm_shm.h"
+#include "cdsm_proto.h"
+#include "cdsm_version.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
@@ -43,6 +45,11 @@ uint64_t cdsm_get_epoch(void) {
     val = cdsm_current_instance->shm_epoch;
     pthread_mutex_unlock(&cdsm_current_instance->lock);
     return val;
+}
+
+/* Version de la bibliothèque, "MAJOR.MINOR.PATCH" */
+const char *cdsm_version(void) {
+    return CDSM_VERSION_STRING;
 }
 
 /* Comparateur lexicographique d'IPs (chaînes) pour qsort */
@@ -136,6 +143,9 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         Log(LOG_ERR, buff);
         return NULL;
     }
+
+    snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] libcdsm %s (protocole v%d) — démarrage (cidr=%s, port=%d, shm_size=%zu).\n", cdsm_version(), CDSM_PROTO_VERSION, cl_network ? cl_network : "(null)", cl_port, size);
+    Log(LOG_INFO, buff);
 
     /* Pré-vol : effectué après l'affectation du global `token` (pour que les logs
        aillent dans le bon fichier) mais AVANT toute création de SHM/sémaphore

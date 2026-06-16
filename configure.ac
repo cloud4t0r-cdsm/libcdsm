@@ -2,7 +2,7 @@
 # Process this file with autoconf to produce a configure script.
 
 AC_PREREQ([2.72])
-AC_INIT([scanlan], [1.0.0], [superbezo@gmail.com])
+AC_INIT([libcdsm], [1.0.0], [superbezo@gmail.com])
 AM_INIT_AUTOMAKE([foreign])
 
 AC_CONFIG_SRCDIR([src/scanlan.c])
