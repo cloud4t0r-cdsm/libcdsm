@@ -15,6 +15,7 @@
 @SET_MAKE@
 
 
+
 VPATH = @srcdir@
 am__is_gnu_make = { \
   if test -z '$(MAKELEVEL)'; then \
@@ -91,7 +92,7 @@ PRE_UNINSTALL = :
 POST_UNINSTALL = :
 build_triplet = @build@
 host_triplet = @host@
-bin_PROGRAMS = sample$(EXEEXT)
+bin_PROGRAMS = sample$(EXEEXT) cdsm_view$(EXEEXT) cdsm_node$(EXEEXT)
 subdir = src
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
 am__aclocal_m4_deps = $(top_srcdir)/m4/libtool.m4 \
@@ -100,7 +101,8 @@ am__aclocal_m4_deps = $(top_srcdir)/m4/libtool.m4 \
 	$(top_srcdir)/configure.ac
 am__configure_deps = $(am__aclocal_m4_deps) $(CONFIGURE_DEPENDENCIES) \
 	$(ACLOCAL_M4)
-DIST_COMMON = $(srcdir)/Makefile.am $(am__DIST_COMMON)
+DIST_COMMON = $(srcdir)/Makefile.am $(noinst_HEADERS) \
+	$(am__DIST_COMMON)
 mkinstalldirs = $(install_sh) -d
 CONFIG_HEADER = $(top_builddir)/config.h
 CONFIG_CLEAN_FILES =
@@ -147,6 +149,12 @@ am__v_lt_1 =
 libcdsm_la_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
 	$(LIBTOOLFLAGS) --mode=link $(CCLD) $(AM_CFLAGS) $(CFLAGS) \
 	$(libcdsm_la_LDFLAGS) $(LDFLAGS) -o $@
+am_cdsm_node_OBJECTS = cdsm_node.$(OBJEXT)
+cdsm_node_OBJECTS = $(am_cdsm_node_OBJECTS)
+cdsm_node_DEPENDENCIES = libcdsm.la
+am_cdsm_view_OBJECTS = cdsm_view.$(OBJEXT)
+cdsm_view_OBJECTS = $(am_cdsm_view_OBJECTS)
+cdsm_view_DEPENDENCIES = libcdsm.la
 am_sample_OBJECTS = sample.$(OBJEXT)
 sample_OBJECTS = $(am_sample_OBJECTS)
 sample_DEPENDENCIES = libcdsm.la
@@ -166,6 +174,7 @@ DEFAULT_INCLUDES = -I.@am__isrc@ -I$(top_builddir)
 depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
 am__depfiles_remade = ./$(DEPDIR)/cdsm_crypto.Plo \
+	./$(DEPDIR)/cdsm_node.Po ./$(DEPDIR)/cdsm_view.Po \
 	./$(DEPDIR)/compress_mem.Plo ./$(DEPDIR)/connect.Plo \
 	./$(DEPDIR)/handshake.Plo ./$(DEPDIR)/jetons.Plo \
 	./$(DEPDIR)/libcdsm.Plo ./$(DEPDIR)/logs.Plo \
@@ -191,13 +200,16 @@ AM_V_CCLD = $(am__v_CCLD_@AM_V@)
 am__v_CCLD_ = $(am__v_CCLD_@AM_DEFAULT_V@)
 am__v_CCLD_0 = @echo "  CCLD    " $@;
 am__v_CCLD_1 = 
-SOURCES = $(libcdsm_la_SOURCES) $(sample_SOURCES)
-DIST_SOURCES = $(libcdsm_la_SOURCES) $(sample_SOURCES)
+SOURCES = $(libcdsm_la_SOURCES) $(cdsm_node_SOURCES) \
+	$(cdsm_view_SOURCES) $(sample_SOURCES)
+DIST_SOURCES = $(libcdsm_la_SOURCES) $(cdsm_node_SOURCES) \
+	$(cdsm_view_SOURCES) $(sample_SOURCES)
 am__can_run_installinfo = \
   case $$AM_UPDATE_INFO_DIR in \
     n|no|NO) false;; \
     *) (install-info --version) >/dev/null 2>&1;; \
   esac
+HEADERS = $(noinst_HEADERS)
 am__tagged_files = $(HEADERS) $(SOURCES) $(TAGS_FILES) $(LISP)
 # Read a list of newline-separated strings from the standard input,
 # and print each of them once, without duplicates.  Input order is
@@ -345,6 +357,11 @@ libcdsm_la_LIBADD = -lssl -lcrypto -lz
 AM_CPPFLAGS = -I../../include
 sample_SOURCES = sample.c
 sample_LDADD = libcdsm.la
+cdsm_view_SOURCES = cdsm_view.c
+cdsm_view_LDADD = libcdsm.la
+cdsm_node_SOURCES = cdsm_node.c
+cdsm_node_LDADD = libcdsm.la
+noinst_HEADERS = cdsm_test_shared.h
 all: all-am
 
 .SUFFIXES:
@@ -459,6 +476,14 @@ clean-libLTLIBRARIES:
 libcdsm.la: $(libcdsm_la_OBJECTS) $(libcdsm_la_DEPENDENCIES) $(EXTRA_libcdsm_la_DEPENDENCIES) 
 	$(AM_V_CCLD)$(libcdsm_la_LINK) -rpath $(libdir) $(libcdsm_la_OBJECTS) $(libcdsm_la_LIBADD) $(LIBS)
 
+cdsm_node$(EXEEXT): $(cdsm_node_OBJECTS) $(cdsm_node_DEPENDENCIES) $(EXTRA_cdsm_node_DEPENDENCIES) 
+	@rm -f cdsm_node$(EXEEXT)
+	$(AM_V_CCLD)$(LINK) $(cdsm_node_OBJECTS) $(cdsm_node_LDADD) $(LIBS)
+
+cdsm_view$(EXEEXT): $(cdsm_view_OBJECTS) $(cdsm_view_DEPENDENCIES) $(EXTRA_cdsm_view_DEPENDENCIES) 
+	@rm -f cdsm_view$(EXEEXT)
+	$(AM_V_CCLD)$(LINK) $(cdsm_view_OBJECTS) $(cdsm_view_LDADD) $(LIBS)
+
 sample$(EXEEXT): $(sample_OBJECTS) $(sample_DEPENDENCIES) $(EXTRA_sample_DEPENDENCIES) 
 	@rm -f sample$(EXEEXT)
 	$(AM_V_CCLD)$(LINK) $(sample_OBJECTS) $(sample_LDADD) $(LIBS)
@@ -470,6 +495,8 @@ distclean-compile:
 	-rm -f *.tab.c
 
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cdsm_crypto.Plo@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cdsm_node.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cdsm_view.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/compress_mem.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/connect.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/handshake.Plo@am__quote@ # am--include-marker
@@ -603,7 +630,7 @@ distdir-am: $(DISTFILES)
 	done
 check-am: all-am
 check: check-am
-all-am: Makefile $(PROGRAMS) $(LTLIBRARIES)
+all-am: Makefile $(PROGRAMS) $(LTLIBRARIES) $(HEADERS)
 install-binPROGRAMS: install-libLTLIBRARIES
 
 installdirs:
@@ -647,6 +674,8 @@ clean-am: clean-binPROGRAMS clean-generic clean-libLTLIBRARIES \
 
 distclean: distclean-am
 	-rm -f ./$(DEPDIR)/cdsm_crypto.Plo
+	-rm -f ./$(DEPDIR)/cdsm_node.Po
+	-rm -f ./$(DEPDIR)/cdsm_view.Po
 	-rm -f ./$(DEPDIR)/compress_mem.Plo
 	-rm -f ./$(DEPDIR)/connect.Plo
 	-rm -f ./$(DEPDIR)/handshake.Plo
@@ -705,6 +734,8 @@ installcheck-am:
 
 maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/cdsm_crypto.Plo
+	-rm -f ./$(DEPDIR)/cdsm_node.Po
+	-rm -f ./$(DEPDIR)/cdsm_view.Po
 	-rm -f ./$(DEPDIR)/compress_mem.Plo
 	-rm -f ./$(DEPDIR)/connect.Plo
 	-rm -f ./$(DEPDIR)/handshake.Plo

@@ -7,6 +7,14 @@ libcdsm_la_LIBADD = -lssl -lcrypto -lz
 
 AM_CPPFLAGS = -I../../include
 
-bin_PROGRAMS = sample
+bin_PROGRAMS = sample cdsm_view cdsm_node
 sample_SOURCES = sample.c
 sample_LDADD = libcdsm.la
+
+cdsm_view_SOURCES = cdsm_view.c
+cdsm_view_LDADD = libcdsm.la
+
+cdsm_node_SOURCES = cdsm_node.c
+cdsm_node_LDADD = libcdsm.la
+
+noinst_HEADERS = cdsm_test_shared.h
