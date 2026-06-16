@@ -124,6 +124,19 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     open_ips=NULL;
     CDSM_GLOBALS_WRUNLOCK();
 
+    /* Validation du token : non vide et <= CDSM_TOKEN_MAXLEN caractères.
+       Le token nomme SHM/sémaphore/logs et dérive la clé/IV ; une longueur
+       bornée évite toute troncature des noms dérivés. */
+    if (!cl_token || cl_token[0] == '\0') {
+        Log(LOG_ERR, "[libcdsm.c][cdsm_init] Token NULL ou vide — initialisation refusée.");
+        return NULL;
+    }
+    if (strlen(cl_token) > CDSM_TOKEN_MAXLEN) {
+        snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] Token trop long (%zu caractères, max %d) — initialisation refusée.\n", strlen(cl_token), CDSM_TOKEN_MAXLEN);
+        Log(LOG_ERR, buff);
+        return NULL;
+    }
+
     /* Pré-vol : effectué après l'affectation du global `token` (pour que les logs
        aillent dans le bon fichier) mais AVANT toute création de SHM/sémaphore
        (donc aucune ressource potentiellement partagée à nettoyer en cas d'échec).

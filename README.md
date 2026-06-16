@@ -186,7 +186,7 @@ Parametres principaux a l'initialisation (`cdsm_init(token, cidr, port, shm_size
 
 | Parametre | Description | Exemple |
 |-----------|-------------|---------|
-| token | Identifiant/secret logique du cluster. Sert a nommer SHM/sem + derivation cle/IV + handshake. | `MyClusterSecret42!` |
+| token | Identifiant/secret logique du cluster. Sert a nommer SHM/sem + derivation cle/IV + handshake. Non vide, **200 caractères max** (sinon `cdsm_init` retourne `NULL`). | `MyClusterSecret42!` |
 | cidr | Plage reseau scannee pour decouvrir les pairs. | `192.168.1.0/24` |
 | port | Port principal des snapshots SHM. Le handshake ecoute sur `port+1`. | `9000` |
 | shm_size | Taille du segment partage (octets). | `sizeof(struct memvars)` |
@@ -225,6 +225,7 @@ Variables d'environnement (futures possibles, non encore implementees):
 Bonnes pratiques:
 
 - Choisir un token long (>=16 chars entropiques) pour ralentir brute force.
+- Longueur du token bornée à 200 caractères (au-delà, `cdsm_init` refuse l'initialisation).
 - Eviter de partager le meme token entre environnements (prod vs test).
 - Maintenir `cidr` le plus restreint possible (limite surface scan) : la plage est de toute facon bornee par `CDSM_SCAN_MAX_HOSTS`.
 
@@ -700,13 +701,14 @@ Cas fréquents et résolutions.
 ```text
 Symptôme: cdsm_init retourne NULL immédiatement
 Cause possible:
+   - Token NULL/vide ou > 200 caractères
    - Un port du cluster (port, port+1 ou port+2) est déjà utilisé sur la machine
      (autre processus cdsm sur le même port)
    - Aucune IP locale ne correspond au CIDR fourni
 Action:
-   - Lire le fichier de log .err : message [cdsm_init] "Port N déjà utilisé..."
-     ou "Aucune IP locale dans le CIDR ..."
-   - Changer de port de base, ou arrêter le processus concurrent
+   - Lire le fichier de log .err : message [cdsm_init] "Token ...",
+     "Port N déjà utilisé..." ou "Aucune IP locale dans le CIDR ..."
+   - Corriger le token / changer de port / arrêter le processus concurrent
    - Vérifier l'interface/sous-réseau vs le CIDR passé à cdsm_init
 
 Symptôme: cdsm_init semble bloqué indéfiniment
@@ -772,6 +774,7 @@ Action:
 - Sécurisation des écritures de chaînes : tous les `sprintf` vers des buffers fixes (noms SHM/sémaphore/fichiers de log dérivés du token, messages de log) remplacés par `snprintf(..., sizeof(...), ...)`; `strcpy` du programme `sample` borné. Élimine les débordements possibles avec un token long.
 - Port du jeton : remplacement du `8081` en dur par `port+2` (dérivé du port de base), cohérent avec `port` (snapshots) et `port+1` (handshake). Permet plusieurs clusters sur des ports distincts sans collision.
 - Pré-vol de `cdsm_init` : avant toute allocation, vérifie qu'une IP locale existe dans le CIDR et que les ports `port`/`port+1`/`port+2` sont libres sur la machine. En cas d'échec → log explicite (ex. « Port 9090 déjà utilisé… ») et `cdsm_init` retourne `NULL` au lieu d'un démarrage « fantôme » (threads qui échouaient au bind en silence, init bloquée). Best-effort (fenêtre TOCTOU minime avant le bind réel des threads).
+- Validation du token dans `cdsm_init` : rejet (retour `NULL` + log) si le token est NULL/vide ou dépasse `CDSM_TOKEN_MAXLEN` (200 caractères). Évite toute troncature des noms dérivés (SHM, sémaphore, logs, verrou).
 
 
 ## Modele de securite
@@ -816,6 +819,14 @@ cdsm_shm_info_t* cdsm_init(const char *token, const char *cidr, int port, size_t
 ```
 
 Demarre l'infrastructure (threads, scan initial) et retourne une instance ou NULL.
+
+Retourne `NULL` (sans rien démarrer) si :
+
+- `token` est NULL/vide ou dépasse `CDSM_TOKEN_MAXLEN` (200 caractères) ;
+- aucune IP locale ne correspond au `cidr` ;
+- un des ports `port` / `port+1` / `port+2` est déjà utilisé sur la machine.
+
+Dans tous ces cas, un message explicite est écrit dans le fichier de log `.err`.
 
 ### cdsm_cleanup
 

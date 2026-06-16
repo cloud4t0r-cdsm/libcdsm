@@ -46,6 +46,11 @@ uint64_t cdsm_get_epoch(void);
 #define BUFLEN4  (4 * BUFLEN1)
 #define BUFLEN10 (10 * BUFLEN1)
 
+/* Longueur maximale autorisée pour le token (hors '\0').
+   Bornée pour éviter toute troncature des noms dérivés (SHM, sémaphore,
+   fichiers de log, verrou) construits à partir du token. */
+#define CDSM_TOKEN_MAXLEN 200
+
 /* Chiffrement AES-256 */
 #define AES_KEY_SIZE 32
 #define AES_BLOCK_SIZE 16
