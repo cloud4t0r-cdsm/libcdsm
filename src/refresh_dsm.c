@@ -21,6 +21,41 @@ extern void wait_for_jeton();
 extern void release_jeton();
 extern char *find_local_ip_in_network_cidr(const char *);
 static void broadcast_shm_to_cluster(void* data, size_t size);
+/* ---------------------------------------------------------------------
+ * Helper structures and globals for IP failure tracking
+ * --------------------------------------------------------------------- */
+typedef struct {
+    int fail_count;
+} ip_info_t;
+
+/* Array of ip_info_t parallel to open_ips */
+static ip_info_t *ip_infos = NULL;
+
+/* Find index of an IP in a local array, returns -1 if not found */
+static int find_ip_index(const char *ip, int count, char **ips) {
+    for (int i = 0; i < count; ++i) {
+        if (ips[i] && strcmp(ips[i], ip) == 0)
+            return i;
+    }
+    return -1;
+}
+
+/* Remove an IP from open_ips and ip_infos arrays */
+static void purge_ip(const char *ip) {
+    int idx = find_ip_index(ip, count, open_ips);
+    if (idx < 0)
+        return;
+    /* Free the string */
+    free(open_ips[idx]);
+    /* Shift remaining entries */
+    for (int i = idx; i < count - 1; ++i) {
+        open_ips[i] = open_ips[i + 1];
+        ip_infos[i] = ip_infos[i + 1];
+    }
+    open_ips[count - 1] = NULL;
+    ip_infos[count - 1] = (ip_info_t){0};
+    count--;
+}
 void cdsm_flush_pending_init();
 unsigned long calculate_crc32(const void *, size_t );
 void* update_dsm(void* );
@@ -54,6 +89,16 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     }
     /* Copier la liste d'IPs sous rdlock pour ne pas la garder trop longtemps */
     int local_count = count;
+    /* Allocate per‑IP info array matching open_ips */
+    if (ip_infos == NULL) {
+        ip_infos = calloc(local_count, sizeof(ip_info_t));
+    } else {
+        /* reallocate if count changed */
+        ip_infos = realloc(ip_infos, local_count * sizeof(ip_info_t));
+    }
+    /* Initialize fail counts to zero */
+    for (int i = 0; i < local_count; ++i)
+        ip_infos[i].fail_count = 0;
     char **local_ips = malloc(local_count * sizeof(char*));
     for (int i=0; i<local_count; i++) local_ips[i] = strdup(open_ips[i]);
     CDSM_GLOBALS_RDUNLOCK();
@@ -90,12 +135,14 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
             /* 1️⃣ Échec de connexion → incrément fail_count */
             int idx = find_ip_index(ip, local_count, local_ips);
             if (idx >= 0) {
-                ip_info_t *info = ip_infos[idx];
+                ip_info_t *info = &ip_infos[idx];
                 info->fail_count++;
                 if (info->fail_count >= purge_threshold) {
                     /* 2️⃣ Purge de l’IP injoignable */
                     purge_ip(ip);
-                    Log(LOG_WARNING, "[refres_dsm.c][broadcast] IP purged due to repeated failures: %s", ip);
+                    /* log the purge using a formatted string */
+                    snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] IP purged due to repeated failures: %s", ip);
+                    Log(LOG_WARN, buff);
                 }
             }
             snprintf(buff,sizeof(buff), "[refres_dsm.c][broadcast] Connexion échouée vers %s\n", ip);
@@ -104,7 +151,7 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
         }
         /* Réussite → réinitialiser fail_count */
         int idx = find_ip_index(ip, local_count, local_ips);
-        if (idx >= 0) ip_infos[idx]->fail_count = 0;
+            if (idx >= 0) ip_infos[idx].fail_count = 0;
         if (cdsm_send_block(conn_info.sockfd, obuf, total) == 0) {
             /* Log minimal pour éviter l'encombrement */
         } else {
