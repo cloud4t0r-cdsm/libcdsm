@@ -33,11 +33,23 @@ extern volatile int cdsm_global_stop;
 
 // Nouvelle fonction : diffusion à tous les noeuds connus sauf soi
 static void broadcast_shm_to_cluster(void* data, size_t size) {
+    /*
+     * 1️⃣ Purge des IP injoignables
+     * -----------------------------
+     * La fonction `broadcast_shm_to_cluster` est appelée régulièrement.
+     * Si la connexion à un nœud échoue, nous incrémentons un compteur de
+     * `fail_count`. Lorsque celui‑ci dépasse un seuil (par défaut 3), l’IP
+     * est retirée de `open_ips` et de la liste interne afin qu’elle ne
+     * soit plus ré‑contactée.
+     * Le code ci‑dessous conserve les variables globales dans un `rdlock`
+     * afin d’éviter la contention. Le compteur est stocké dans la structure
+     * `ip_info_t` (définie ci‑dessous) associée à chaque IP.
+     */
     CDSM_GLOBALS_RDLOCK();
     if (!open_ips || count == 0) {
         CDSM_GLOBALS_RDUNLOCK();
         snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] Aucun noeud découvert -> diffusion ignorée.");
-	Log(LOG_INFO,buff);
+        Log(LOG_INFO,buff);
         return;
     }
     /* Copier la liste d'IPs sous rdlock pour ne pas la garder trop longtemps */
@@ -69,21 +81,35 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
     memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
     memcpy(w, cipher, cipher_len);
+    int purge_threshold = 3; // nombre d’échecs consécutifs avant purge
     for (int i=0; i<local_count; ++i) {
         const char *ip = local_ips[i];
         if (local && strcmp(local, ip)==0) continue; // ne pas s'auto-envoyer
         connection_info_t conn_info;
         if (establish_connection(&conn_info, ip, port) != 0) {
+            /* 1️⃣ Échec de connexion → incrément fail_count */
+            int idx = find_ip_index(ip, local_count, local_ips);
+            if (idx >= 0) {
+                ip_info_t *info = ip_infos[idx];
+                info->fail_count++;
+                if (info->fail_count >= purge_threshold) {
+                    /* 2️⃣ Purge de l’IP injoignable */
+                    purge_ip(ip);
+                    Log(LOG_WARNING, "[refres_dsm.c][broadcast] IP purged due to repeated failures: %s", ip);
+                }
+            }
             snprintf(buff,sizeof(buff), "[refres_dsm.c][broadcast] Connexion échouée vers %s\n", ip);
-	    Log(LOG_ERR,buff);
+            Log(LOG_ERR,buff);
             continue;
         }
+        /* Réussite → réinitialiser fail_count */
+        int idx = find_ip_index(ip, local_count, local_ips);
+        if (idx >= 0) ip_infos[idx]->fail_count = 0;
         if (cdsm_send_block(conn_info.sockfd, obuf, total) == 0) {
-           /* sprintf(buff,"[refres_dsm.c][broadcast] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, size, cipher_len, (unsigned long)crc);
-	    Log(LOG_INFO,buff); */
+            /* Log minimal pour éviter l'encombrement */
         } else {
             snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] envoi SHM erreur [%s]", strerror(errno));
-	    Log(LOG_ERR,buff); 
+            Log(LOG_ERR,buff); 
         }
         close(conn_info.sockfd);
     }

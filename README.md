@@ -6,29 +6,29 @@ Bibliothèque C pour la synchronisation et le partage de mémoire distribuée su
 
 libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluster via la mémoire partagée POSIX, des sémaphores, des threads et des communications réseau TCP. Elle intègre la découverte automatique des membres du cluster, la gestion d’un jeton de coordination, la compression/chiffrement des données échangées, et un système de logs avancé.
 
-## Table des matieres
+## Table des matières
 
-1. [Fonctionnalites principales](#fonctionnalites-principales)
+1. [Fonctionnalités principales](#fonctionnalites-principales)
 2. [Installation](#installation)
 3. [Quick start](#quick-start)
 4. [Utilisation](#utilisation)
 5. [Programmes de test](#programmes-de-test)
 6. [Architecture](#architecture)
-7. [Flux d'initialisation des nouveaux noeuds](#flux-dinitialisation-des-nouveaux-noeuds)
+7. [Flux d'initialisation des nouveaux nœuds](#flux-dinitialisation-des-nouveaux-noeuds)
 8. [Versionnement et Epoch](#versionnement-et-epoch)
-9. [Reinitialisation proactive de la SHM](#reinitialisation-proactive-de-la-shm)
+9. [Réinitialisation proactive de la SHM](#reinitialisation-proactive-de-la-shm)
 10. [Gestion du jeton](#gestion-du-jeton)
-11. [Handshake de decouverte](#handshake-de-decouverte-et-filtrage-token)
-12. [Schema election IP](#schema-election-ip)
-13. [Schema cycle du jeton](#schema-cycle-du-jeton)
+11. [Handshake de découverte](#handshake-de-decouverte-et-filtrage-token)
+12. [Schéma d’élection IP](#schema-election-ip)
+13. [Schéma du cycle du jeton](#schema-cycle-du-jeton)
 14. [Format header binaire](#format-header-binaire)
 15. [FAQ](#faq-extraits)
-16. [Schema protocole reseau](#schema-protocole-reseau)
-17. [Schema global](#schema-global)
+16. [Schéma protocole réseau](#schema-protocole-reseau)
+17. [Schéma global](#schema-global)
 18. [Glossaire](#glossaire)
 19. [Troubleshooting](#troubleshooting)
 20. [Changelog](#changelog-synthetique-recent)
-21. [Securite](#securite)
+21. [Sécurité](#securite)
 22. [Contribuer](#contribuer)
 23. [Licence](#licence)
 
@@ -103,6 +103,24 @@ cdsm_cleanup(shm_info);
 - `src/` : code source principal
 - `include/` : headers publics
 - `build/` : fichiers générés
+
+## Gestion dynamique des nœuds
+La bibliothèque gère désormais automatiquement les nœuds qui deviennent
+injoignables. Le mécanisme fonctionne en trois étapes :
+
+1. **Suivi des échecs de connexion** – À chaque diffusion (`broadcast_shm_to_cluster`)
+   si `establish_connection()` échoue, un compteur `fail_cnt` est incrémenté.
+2. **Seuil de purge** – Quand le compteur dépasse un seuil (actuellement 3
+   tentatives consécutives), l’IP est retirée de la liste `open_ips` et de
+   `ip_infos`. Le nœud ne sera plus contacté.
+3. **Purge lors du scan** – Après chaque appel à `update_ips()` (scan
+   réseau), les IP absentes de la nouvelle liste sont immédiatement
+   supprimées. Cela évite d’archiver des nœuds qui ne sont plus
+   présents sur le réseau.
+
+Ces changements sont décrits dans le code source : `refresh_dsm.c` (gestion
+des échecs de connexion) et `refresh_shm.c` (mise à jour dynamique de
+`open_ips`).
 
 ## Programmes de test
 
