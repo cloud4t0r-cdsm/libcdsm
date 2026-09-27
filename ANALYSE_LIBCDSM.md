@@ -32,45 +32,45 @@ Manquent dans l’API publique:
 |-----------|------|--------------|
 | `scanlan.c` | Scan du réseau (plage CIDR) via handshake, découverte des pairs. Thread `update_ips`. | REFONDU: pool de threads borné (`CDSM_SCAN_WORKERS`, défaut 64), garde-fou de plage (`CDSM_SCAN_MAX_HOSTS`, défaut 1024), `connect()` non bloquant avec timeout (`CDSM_CONNECT_TIMEOUT_MS`, défaut 800 ms), parsing CIDR correct pour tout préfixe. Plus de thread-par-IP ni de risque sur /16. |
 | `refresh_shm.c` | Serveur TCP qui reçoit un bloc mémoire complet et le copie dans la SHM locale. Thread `update_shm`. | Attend exactement `shm_size` octets; pas de protocole (pas d'entête, pas de version, pas de taille dynamique, pas d’intégrité). |
-| `refresh_dsm.c` | (Thread commenté pour l’instant) détecte changements via CRC32 et enverrait la mémoire aux pairs après obtention du jeton. | Non activé: la diffusion des modifications n’a donc pas lieu dans l’exécutable actuel. |
+| `refresh_dsm.c` | Détecte changements et diffuse la SHM compressée+chiffrée aux pairs après obtention du jeton. | **ACTIF** (thread `update_dsm` lancé à `libcdsm.c:242`). Contient aussi la gestion dynamique des nœuds (purge des IP injoignables) — voir rapport d’audit, 6 bugs identifiés. |
 | `jetons.c` | Attente / transfert d’un jeton via `port+2` (dérivé du port de base). | Pas d’algorithme complet de cycle (anneau) ni de choix de destinataire fiable; essaie séquentiellement les IP découvertes. |
 | `connect.c` | Connexion TCP avec `connect()` non bloquant + timeout configurable (`CDSM_CONNECT_TIMEOUT_MS`, défaut 800 ms) et timeouts send/recv. | Un hôte injoignable ne bloque plus l'appelant; pas encore de retry automatique au-delà de la file `pending_init`. |
-| `compress_mem.c` & `uncompress_mem.c` | Fonctions utilitaires pour compresser + chiffrer et l’inverse. | Non intégrées à la voie réseau actuelle (les échanges ne les utilisent pas). |
+| `compress_mem.c` & `uncompress_mem.c` | Fonctions de compression + chiffrement AES-256-CBC et l’inverse. | **Intégrées à la voie réseau** : utilisées par `cdsm_flush_pending_init` (jetons.c), `broadcast_shm_to_cluster` (refresh_dsm.c) et `update_shm` (refresh_shm.c). Clé/IV dérivées de façon déterministe du token. |
 | `logs.c` | Journalisation basique multi-flux avec verrou fichier. | Pas de rotation, pas de niveau dynamique, noms de fichiers dépendant du token. |
-| `libcdsm.c` | Initialisation SHM, sémaphore, threads `update_shm` + `update_ips`. | `update_dsm` est commenté, mutex non initialisé (!), race potentielle. |
-| `sample.c` | Petit programme de démo. | Ne montre pas participation réelle à cluster (aucune écriture concurrente, aucun échange). |
+| `libcdsm.c` | Initialisation SHM, sémaphore, threads `update_shm` + `update_ips` + `update_dsm`. | Mutex **bien initialisé** (`libcdsm.c:219`). 5 threads: `update_shm`, `update_ips`, `update_dsm`, `token_listener_thread`, `handshake_listener_thread`. |
+| `cdsm_node.c` / `cdsm_view.c` | Programme client (écriture/lecture) et visualiseur read-only. | Utilisent la SHM synchronisée avec verrou local (`cdsm_test_lock`/`cdsm_test_unlock` via sémaphore POSIX). |
 
 ## 4. Flux d’exécution actuel (réel)
-1. `cdsm_init()` crée SHM + sémaphore (non initialisation de `pthread_mutex_t lock` → bug latent).
-2. Lance deux threads:
-   - `update_shm`: se met en écoute sur `port` et attend un bloc binaire de taille fixe `shm_size`, puis remplace le contenu de la SHM.
-   - `update_ips`: relance périodiquement un scan intensif et met à jour `open_ips`.
-3. Aucune émission de données n’a lieu car:
-   - Le thread `update_dsm` (diffusion) est commenté.
-   - Les fonctions de compression/chiffrement ne sont pas utilisées.
-   - Le mécanisme de jeton n’est pas intégré dans le cycle (ni demandé dans `cdsm_init`).
-4. L’utilisateur lit/écrit directement dans `shm_info->shm_ptr` sans primitives de protection (doit lui-même sem_wait / sem_post, mais ce n’est pas documenté).
+1. `cdsm_init()` crée SHM + sémaphore + initialise le mutex (`libcdsm.c:219`).
+2. Lance **cinq** threads:
+   - `update_shm` (refresh_shm.c): écoute sur `port`, reçoit un bloc compressé+chiffré, le déchiffre/décompresse et copie dans la SHM (`cdsm_recv_block` → `cdsm_decrypt_uncompress`).
+   - `update_ips` (scanlan.c): scan périodique (10 s) et mise à jour `open_ips` sous WRLOCK.
+   - `update_dsm` (refresh_dsm.c): détecte les changements locaux et diffuse la SHM compressée+chiffrée aux pairs après obtention du jeton.
+   - `token_listener_thread` (jetons.c): écoute sur `port+2` et gère la réception du jeton.
+   - `handshake_listener_thread` (handshake.c): écoute sur `port+1` et valide les nonces SHA-256.
+3. **Émission active**: `broadcast_shm_to_cluster` (refresh_dsm.c) et `cdsm_flush_pending_init` (jetons.c) envoient la SHM compressée+chiffrée (AES-256-CBC + zlib) aux pairs.
+4. L’utilisateur lit/écrit via `shm_info->shm_ptr` en utilisant le sémaphore POSIX (documenté dans `cdsm_test_shared.h` : `cdsm_test_lock`/`cdsm_test_unlock`).
 
-Conclusion: la bibliothèque en l’état ne réalise pas encore la synchronisation distribuée annoncée; elle ne fait que préparer la réception et la découverte des pairs.
+Conclusion: la bibliothèque **réalise la synchronisation distribuée annonces** (découverte, émission, réception, jeton, chiffrement) mais présente des défauts de concurrence et de robustesse — voir rapport d’audit sécurisé.
 
 ## 5. Fonctionnalités annoncées vs implémentées
 
 | Fonctionnalité README | Implémentée ? | Commentaires |
 |-----------------------|---------------|--------------|
 | Découverte automatique | Oui (basique) | Pas de limitation, inefficace sur grands réseaux, pas de caching. |
-| Synchronisation mémoire | Partielle | Réception oui; émission/diffusion désactivée. Pas de cohérence multi-écrivains. |
-| Compression | Non (pas dans le chemin réseau) | Code utilitaire présent mais non branché. |
-| Chiffrement AES-256 | Non (idem) | Pas de clé/IV fournis à l’API, pas d’échange sécurisé. |
-| Jeton de coordination | Partiel | Mécanisme isolé, ports hardcodés, pas intégré au cycle de diffusion. |
+| Synchronisation mémoire | **Oui** | Réception ET émission actives. Pas de cohérence forte multi-écrivains (epoch + CRC). |
+| Compression | **Oui** | zlib intégré dans le chemin réseau (compress_mem.c, uncompress_mem.c). |
+| Chiffrement AES-256 | **Oui** | AES-256-CBC actif. Clé/IV dérivées du token (déterministe, pas de nonce aléatoire). |
+| Jeton de coordination | **Oui** | Mécanisme actif (elect, release, re-election). Ports dérivés du port de base. |
 | Logs multi-niveaux | Basique | Fonctionne mais primitive. |
-| Sécurité | Non | Aucun échange sécurisé réel, pas de chiffrement utilisé. |
-| Tests | Non | Aucun test unitaire/intégration détecté. |
+| Sécurité | **Partielle** | Chiffrement actif, mais clé dérivée faiblement du token, pas de MAC/HMAC, vulnérabilités CBC. |
+| Tests | Partiel | `cdsm_node.c` (écriture/lecture) et `cdsm_view.c` (visualiseur). Pas de test unitaire/intégration automatisé. |
 | Licence | Manquante | README dit “à compléter”. |
 
 ## 6. Problèmes techniques identifiés
 - Concurrence:
-  - `pthread_mutex_t lock` jamais initialisé (UB sur lock/unlock).
-  - Accès direct aux globals (`open_ips`, `count`) sans protection.
+  - Mutex **initialisé** (libcdsm.c:219), mais accès directs aux globals (`open_ips`, `count`) parfois sans protection — notamment dans `refresh_dsm.c` (purge_ip, ip_infos).
+  - 6 bugs identifiés dans la « Gestion dynamique des nœuds » (refresh_dsm.c) — voir rapport d’audit sécurisé.
 - Gestion mémoire:
   - `update_ips` relance un scan toutes les 10s; depuis la refonte, le scan utilise un pool de threads borné (`CDSM_SCAN_WORKERS`) au lieu d'un thread par IP, avec garde-fou de taille de plage (`CDSM_SCAN_MAX_HOSTS`) → plus de risque sur grandes plages.
 - Réseau:
@@ -82,8 +82,10 @@ Conclusion: la bibliothèque en l’état ne réalise pas encore la synchronisat
   - Pas de gestion d’échec partiel d’envoi.
   - Pré-vol au démarrage : `cdsm_init` valide le token (non vide, <= 200 caractères) puis vérifie IP locale dans le CIDR + disponibilité des ports (port, port+1, port+2) et retourne NULL avec log explicite en cas de conflit (au lieu d'un démarrage « fantôme »). Limitation assumée : un seul cluster (token+port) par processus, et un seul processus par cluster sur une machine donnée.
 - Sécurité:
-  - Chiffrement non utilisé.
-  - Pas de MAC/HMAC, risque corruption silencieuse.
+  - Chiffrement **actif** (AES-256-CBC, clé/IV dérivées du token).
+  - Pas de MAC/HMAC → vulnérabilité CBC bit-flipping (padding oracle).
+  - Jeton transmis en clair (1 octet '1') → pas d’authentification au niveau du transport.
+  - CRC32 (non cryptographique) pour l’intégrité.
 - API:
   - Trop minimaliste; encapsulation faible.
   - Variables globales exposées.
