@@ -11,7 +11,7 @@
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
 #include <time.h>
-unsigned long calculate_crc32(const void *, size_t);
+#include <openssl/crypto.h>
 extern int establish_connection(connection_info_t* , const char* , int );
 extern void Log(unsigned short int mode,char *message);
 extern cdsm_shm_info_t* cdsm_init(const char *, const char *, int, size_t );
@@ -25,6 +25,7 @@ extern int has_jeton;
 extern char **open_ips;
 extern int count;
 extern const char *cidr;
+extern const char *token;
 extern volatile int cdsm_global_stop;
 extern char *find_local_ip_in_network_cidr(const char *);
 static __thread char buff[4096]; /* buffer de Logging thread-local */
@@ -107,14 +108,16 @@ void cdsm_flush_pending_init() {
     int sending_empty = (!shm_non_vide);
 
     /* 3) Construire la frame compressée+chiffrée UNE seule fois (identique pour tous) */
-    unsigned char *obuf = NULL; size_t total = 0; size_t cipher_len = 0; unsigned long crc = 0;
+    unsigned char *obuf = NULL; size_t total = 0; size_t cipher_len = 0;
     if (copy) {
-        unsigned char key[AES_KEY_SIZE], iv[AES_BLOCK_SIZE];
-        cdsm_derive_key_iv(key, iv);
+        unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE], nonce[CDSM_NONCE_WIRE_SIZE];
+        if (cdsm_generate_nonce(nonce) != 0 || cdsm_derive_key(nonce, CDSM_NONCE_WIRE_SIZE, key) != 0 ||
+            cdsm_derive_iv(nonce, CDSM_NONCE_WIRE_SIZE, iv) != 0) {
+            free(copy); goto done_snapshot;
+        }
         unsigned char *cipher = cdsm_compress_encrypt(copy, inst->shm_size, &cipher_len, key, iv);
         if (cipher) {
-            crc = calculate_crc32(cipher, cipher_len);
-            size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
+            size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
             total = header + cipher_len;
             obuf = malloc(total);
             if (obuf) {
@@ -124,12 +127,14 @@ void cdsm_flush_pending_init() {
                 memcpy(w, &epoch, sizeof(unsigned long long)); w += sizeof(unsigned long long);
                 memcpy(w, &orig_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
                 memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
-                memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
+                memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
                 memcpy(w, cipher, cipher_len);
             }
             free(cipher);
         }
     }
+done_snapshot:
+    free(copy);
 
     /* 4) Envoi à chaque cible SANS détenir inst->lock; collecte des échecs. */
     char *local = find_local_ip_in_network_cidr(cidr);
@@ -151,9 +156,9 @@ void cdsm_flush_pending_init() {
         }
         if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
             if (sending_empty)
-                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, cipher_len, (unsigned long)crc);
+                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, gcm=ok)\n", ip, (unsigned long long)epoch, cipher_len);
             else
-                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, crc32=0x%08lx)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len, (unsigned long)crc);
+                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, gcm=ok)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len);
             Log(LOG_INFO,buff);
             free(ip);
         } else {
@@ -177,7 +182,6 @@ void cdsm_flush_pending_init() {
         }
         free(failures);
     }
-    if (copy) free(copy);
     if (obuf) free(obuf);
 }
 
@@ -278,8 +282,27 @@ void* token_listener_thread(void *arg) {
         struct sockaddr_in caddr; socklen_t clen=sizeof(caddr);
         int cfd = accept(sockfd, (struct sockaddr*)&caddr, &clen);
         if (cfd < 0) { if (errno==EINTR) continue; perror("[jeton-listener] accept"); continue; }
-        char b;
-        if (read(cfd, &b, 1) == 1 && b=='1') {
+        char buffer[1 + CDSM_NONCE_WIRE_SIZE + CDSM_TOKEN_TAG_SIZE];
+        ssize_t rd_total = 0;
+        while (rd_total < (ssize_t) sizeof(buffer)) {
+            ssize_t r = read(cfd, buffer + rd_total, sizeof(buffer) - (size_t) rd_total);
+            if (r <= 0) { rd_total = -1; break; }
+            rd_total += r;
+        }
+        if (rd_total == (ssize_t) sizeof(buffer) && buffer[0] == '1') {
+            unsigned char tag_recv[CDSM_TOKEN_TAG_SIZE];
+            memcpy(tag_recv, buffer + 1 + CDSM_NONCE_WIRE_SIZE, CDSM_TOKEN_TAG_SIZE);
+            const char *tok = token ? token : "cdsm-default-token";
+            unsigned char tag_calc[CDSM_TOKEN_TAG_SIZE];
+            if (cdsm_hmac_tag((const unsigned char *) buffer + 1, CDSM_NONCE_WIRE_SIZE, tok, tag_calc) != 0 ||
+                CRYPTO_memcmp(tag_recv, tag_calc, CDSM_TOKEN_TAG_SIZE) != 0) {
+                memset(tag_recv, 0, sizeof(tag_recv));
+                memset(tag_calc, 0, sizeof(tag_calc));
+                close(cfd);
+                continue;
+            }
+            memset(tag_recv, 0, sizeof(tag_recv));
+            memset(tag_calc, 0, sizeof(tag_calc));
             CDSM_GLOBALS_WRLOCK();
             has_jeton = 1;
             CDSM_GLOBALS_WRUNLOCK();
@@ -352,8 +375,23 @@ void release_jeton() {
             if (cdsm_token_fail_counts && next < local_count) cdsm_token_fail_counts[next]++;
             close(sockfd); attempts++; continue;
         }
-        char buffer[1] = {'1'};
-        if (send(sockfd, buffer, 1, 0) == 1) {
+        /* Protocole v2 : '1' || nonce[16] || HMAC-SHA256(token, nonce) tronqué sur 16 octets */
+        unsigned char nonce[CDSM_NONCE_WIRE_SIZE];
+        if (cdsm_generate_nonce(nonce) != 0) {
+            close(sockfd); attempts++; continue;
+        }
+        unsigned char tag[CDSM_TOKEN_TAG_SIZE];
+        const char *tok = token ? token : "cdsm-default-token";
+        if (cdsm_hmac_tag(nonce, sizeof(nonce), tok, tag) != 0) {
+            close(sockfd); attempts++; continue;
+        }
+        char buffer[1 + CDSM_NONCE_WIRE_SIZE + CDSM_TOKEN_TAG_SIZE];
+        buffer[0] = '1';
+        memcpy(buffer + 1, nonce, CDSM_NONCE_WIRE_SIZE);
+        memcpy(buffer + 1 + CDSM_NONCE_WIRE_SIZE, tag, CDSM_TOKEN_TAG_SIZE);
+        memset(nonce, 0, sizeof(nonce));
+        memset(tag, 0, sizeof(tag));
+        if (send(sockfd, buffer, sizeof(buffer), MSG_NOSIGNAL) == (ssize_t) sizeof(buffer)) {
             CDSM_GLOBALS_WRLOCK();
             has_jeton = 0;
             CDSM_GLOBALS_WRUNLOCK();

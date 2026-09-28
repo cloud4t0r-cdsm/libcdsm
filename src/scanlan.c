@@ -356,6 +356,9 @@ void* update_ips(void* arg) {
             // Mise à jour des variables globales (sous wrlock)
             open_ips = new_ips;
             count = new_count;
+            /* La liste open_ips a été remplacée en bloc : la table ip_infos
+               (indexée sur open_ips) doit être réalignée (H-3). */
+            cdsm_reset_ip_infos(count);
             if (count > 1) qsort(open_ips, count, sizeof(char*), cmp_ip_ptr);
             old_count = count;
             CDSM_GLOBALS_WRUNLOCK();

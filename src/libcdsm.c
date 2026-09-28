@@ -353,6 +353,7 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     pthread_join(shm_info->handshake_thread, NULL); // Attendre fin listener handshake
 
         // Nettoyage des ressources
+        cdsm_free_ip_infos();
     sem_close(shm_info->shm_sem);
     pthread_mutex_destroy(&shm_info->lock);
         sem_unlink(sem_name);

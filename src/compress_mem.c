@@ -12,6 +12,12 @@ extern void Log(unsigned short int mode,char *message);
 static __thread char buff[4096]; /* buffer de Logging thread-local */
 
 static unsigned char *compress_and_encrypt(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv) {
+    if (!input || !output_len || !key || !iv) return NULL;
+    if (input_len > CDSM_MAX_PLAIN_SIZE) {
+        snprintf(buff,sizeof(buff),"[compress_mem.c] Taille d'entrée excessive (%zu > %llu)", input_len, CDSM_MAX_PLAIN_SIZE);
+        Log(LOG_ERR,buff);
+        return NULL;
+    }
     // Étape 1 : Compression avec zlib
     uLongf compressed_len = compressBound(input_len);
     unsigned char *compressed_data = malloc(compressed_len);
@@ -28,7 +34,7 @@ static unsigned char *compress_and_encrypt(const void *input, size_t input_len, 
         return NULL;
     }
 
-    // Étape 2 : Chiffrement avec AES-256-CBC
+    // Étape 2 : Chiffrement avec AES-256-GCM
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (!ctx) {
 	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur lors de l'initialisation du contexte AES [%s]", strerror(errno));
@@ -37,15 +43,15 @@ static unsigned char *compress_and_encrypt(const void *input, size_t input_len, 
         return NULL;
     }
 
-    if (EVP_EncryptInit_ex(ctx, EVP_aes_256_cbc(), NULL, key, iv) != 1) {
-	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur lors de l'initialisation AES-256-CBC [%s]", strerror(errno));
+    if (EVP_EncryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, key, iv) != 1) {
+	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur lors de l'initialisation AES-256-GCM [%s]", strerror(errno));
 	Log(LOG_ERR,buff);
         EVP_CIPHER_CTX_free(ctx);
         free(compressed_data);
         return NULL;
     }
 
-    int cipher_len = compressed_len + AES_BLOCK_SIZE; // Taille max après chiffrement
+    int cipher_len = (int)compressed_len + CDSM_AES_TAG_SIZE; /* GCM : len(chiffré) + tag */
     unsigned char *cipher_data = malloc(cipher_len);
     if (!cipher_data) {
 	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur d'allocation mémoire pour le chiffrement [%s]", strerror(errno));
@@ -75,28 +81,24 @@ static unsigned char *compress_and_encrypt(const void *input, size_t input_len, 
         return NULL;
     }
 
-    *output_len = len + final_len;
+    unsigned char tag[CDSM_AES_TAG_SIZE];
+    if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_GET_TAG, CDSM_AES_TAG_SIZE, tag) != 1) {
+	snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur lors de la récupération du tag GCM [%s]", strerror(errno));
+	Log(LOG_ERR,buff);
+        EVP_CIPHER_CTX_free(ctx);
+        free(compressed_data);
+        free(cipher_data);
+        return NULL;
+    }
+    memcpy(cipher_data + len + final_len, tag, CDSM_AES_TAG_SIZE);
+
+    *output_len = len + final_len + CDSM_AES_TAG_SIZE;
 
     // Libération des ressources
     EVP_CIPHER_CTX_free(ctx);
     free(compressed_data);
 
     return cipher_data;
-}
-/* API exportées */
-void cdsm_derive_key_iv(unsigned char key[AES_KEY_SIZE], unsigned char iv[AES_BLOCK_SIZE]) {
-    /* Dérivation déterministe à partir de token global */
-    extern const char *token;
-    const char *tok = token ? token : "cdsm-default-token";
-    unsigned char digest[SHA256_DIGEST_LENGTH];
-    SHA256((const unsigned char*)tok, strlen(tok), digest);
-    memcpy(key, digest, AES_KEY_SIZE); /* 32 octets */
-    /* IV = SHA256(token || ":iv") premiers 16 octets */
-    unsigned char ivdigest[SHA256_DIGEST_LENGTH];
-    char buf[256];
-    snprintf(buf, sizeof(buf), "%s:iv", tok);
-    SHA256((const unsigned char*)buf, strlen(buf), ivdigest);
-    memcpy(iv, ivdigest, AES_BLOCK_SIZE);
 }
 
 unsigned char *cdsm_compress_encrypt(const void *input, size_t input_len, size_t *cipher_len,

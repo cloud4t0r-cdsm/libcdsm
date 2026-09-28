@@ -28,8 +28,12 @@ typedef struct {
     int fail_count;
 } ip_info_t;
 
-/* Array of ip_info_t parallel to open_ips */
+/* Array of ip_info_t parallel to open_ips — capacity tracked separately
+   (ip_infos is grow-only; realigned wholesale by cdsm_reset_ip_infos()). */
 static ip_info_t *ip_infos = NULL;
+static size_t ip_infos_cap = 0;
+
+#define CDSM_IP_PURGE_THRESHOLD 3
 
 /* Find index of an IP in a local array, returns -1 if not found */
 static int find_ip_index(const char *ip, int count, char **ips) {
@@ -40,7 +44,8 @@ static int find_ip_index(const char *ip, int count, char **ips) {
     return -1;
 }
 
-/* Remove an IP from open_ips and ip_infos arrays */
+/* Remove an IP from open_ips and ip_infos arrays.
+   MUST be called with CDSM_GLOBALS_WRLOCK() held. */
 static void purge_ip(const char *ip) {
     int idx = find_ip_index(ip, count, open_ips);
     if (idx < 0)
@@ -56,6 +61,61 @@ static void purge_ip(const char *ip) {
     ip_infos[count - 1] = (ip_info_t){0};
     count--;
 }
+
+/* Realigned ip_infos wholesale (new array, all zeroed).
+   MUST be called with CDSM_GLOBALS_WRLOCK() held. */
+void cdsm_reset_ip_infos(unsigned int n) {
+    free(ip_infos);
+    ip_infos = calloc(n ? n : 1, sizeof(ip_info_t));
+    ip_infos_cap = ip_infos ? n : 0;
+}
+
+/* Free ip_infos entirely (called from cdsm_cleanup).
+   MUST be called with CDSM_GLOBALS_WRLOCK() held. */
+void cdsm_free_ip_infos(void) {
+    free(ip_infos);
+    ip_infos = NULL;
+    ip_infos_cap = 0;
+}
+
+/* Ensure ip_infos capacity >= n. Grow-only; new slots zeroed.
+   MUST be called with CDSM_GLOBALS_WRLOCK() held. */
+static void ip_infos_ensure_cap(unsigned int n) {
+    if (ip_infos_cap >= n) return;
+    size_t new_count = n ? n : 1;
+    ip_info_t *grown = realloc(ip_infos, new_count * sizeof(ip_info_t));
+    if (!grown) return;
+    memset(grown + ip_infos_cap, 0, (new_count - ip_infos_cap) * sizeof(ip_info_t));
+    ip_infos = grown;
+    ip_infos_cap = new_count;
+}
+
+/* Increment fail_count for ip and purge it once it reaches the threshold.
+   Locks the globals briefly per event. Returns 1 if purged. */
+static int record_ip_failure(const char *ip) {
+    int purged = 0;
+    CDSM_GLOBALS_WRLOCK();
+    int idx = find_ip_index(ip, count, open_ips);
+    if (idx >= 0) {
+        ip_infos[idx].fail_count++;
+        if (ip_infos[idx].fail_count >= CDSM_IP_PURGE_THRESHOLD) {
+            purge_ip(ip);
+            purged = 1;
+        }
+    }
+    CDSM_GLOBALS_WRUNLOCK();
+    return purged;
+}
+
+/* Reset fail_count for ip on successful contact. */
+static void record_ip_success(const char *ip) {
+    CDSM_GLOBALS_WRLOCK();
+    int idx = find_ip_index(ip, count, open_ips);
+    if (idx >= 0)
+        ip_infos[idx].fail_count = 0;
+    CDSM_GLOBALS_WRUNLOCK();
+}
+
 void cdsm_flush_pending_init();
 unsigned long calculate_crc32(const void *, size_t );
 void* update_dsm(void* );
@@ -80,91 +140,92 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
      * afin d’éviter la contention. Le compteur est stocké dans la structure
      * `ip_info_t` (définie ci‑dessous) associée à chaque IP.
      */
-    CDSM_GLOBALS_RDLOCK();
+    CDSM_GLOBALS_WRLOCK();
     if (!open_ips || count == 0) {
-        CDSM_GLOBALS_RDUNLOCK();
+        CDSM_GLOBALS_WRUNLOCK();
         snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] Aucun noeud découvert -> diffusion ignorée.");
         Log(LOG_INFO,buff);
         return;
     }
-    /* Copier la liste d'IPs sous rdlock pour ne pas la garder trop longtemps */
-    int local_count = count;
-    /* Allocate per‑IP info array matching open_ips */
-    if (ip_infos == NULL) {
-        ip_infos = calloc(local_count, sizeof(ip_info_t));
-    } else {
-        /* reallocate if count changed */
-        ip_infos = realloc(ip_infos, local_count * sizeof(ip_info_t));
-    }
-    /* Initialize fail counts to zero */
-    for (int i = 0; i < local_count; ++i)
-        ip_infos[i].fail_count = 0;
+    /* Copier la liste d'IPs sous wrlock pour ne pas la garder trop longtemps.
+       ip_infos est agrandie à la demande (grow-only) ; seuls les nouveaux
+       slots sont remis à zéro — plus de reset global des fail_counts (H-2). */
+    unsigned int local_count = count;
+    ip_infos_ensure_cap(local_count);
     char **local_ips = malloc(local_count * sizeof(char*));
+    if (!local_ips) {
+        CDSM_GLOBALS_WRUNLOCK();
+        snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] Allocation copie IPs impossible.");
+        Log(LOG_ERR,buff);
+        return;
+    }
     for (int i=0; i<local_count; i++) local_ips[i] = strdup(open_ips[i]);
-    CDSM_GLOBALS_RDUNLOCK();
+    CDSM_GLOBALS_WRUNLOCK();
+    for (int i=0; i<local_count; i++) {
+        if (!local_ips[i]) {
+            for (int j=0; j<i; j++) free(local_ips[j]);
+            free(local_ips);
+            snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] strdup IP impossible.");
+            Log(LOG_ERR,buff);
+            return;
+        }
+    }
 
+    unsigned char *cipher = NULL;
+    unsigned char *obuf = NULL;
     char *local = find_local_ip_in_network_cidr(cidr);
     cdsm_shm_info_t *inst = cdsm_current_instance; // utiliser epoch
     unsigned long long epoch = inst ? inst->shm_epoch : 0ULL;
-    /* Dérivation clé+IV */
-    unsigned char key[AES_KEY_SIZE], iv[AES_BLOCK_SIZE];
-    cdsm_derive_key_iv(key, iv);
+    /* Dérivation clé+IV (nonce aléatoire transmis inline dans le header) */
+    unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE], nonce[CDSM_NONCE_WIRE_SIZE];
+    if (cdsm_generate_nonce(nonce) != 0 || cdsm_derive_key(nonce, CDSM_NONCE_WIRE_SIZE, key) != 0 ||
+        cdsm_derive_iv(nonce, CDSM_NONCE_WIRE_SIZE, iv) != 0) { if (local) free(local); goto cleanup_ips; }
     size_t cipher_len = 0;
-    unsigned char *cipher = cdsm_compress_encrypt(data, size, &cipher_len, key, iv);
-    if (!cipher) { if (local) free(local); return; }
-    unsigned long crc = calculate_crc32(cipher, cipher_len);
-    /* Nouveau header: [epoch(8)][orig_size(4)][cipher_size(4)][crc32(4)] */
-    size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
+    cipher = cdsm_compress_encrypt(data, size, &cipher_len, key, iv);
+    if (!cipher) { if (local) free(local); goto cleanup_ips; }
+    /* Nouveau header: [epoch(8)][orig_size(4)][cipher_size(4)][nonce(16)] */
+    size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
     size_t total = header + cipher_len;
-    unsigned char *obuf = malloc(total);
-    if (!obuf) { if (local) free(local); free(cipher); return; }
+    obuf = malloc(total);
+    if (!obuf) { if (local) free(local); free(cipher); goto cleanup_ips; }
     unsigned char *w = obuf;
     memcpy(w, &epoch, sizeof(unsigned long long)); w += sizeof(unsigned long long);
     uint32_t orig_size32 = (uint32_t)size;
     uint32_t cipher_size32 = (uint32_t)cipher_len;
     memcpy(w, &orig_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
     memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
-    memcpy(w, &crc, sizeof(uint32_t)); w += sizeof(uint32_t);
+    memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
     memcpy(w, cipher, cipher_len);
-    int purge_threshold = 3; // nombre d’échecs consécutifs avant purge
     for (int i=0; i<local_count; ++i) {
         const char *ip = local_ips[i];
         if (local && strcmp(local, ip)==0) continue; // ne pas s'auto-envoyer
         connection_info_t conn_info;
         if (establish_connection(&conn_info, ip, port) != 0) {
-            /* 1️⃣ Échec de connexion → incrément fail_count */
-            int idx = find_ip_index(ip, local_count, local_ips);
-            if (idx >= 0) {
-                ip_info_t *info = &ip_infos[idx];
-                info->fail_count++;
-                if (info->fail_count >= purge_threshold) {
-                    /* 2️⃣ Purge de l’IP injoignable */
-                    purge_ip(ip);
-                    /* log the purge using a formatted string */
-                    snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] IP purged due to repeated failures: %s", ip);
-                    Log(LOG_WARN, buff);
-                }
+            /* Échec de connexion → incrément fail_count ; purge si seuil atteint */
+            if (record_ip_failure(ip)) {
+                snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] IP purgée après échecs répétés: %s", ip);
+                Log(LOG_WARN, buff);
             }
             snprintf(buff,sizeof(buff), "[refres_dsm.c][broadcast] Connexion échouée vers %s\n", ip);
             Log(LOG_ERR,buff);
             continue;
         }
-        /* Réussite → réinitialiser fail_count */
-        int idx = find_ip_index(ip, local_count, local_ips);
-            if (idx >= 0) ip_infos[idx].fail_count = 0;
-        if (cdsm_send_block(conn_info.sockfd, obuf, total) == 0) {
-            /* Log minimal pour éviter l'encombrement */
-        } else {
+        if (cdsm_send_block(conn_info.sockfd, obuf, total) != 0) {
             snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] envoi SHM erreur [%s]", strerror(errno));
-            Log(LOG_ERR,buff); 
+            Log(LOG_ERR,buff);
+            close(conn_info.sockfd);
+            continue;
         }
+        /* Réussite → réinitialiser fail_count */
+        record_ip_success(ip);
         close(conn_info.sockfd);
     }
     if (local) free(local);
-    for (int i=0; i<local_count; i++) free(local_ips[i]);
-    free(local_ips);
     free(obuf);
     free(cipher);
+cleanup_ips:
+    for (int i=0; i<local_count; i++) free(local_ips[i]);
+    free(local_ips);
     /*sprintf(buff,"[refres_dsm.c][broadcast] Terminé: %d/%d succès.\n", success, attempts);
     Log(LOG_INFO,buff); */
 }

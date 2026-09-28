@@ -13,7 +13,6 @@
 #include <arpa/inet.h>
 #include "cdsm_common.h" /* macros IPS_* disponibles */
 #include "cdsm_proto.h"
-unsigned long calculate_crc32(const void *, size_t);
 
 extern void Log(unsigned short int mode,char *message);
 extern int establish_connection(connection_info_t* , const char* , int );
@@ -131,7 +130,7 @@ void* update_shm(void* arg) {
         void *payload = NULL; ssize_t rlen = cdsm_recv_block(cfd, &payload);
         close(cfd);
         if (rlen > 0) {
-            size_t min_header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + sizeof(uint32_t);
+            size_t min_header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
             if (rlen <= (ssize_t)min_header) {
                 // trop court
             } else {
@@ -139,27 +138,30 @@ void* update_shm(void* arg) {
                 unsigned long long incoming_epoch; memcpy(&incoming_epoch, ptr, sizeof(unsigned long long)); ptr += sizeof(unsigned long long);
                 uint32_t orig_size32; memcpy(&orig_size32, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
                 uint32_t cipher_size32; memcpy(&cipher_size32, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
-                uint32_t incoming_crc; memcpy(&incoming_crc, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
+                unsigned char nonce[CDSM_NONCE_WIRE_SIZE]; memcpy(nonce, ptr, CDSM_NONCE_WIRE_SIZE); ptr += CDSM_NONCE_WIRE_SIZE;
                 size_t remaining = (size_t)rlen - min_header;
                 if (remaining != cipher_size32) {
                     // corruption taille
+                } else if (cipher_size32 < CDSM_AES_TAG_SIZE) {
+                    // trop court pour contenir un tag GCM
                 } else {
                     unsigned char *cipher_ptr = ptr;
-                    unsigned long calc_crc = calculate_crc32(cipher_ptr, cipher_size32);
-                    int accept = 0, bad_crc = 0;
+                    int accept = 0;
                     pthread_mutex_lock(&shm_info->lock);
                     if (incoming_epoch > shm_info->shm_epoch) {
-                        if (incoming_crc == calc_crc) { shm_info->shm_epoch = incoming_epoch; accept = 1; }
-                        else { bad_crc = 1; }
+                        shm_info->shm_epoch = incoming_epoch; accept = 1;
                     } else if (incoming_epoch == shm_info->shm_epoch && !shm_info->shm_initialized) {
                         // Cas initial: accepter même epoch si nous n'avons encore aucun contenu significatif
-                        if (incoming_crc == calc_crc) { accept = 1; }
-                        else { bad_crc = 1; }
+                        accept = 1;
                     }
                     pthread_mutex_unlock(&shm_info->lock);
                     if (accept) {
-                        unsigned char key[AES_KEY_SIZE], iv[AES_BLOCK_SIZE];
-                        cdsm_derive_key_iv(key, iv);
+                        unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE];
+                        if (cdsm_derive_key(nonce, CDSM_NONCE_WIRE_SIZE, key) != 0 ||
+                            cdsm_derive_iv(nonce, CDSM_NONCE_WIRE_SIZE, iv) != 0) {
+                            snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Echec derivation cle (epoch=%llu)\n", (unsigned long long)incoming_epoch);
+                            Log(LOG_ERR,buff);
+                        } else {
                         size_t plain_len = (size_t)orig_size32;
                         unsigned char *plain = cdsm_decrypt_uncompress(cipher_ptr, cipher_size32, &plain_len, key, iv, (size_t)orig_size32);
                         if (plain && plain_len == (size_t)orig_size32) {
@@ -183,9 +185,7 @@ void* update_shm(void* arg) {
                             Log(LOG_ERR,buff);
                         }
                         if (plain) free(plain);
-                    } else if (bad_crc) {
-                        snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] SHM ignorée: CRC invalide (epoch=%llu, attendu=0x%08lx, reçu=0x%08x)", (unsigned long long)incoming_epoch, calc_crc, incoming_crc);
-                        Log(LOG_ERR,buff);
+                        }
                     } /*else {
                         sprintf(buff,"[refresh_shm.c][recv] SHM ignorée: epoch obsolète ou égale (reçue=%llu, locale=%llu)", (unsigned long long)incoming_epoch, (unsigned long long)shm_info->shm_epoch);
                     }*/

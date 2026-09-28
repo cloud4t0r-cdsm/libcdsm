@@ -12,6 +12,7 @@
 
 /* Structure SHM */
 #include "cdsm_shm.h"
+#include "cdsm_crypto.h"
 
 /* ================================================================
  * Verrou RW global pour les variables partagées entre threads :
@@ -51,11 +52,6 @@ uint64_t cdsm_get_epoch(void);
    fichiers de log, verrou) construits à partir du token. */
 #define CDSM_TOKEN_MAXLEN 200
 
-/* Chiffrement AES-256 */
-#define AES_KEY_SIZE 32
-#define AES_BLOCK_SIZE 16
-
-void cdsm_derive_key_iv(unsigned char key[AES_KEY_SIZE], unsigned char iv[AES_BLOCK_SIZE]);
 unsigned char *cdsm_compress_encrypt(const void *input, size_t input_len, size_t *cipher_len,
                                      const unsigned char *key, const unsigned char *iv);
 unsigned char *cdsm_decrypt_uncompress(const void *cipher, size_t cipher_len, size_t *plain_len,
@@ -95,6 +91,11 @@ extern void* update_dsm(void*);
 extern void* update_shm(void*);
 extern void* update_ips(void*);
 extern void* token_listener_thread(void*);
+
+/* Réaligne / libère la table ip_infos (définie dans refresh_dsm.c).
+   cdsm_reset_ip_infos à appeler sous CDSM_GLOBALS_WRLOCK. */
+void cdsm_reset_ip_infos(unsigned int n);
+void cdsm_free_ip_infos(void);
 
 /* Prototypes pour gestion file d'attente initialisation nouveaux noeuds */
 void cdsm_enqueue_pending_init(const char *ip);

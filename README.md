@@ -37,8 +37,8 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 
 - Découverte automatique des nœuds du cluster (scan réseau CIDR)
 - Synchronisation de la mémoire partagée entre nœuds
-- Compression (zlib) et chiffrement (AES-256, OpenSSL) des données
-- Système de jeton pour la coordination des accès
+- Compression (zlib) et chiffrement (AES-256-GCM, OpenSSL) des données
+- Système de jeton signé (HMAC-SHA256) pour la coordination des accès
 - Logs multi-niveaux (info, warning, error, stdout, stderr)
 
 ## Installation
@@ -215,10 +215,14 @@ Ports utilises:
 - `port+1`      : handshake (nonce + SHA256) pour filtrage token
 - `port+2`      : passage du jeton logique
 
-Derivation cle/IV chiffrement:
+Chiffrement des données (AES-256-GCM):
 
-- cle 32 octets = premiers 32 octets de SHA256(token)
-- IV 16 octets  = premiers 16 octets de SHA256(token||":iv")
+- A chaque transfert, un nonce aleatoire de 16 octets est genere (RAND_bytes)
+- sha = SHA256(nonce || token)
+- cle AES-256  = sha[0..31]
+- IV GCM (12 octets) = sha[0..11]
+- Le nonce est transmis dans le header du bloc (`epoch(8) | orig_size(4) | cipher_size(4) | nonce(16) | cipher+tag`)
+- L'authenticite est assuree par le tag GCM (16 octets, inclus dans cipher_size)
 
 Variables d'environnement du scan reseau (implementees):
 
@@ -310,7 +314,7 @@ Scan périodique -> (nouvelle IP ?) -> enqueue pending_init (toujours, même SHM
 ### Robustesse et extensions possibles
 
 - Retenter N fois puis purger les IP injoignables.
-- Passer CRC32 + AES-CBC à AES-GCM (authentification intégrée) — actuellement : CRC32 sur bloc compressé+chiffré.
+- (Fait) AES-GCM avec authentification intégrée a remplace CBC+CRC32 ; le nonce aleatoire est transmis inline dans le header.
 - Compresser conditionnellement seulement au-delà d'un seuil.
 - Thread dédié pour le flush afin de désengorger la boucle DSM si latence réseau élevée.
 - Versionnement (implémenté) : chaque diffusion inclut un numéro d'epoch croissant, permettant d'ignorer une initialisation tardive ou obsolète.
@@ -324,7 +328,7 @@ Principes :
 
 - Initialisé à 1 lors de `cdsm_init`.
 - Incrémenté juste avant chaque diffusion due à une modification détectée (CRC différent) par le producteur du changement.
-- Header enrichi : `epoch | orig_size | cipher_size | crc32 | data_compress+chiffre`.
+- Header enrichi : `epoch | orig_size | cipher_size | nonce(16) | data_compress+chiffre+tag`.
 - À la réception :
   - Si `incoming_epoch > local` → acceptation.
   - Si `incoming_epoch == local` ET la SHM locale n'est pas encore initialisée (`shm_initialized == 0`) → acceptation d'un snapshot (même epoch) pour lever le blocage.
@@ -339,7 +343,7 @@ Principes :
 
 
 - Pas de gestion de rollback ni de saut d'epoch explicite.
-- Intégrité : CRC32 (non cryptographiquement forte) + AES-CBC (pas d'authentification) — améliorable via AES-GCM.
+- Intégrité : tag GCM (16 octets) — authentification complète du bloc chiffré.
 - Pas d’anti-rejeu dédié (l’epoch monotonique couvre les cas simples).
 
 Blocage dans `cdsm_init` (MISE À JOUR) :
@@ -379,6 +383,7 @@ restauration applicative.
 
 - Élection initiale : l'IP minimale (ordre lexicographique actuel) obtient le jeton si plusieurs pairs sont présents.
 - Rotation : envoi point-à-point sur le port `port+2` TCP.
+- Authentification : le passage du jeton est signé. Le détenteur envoie `nonce[16] + HMAC-SHA256(clé = token, msg = nonce)` tronqué à 16 octets (33 octets au total avec l'octet de type `'1'`). Le receveur recalcule le HMAC et compare en temps constant (`CRYPTO_memcmp`) ; un jeton mal signé est rejeté sans être acquis.
 - Utilisation : sérialise les flushs et diffusions.
 - Amélioration potentielle : comparer les IP en format numérique pour un ordre plus intuitif.
 - Saut IP morte (NOUVEAU) : lors de l'envoi, si la connexion échoue, on essaie l'IP suivante jusqu'à un tour complet.
@@ -472,35 +477,47 @@ Structure envoyée avant le bloc chiffré+compressé.
 Offset  Taille   Champ           Description
 0       8        epoch (LE)      Compteur logique 64 bits
 8       4        orig_size (LE)  Taille du payload clair (avant compress+chiffre)
-12      4        cipher_size(LE) Taille du bloc chiffré (E)
-16      4        crc32 (LE)      CRC32 calculé sur le bloc chiffré (E)
-20      N        E               Données compressées puis chiffrées
+12      4        cipher_size(LE) Taille du bloc chiffré EGT (body + tag GCM 16 octets)
+16      16       nonce           Nonce aleatoire 16 octets (sauce cle/IV)
+32      N        EGT             Donnees compressees, chiffrees AES-256-GCM, + tag (16B)
 
-Total header fixe: 20 octets.
+Total header fixe: 32 octets.
 
-Pipeline émission:
-   SHM -> copie -> compress -> encrypt(AES-256-CBC) -> crc32(E) -> header + E -> send
+Derivation par transfert:
+   sha = SHA256(nonce(16) || token)
+   cle AES-256  = sha[0..31]
+   IV GCM(12B)  = sha[0..11]
 
-Pipeline réception:
-   recv -> parse header -> valider tailles -> recalcul crc32(E) == crc ? -> epoch logic -> decrypt -> uncompress -> appliquer
+Pipeline emission:
+   SHM -> copie -> compress(zlib) -> nonce=RAND(16) -> derive(key,iv)
+        -> encrypt(AES-256-GCM) -> EGT -> header + EGT -> send
+
+Pipeline reception:
+   recv -> parse header -> valider tailles (cipher_size >= tag, == remaining)
+        -> epoch logic -> derive(key,iv) a partir du nonce recu
+        -> decrypt+auth (tag GCM) -> uncompress -> appliquer
 
 Exemple hex (valeurs fictives):
    epoch=0x0000000000000005
    orig_size=0x00000100 (256)
-   cipher_size=0x00000138 (312)
-   crc32=0x3A7BC9E1
+   cipher_size=0x00000140 (320 = 304 body + 16 tag)
+   nonce=DE AD BE EF ... (16 octets)
    Frame (hex) prefix:
-      05 00 00 00 00 00 00 00 00 01 00 00 38 01 00 00 E1 C9 7B 3A ...
-      |<---- epoch ---->| |orig| |cipher| | crc32  |
+      05 00 00 00 00 00 00 00 00 01 00 00 00 01 00 00 DE AD BE EF ...
+      |<---- epoch ---->| |orig|      |cipher|         |<-- nonce
 
 Pseudo-code parsing:
-   read(20) -> hdr
+   read(32) -> hdr
    epoch = le64(hdr[0:8])
-   if (remaining != cipher_size) reject
-   if (crc32(cipher) != hdr_crc) reject
+   if (remaining != cipher_size || cipher_size < 16) reject
    if (epoch > local_epoch) accept
    else if (epoch == local_epoch && !initialized) accept
    else ignore
+   si accept: nonce -> derive(key,iv) -> decrypt GCM (echec si tag invalide)
+
+Token:
+   Jamais envoye. Sert uniquement a la derivation locale de cle/IV
+   et au HMAC du jeton.
 ```
 
 ## Schema cycle du jeton
@@ -658,36 +675,33 @@ Application écrit -> update_dsm détecte ->           Socket listener accepte c
    lock: shm_epoch++                                  recv() toutes les octets
    copie SHM protégée (sem_wait)                      Extraire header minimal
    |                                                  |-- epoch (8 octets LE)
-   |--> Buffer clair (plain)                          |-- orig_size (4 LE)
-          compress(zlib) -> cbuf                        |-- cipher_size (4 LE)
-          derive key/iv (SHA256(token))                 |-- crc32 (4 LE)
-          encrypt (AES-256-CBC) -> E                    |-- payload chiffré (E)
-          crc32(E) -> crc                               Vérifier taille attendue
-          Construire frame:                             Recalcul crc32(E)
-             [epoch|orig|cipher|crc|E]                   if crc mismatch -> rejet
-          send(frame)                                   if epoch > local_epoch -> ACCEPT
-                                                                               else if epoch == local_epoch & !shm_initialized -> ACCEPT (init)
-                                                                               else -> IGNORE
-                                                                               Si ACCEPT: decrypt(E) -> decompress -> plain
-                                                                                                sem_wait -> memcpy SHM -> zero tail
-                                                                                                shm_initialized=1 si nouveau
+    |--> Buffer clair (plain)                          |-- orig_size (4 LE)
+           compress(zlib) -> cbuf                        |-- cipher_size (4 LE)
+           nonce = RAND(16)                               |-- nonce (16 octets)
+           sha = SHA256(nonce||token)                      |-- payload EGT (body+tag 16B)
+           key = sha[0:32], iv = sha[0:12]                Vérifier taille attendue
+           encrypt (AES-256-GCM) -> EGT                   Décision epoch
+           Construire frame:                              Si ACCEPT: derive(key,iv) depuis le nonce
+              [epoch|orig|cipher|nonce|EGT]                    decrypt GCM (vérifie le tag)
+           send(frame)                                                 decompress -> plain
+                                                                                sem_wait -> memcpy SHM -> zero tail
+                                                                                shm_initialized=1 si nouveau
 
 Cas erreurs:
-   - CRC invalide        => log rejet (intégrité)
-   - decrypt fail        => log (clé/IV incohérents ?)
-   - taille header < min => log paquet trop court
-   - epoch obsolète      => log ignoré
+    - tag GCM invalide      => log rejet (intégrité/authentification)
+    - size mismatch         => log paquet corrompu
+    - taille header < min   => log paquet trop court
+    - epoch obsolète        => log ignoré
 
 Garanties actuelles:
-   - Monotonicité epoch (local increment sur mutation)
-   - Protection lecture après crash (SHM zero init)
-   - Confidentialité (AES-256-CBC) & compression
-   - Intégrité basique (CRC32 sur bloc chiffré)
+    - Monotonicité epoch (local increment sur mutation)
+    - Protection lecture après crash (SHM zero init)
+    - Confidentialité + intégrité + authentification (AES-256-GCM)
+    - Nonce unique par émission (aleatoire, transmis inline)
 
 Limites:
-   - Pas d'authentification forte (pas HMAC / GCM)
-   - Pas d'anti-rejeu hors monotonie epoch
-   - Pas de négociation algo (format figé)
+    - Pas d'anti-rejeu hors monotonie epoch
+    - Pas de négociation algo (format figé)
 
 <a id="glossaire"></a>
 ## Glossaire
@@ -703,9 +717,10 @@ Termes clés utilisés dans la bibliothèque.
 - first_scan_done: Indique qu'au moins un scan réseau (initial ou périodique) a eu lieu.
 - shm_initialized: Flag local confirmant qu'un snapshot (ou une mutation locale) a fixé l'état.
 - Mutation significative: Toute écriture rendant au moins un octet de la SHM non nul (première transition hors « tout zéro »).
-- CRC32: Contrôle de redondance cyclique simple appliqué au bloc chiffré transmis.
+- tag GCM: Suffixe de 16 octets au bloc chiffré, authentifie le contenu (intégrité+auth) lors du déchiffrement.
+- CRC32: Contrôle de redondance cyclique utilisé en local pour détecter une mutation de la SHM.
 - Compression: Étape zlib appliquée avant chiffrement pour réduire la taille (et améliorer diffusion).
-- Chiffrement: AES-256-CBC avec dérivation clé/IV via SHA256(token).
+- Chiffrement: AES-256-GCM, clé = SHA256(nonce||token), IV = 12 premiers octets de ce hash, nonce 16 octets aléatoire transmis dans le header.
 - Late joiner: Nœud qui arrive après que des mutations ont déjà eu lieu.
 - Snapshot vide: Paquet d'initialisation dont le payload décompressé est entièrement nul (cas avant première mutation).
 - Anneau logique: Ordre déterministe (tri lexical d'IP) utilisé pour circulation du jeton.
@@ -800,9 +815,9 @@ Action:
 
 Composants actuels:
 
-- Chiffrement: AES-256-CBC (cle/IV derives de SHA256(token))
+- Chiffrement: AES-256-GCM (cle = SHA256(nonce||token), IV = 12 premiers octets, nonce 16 octets aleatoire par transfert)
 - Compression: zlib avant chiffrement
-- Integrite: CRC32 sur bloc chiffre
+- Integrite + authenticite: tag GCM (16 octets) + verification du jeton via HMAC-SHA256(token, nonce)
 - Filtrage cluster: Handshake nonce + SHA256(nonce||token) sur port+1
 - Isolation logique: noms SHM / semaphores derives du token
 
@@ -814,8 +829,7 @@ Forces:
 
 Limites:
 
-- Pas d'authentification forte (CBC+CRC32)
-- IV deterministe (risque pattern) — attenuation partielle via compression
+- Authentication forte par tag GCM + HMAC sur le jeton
 - Pas de protection anti-rejeu dediee
 - Handshake non protege contre MITM actif
 - Token faible => brute force possible
@@ -930,10 +944,10 @@ Resilience:
 
 Resume rapide — details dans "Modele de securite".
 
-- Chiffrement: AES-256-CBC + Compression zlib
+- Chiffrement: AES-256-GCM (nonce aleatoire par transfert) + Compression zlib
 - Handshake: nonce + SHA256(nonce||token)
-- Integrite basique: CRC32
-- Limitations: pas GCM, pas HMAC, IV fixe
+- Jeton authentifie: HMAC-SHA256(token, nonce) tronque a 16 octets
+- Limitations: HMAC du jeton tronque a 16 octets (sufficient pour authentification, non pour integrite forte)
 
 ## Contribuer
 
@@ -945,7 +959,7 @@ Les contributions sont les bienvenues ! Merci de documenter vos modifications 
 
 ## Licence
 
-Voir le fichier LICENSE (à compléter).
+**MIT** — voir le fichier [LICENSE](LICENSE).
 
 ## Statut
 
