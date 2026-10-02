@@ -46,7 +46,7 @@ extern void cdsm_flush_pending_init();
 extern const char *token;
 static __thread char aux[4096]; /* buffer de log thread-local */
 void* update_ips(void*);
-char** generate_ips(const char *, int , int* );
+cdsm_peer_t *generate_peers(const char *, int , int* );
 char *find_local_ip_in_network_cidr(const char *);
 
 /* Contexte partagé par les workers du pool de scan */
@@ -57,7 +57,7 @@ typedef struct {
     int      timeout_ms;      /* timeout connect non bloquant */
     uint32_t next;            /* prochain index à traiter (protégé par mtx) */
     pthread_mutex_t mtx;
-    char   **found;           /* IPs validées (dimensionné à total) */
+    cdsm_peer_t *found;       /* pairs validés (ip + iid), dimensionné à total */
     int      found_count;     /* protégé par mtx */
 } scan_ctx_t;
 
@@ -183,8 +183,10 @@ static int connect_timeout(int sock, struct sockaddr_in *addr, int timeout_ms) {
 }
 
 /* Sonde une IP : connexion handshake (port+1) + validation token.
+   Si le pair est valide, son identité d'instance est copiée dans out_iid.
    Retourne 1 si l'IP est un pair valide, 0 sinon. */
-static int probe_ip(const char *ip, int port, int timeout_ms) {
+static int probe_ip(const char *ip, int port, int timeout_ms,
+                    unsigned char out_iid[CDSM_IID_SIZE]) {
     if (!token) return 0;
     int sock = socket(AF_INET, SOCK_STREAM, 0);
     if (sock == -1) {
@@ -209,18 +211,25 @@ static int probe_ip(const char *ip, int port, int timeout_ms) {
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof tv);
 
-    /* Envoi du nonce (16 octets) */
+    /* Envoi : [version protocole][nonce 16][iid locale 16] */
+    unsigned char req[CDSM_HS_CLIENT_SEND_SIZE];
+    uint32_t ver  = htonl((uint32_t)CDSM_PROTO_VERSION);
     unsigned char nonce[16];
-    for (int i=0;i<16;i++) nonce[i] = (unsigned char)(rand() & 0xFF);
+    memcpy(req, &ver, sizeof(ver));
+    if (cdsm_generate_nonce(nonce) != 0) { close(sock); return 0; }
+    memcpy(req + 4, nonce, sizeof(nonce));
+    memcpy(req + 4 + sizeof(nonce), cdsm_local_iid, CDSM_IID_SIZE);
+
     size_t sent = 0;
-    while (sent < sizeof(nonce)) {
-        ssize_t w = write(sock, nonce+sent, sizeof(nonce)-sent);
+    while (sent < sizeof(req)) {
+        ssize_t w = write(sock, req + sent, sizeof(req) - sent);
         if (w <= 0) { close(sock); return 0; }
         sent += (size_t)w;
     }
 
-    /* Réception du hash distant (32 octets) */
-    unsigned char rhash[32]; unsigned char *pr = rhash; size_t need = sizeof(rhash);
+    /* Réception : [hash 32][iid distante 16] */
+    unsigned char rsp[CDSM_HS_SERVER_SEND_SIZE];
+    unsigned char *pr = rsp; size_t need = sizeof(rsp);
     while (need > 0) {
         ssize_t rr = read(sock, pr, need);
         if (rr <= 0) { close(sock); return 0; }
@@ -230,7 +239,10 @@ static int probe_ip(const char *ip, int port, int timeout_ms) {
 
     unsigned char lhash[32];
     if (cdsm_sha256_nonce_token(nonce, sizeof(nonce), token, lhash) != 0) return 0;
-    return (memcmp(lhash, rhash, 32) == 0) ? 1 : 0;
+    if (memcmp(lhash, rsp, 32) != 0) return 0;
+
+    if (out_iid) memcpy(out_iid, rsp + 32, CDSM_IID_SIZE);
+    return 1;
 }
 
 /* Worker du pool : consomme les indices d'adresses et sonde chaque IP */
@@ -246,19 +258,19 @@ static void* scan_worker(void *arg) {
         char ip[16];
         snprintf(ip, sizeof ip, "%u.%u.%u.%u",
                  (v>>24)&0xFF, (v>>16)&0xFF, (v>>8)&0xFF, v&0xFF);
-        if (probe_ip(ip, c->port, c->timeout_ms)) {
+        cdsm_peer_t peer;
+        memset(&peer, 0, sizeof(peer));
+        snprintf(peer.ip, sizeof(peer.ip), "%s", ip);
+        if (probe_ip(ip, c->port, c->timeout_ms, peer.iid)) {
             pthread_mutex_lock(&c->mtx);
-            c->found[c->found_count++] = strdup(ip);
+            c->found[c->found_count++] = peer;
             pthread_mutex_unlock(&c->mtx);
         }
     }
     return NULL;
 }
 
-char** generate_ips(const char *net_cidr, int port, int* count) {
-    static int seeded = 0;
-    if (!seeded) { srand((unsigned int)time(NULL) ^ getpid()); seeded = 1; }
-
+cdsm_peer_t *generate_peers(const char *net_cidr, int port, int* count) {
     int max_hosts  = env_int("CDSM_SCAN_MAX_HOSTS", CDSM_SCAN_MAX_HOSTS_DEFAULT, 1);
     int workers    = env_int("CDSM_SCAN_WORKERS", CDSM_SCAN_WORKERS_DEFAULT, 1);
     int timeout_ms = env_int("CDSM_CONNECT_TIMEOUT_MS", CDSM_CONNECT_TIMEOUT_MS_DEFAULT, 1);
@@ -280,7 +292,7 @@ char** generate_ips(const char *net_cidr, int port, int* count) {
     c.base = base; c.total = total; c.port = port;
     c.timeout_ms = timeout_ms; c.next = 0; c.found_count = 0;
     pthread_mutex_init(&c.mtx, NULL);
-    c.found = malloc((size_t)total * sizeof(char*));
+    c.found = malloc((size_t)total * sizeof(cdsm_peer_t));
     if (!c.found) {
         Log(LOG_ERR,"[scanlan.c] Allocation résultats scan impossible");
         pthread_mutex_destroy(&c.mtx);
@@ -312,6 +324,12 @@ char** generate_ips(const char *net_cidr, int port, int* count) {
     Log(LOG_INFO, "End of lan network scan for cluster members.");
 
     free(th);
+    /* Compactage : ne garder que les entrées réellement remplies (un thread de
+       scan qui echoue laisse des troues). */
+    if (c.found_count < (int)total) {
+        cdsm_peer_t *packed = realloc(c.found, (size_t)(c.found_count ? c.found_count : 1) * sizeof(cdsm_peer_t));
+        if (packed) c.found = packed;
+    }
     *count = c.found_count;
     pthread_mutex_destroy(&c.mtx);
     return c.found;
@@ -320,84 +338,56 @@ char** generate_ips(const char *net_cidr, int port, int* count) {
 void* update_ips(void* arg) {
     cdsm_shm_info_t* shm_info = (cdsm_shm_info_t*) arg;
 
-    CDSM_GLOBALS_RDLOCK();
-    unsigned int old_count=count;
-    CDSM_GLOBALS_RDUNLOCK();
-
     while (! shm_info->stop_thread) {
         int new_count = 0;
-        char** new_ips = generate_ips(cidr, port, &new_count);
-        if (new_ips) {
-            /* Prendre le verrou en écriture pour remplacer open_ips/count */
-            CDSM_GLOBALS_WRLOCK();
-            unsigned int previous_count = count;
-
-            // Déterminer les nouvelles IP ajoutées (avant libération de l'ancienne liste)
-            char **added = NULL; int added_cnt = 0;
+        cdsm_peer_t *new_peers = generate_peers(cidr, port, &new_count);
+        if (new_peers) {
             char *local_ip_tmp = find_local_ip_in_network_cidr(cidr);
-            if (open_ips && old_count > 0) {
-                added = malloc(new_count * sizeof(char*));
-                for (int i=0;i<new_count;i++) {
-                    int found = 0;
-                    for (int j=0;j<(int)old_count;j++) {
-                        if (strcmp(new_ips[i], open_ips[j])==0) { found = 1; break; }
-                    }
-                    if (!found) {
-                        if (local_ip_tmp && strcmp(new_ips[i], local_ip_tmp)==0) continue;
-                        added[added_cnt++] = new_ips[i];
-                    }
-                }
-            }
-            // Libération de l'ancienne liste
-            if (open_ips){
-               for (int i = 0; i < (int)old_count; ++i) free(open_ips[i]);
-               free(open_ips);
-	    }
-            // Mise à jour des variables globales (sous wrlock)
-            open_ips = new_ips;
-            count = new_count;
-            /* La liste open_ips a été remplacée en bloc : la table ip_infos
-               (indexée sur open_ips) doit être réalignée (H-3). */
-            cdsm_reset_ip_infos(count);
-            if (count > 1) qsort(open_ips, count, sizeof(char*), cmp_ip_ptr);
-            old_count = count;
-            CDSM_GLOBALS_WRUNLOCK();
 
-            extern void cdsm_notify_iplist_updated();
-            cdsm_notify_iplist_updated();
+            /* Retire les pairs que le scan ne voit plus (partis). Fait avant le
+               remplacement pour que la purge n'efface pas les compteurs
+               d'echec enregistres sur les pairs restants. */
+            cdsm_peers_prune_absent(new_peers, new_count);
 
-            // Ensemencement du jeton si nous étions seuls et que des pairs apparaissent
-            CDSM_GLOBALS_RDLOCK();
-            int cur_count = count;
+            /* Remplacement atomique + calcul des IP à ré-initialiser.
+               cdsm_peers_replace_locked compare les iid : un pair présent avec
+               une iid différente a REDÉMARRÉ, il est donc ré-enfilé. */
+            int needs_cnt = 0, any_added = 0;
+            char **needs = NULL;
+            CDSM_GLOBALS_WRLOCK();
+            int previous_count = cdsm_peer_count;
+            needs = cdsm_peers_replace_locked(new_peers, new_count, &needs_cnt, &any_added);
+            int cur_count = cdsm_peer_count;
             int cur_has_jeton = has_jeton;
-            CDSM_GLOBALS_RDUNLOCK();
+            const char *min_ip = (cur_count > 0) ? cdsm_peers[0].ip : NULL;
+            CDSM_GLOBALS_WRUNLOCK();
+            /* new_peers appartient désormais à la table globale (pas de free). */
 
             if (previous_count <= 1 && cur_count > 1 && cur_has_jeton) {
-               snprintf(aux,sizeof(aux),"[scanlan.c] Pairs découverts (count=%u) -> passage initial du jeton\n", cur_count);
-	       Log(LOG_INFO,aux);
-               release_jeton();
+                snprintf(aux,sizeof(aux),"[scanlan.c] Pairs découverts (count=%d) -> passage initial du jeton\n", cur_count);
+                Log(LOG_INFO,aux);
+                release_jeton();
             }
-            // Ajout des nouveaux noeuds dans la file d'attente d'initialisation
-            if (added_cnt > 0) {
-                int eligible_immediate = 0;
 
+            if (needs_cnt > 0) {
+                /* On n'initialise jamais soi-même. */
+                int eligible_immediate;
                 CDSM_GLOBALS_RDLOCK();
-                if (has_jeton) eligible_immediate = 1;
-                else if (count > 1) {
-                    if (open_ips && open_ips[0] && local_ip_tmp && strcmp(open_ips[0], local_ip_tmp)==0) eligible_immediate = 1;
-                }
+                eligible_immediate = has_jeton ||
+                    (local_ip_tmp && min_ip && cur_count > 1 && strcmp(min_ip, local_ip_tmp) == 0);
                 CDSM_GLOBALS_RDUNLOCK();
-                /* Nouvelle politique: ENVOI SYSTEMATIQUE d'un snapshot (vide si nécessaire) pour débloquer les entrants. */
-                for (int k=0;k<added_cnt;k++) {
-                    extern void cdsm_enqueue_pending_init(const char *ip);
-                    cdsm_enqueue_pending_init(added[k]);
+
+                for (int k = 0; k < needs_cnt; k++) {
+                    if (local_ip_tmp && strcmp(needs[k], local_ip_tmp) == 0) { free(needs[k]); continue; }
+                    snprintf(aux,sizeof(aux),"[scanlan.c] Pair à initialiser : %s\n", needs[k]);
+                    Log(LOG_INFO,aux);
+                    cdsm_enqueue_pending_init(needs[k]);
+                    free(needs[k]);
                 }
-                if (eligible_immediate) {
-                    /* Si nous avons déjà le jeton (ou IP minimale) flush immédiatement, même si SHM vide -> snapshot vide */
-                    cdsm_flush_pending_init();
-                }
-                if (added) free(added);
-            } else if (added) free(added);
+                if (eligible_immediate) cdsm_flush_pending_init();
+            }
+            free(needs);
+
             if (local_ip_tmp) free(local_ip_tmp);
             if (!shm_info->first_scan_done) {
                 pthread_mutex_lock(&shm_info->lock);

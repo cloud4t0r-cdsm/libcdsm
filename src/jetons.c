@@ -22,15 +22,13 @@ extern char *find_local_ip_in_network_cidr(const char *);
 
 // Variables globales
 extern int has_jeton;
-extern char **open_ips;
-extern int count;
 extern const char *cidr;
 extern const char *token;
 extern volatile int cdsm_global_stop;
 extern char *find_local_ip_in_network_cidr(const char *);
 static __thread char buff[4096]; /* buffer de Logging thread-local */
-/* Tables dynamiques alignées sur open_ips (reconstruites lors des scans) */
-int *cdsm_token_fail_counts = NULL; /* échecs consécutifs d'envoi du jeton */
+/* Les compteurs d'échec d'envoi du jeton sont portés par cdsm_peer_t.token_fail_count
+   (voir peers.c) : plus de tableau parallèle à open_ips à désynchroniser. */
 time_t cdsm_last_token_sent = 0;
 time_t cdsm_last_token_recv = 0;
 int cdsm_relection_in_progress = 0;
@@ -78,7 +76,7 @@ void cdsm_flush_pending_init() {
     /* Éligibilité: détenir le jeton et avoir au moins un pair. */
     CDSM_GLOBALS_RDLOCK();
     int local_has_jeton = has_jeton;
-    int local_count = count;
+    int local_count = cdsm_peer_count;
     CDSM_GLOBALS_RDUNLOCK();
     if (!local_has_jeton || local_count <= 1) return;
 
@@ -188,25 +186,13 @@ done_snapshot:
 
 
 
-static void cdsm_reset_fail_table() {
-    if (cdsm_token_fail_counts) { free(cdsm_token_fail_counts); cdsm_token_fail_counts = NULL; }
-    if (count > 0) {
-        cdsm_token_fail_counts = calloc((size_t)count, sizeof(int));
-    }
-}
-
-/* Appelé par update_ips après mise à jour open_ips (hook léger via symbole weak si besoin) */
-void cdsm_notify_iplist_updated() {
-    cdsm_reset_fail_table();
-}
-
 static int find_local_index() {
     /* Appelé sous CDSM_GLOBALS_RDLOCK ou WRLOCK */
-    if (!open_ips || count == 0) return -1;
+    if (cdsm_peer_count == 0) return -1;
     char *local = find_local_ip_in_network_cidr(cidr);
     if (!local) return -1;
-    for (int i=0;i<count;i++) {
-        if (strcmp(open_ips[i], local)==0) { free(local); return i; }
+    for (int i=0;i<cdsm_peer_count;i++) {
+        if (strcmp(cdsm_peers[i].ip, local)==0) { free(local); return i; }
     }
     free(local);
     return -1;
@@ -215,19 +201,19 @@ static int find_local_index() {
 // Fonction pour attendre la réception du jeton
 static int elect_initial_token_holder() {
     CDSM_GLOBALS_RDLOCK();
-    if (!open_ips || count <= 1) {
+    if (cdsm_peer_count <= 1) {
+        int n = cdsm_peer_count;
         CDSM_GLOBALS_RDUNLOCK();
         CDSM_GLOBALS_WRLOCK();
         has_jeton = 1;
         CDSM_GLOBALS_WRUNLOCK();
-        snprintf(buff,sizeof(buff),"[jeton.c] Aucun/unique noeud détecté (count=%d) -> possession immédiate du jeton\n", count);
+        snprintf(buff,sizeof(buff),"[jeton.c] Aucun/unique noeud détecté (count=%d) -> possession immédiate du jeton\n", n);
 	Log(LOG_INFO,buff);
         return 1;
     }
     char *local = find_local_ip_in_network_cidr(cidr);
     if (!local) { CDSM_GLOBALS_RDUNLOCK(); return 0; }
-    const char *min_ip = open_ips[0];
-    for (int i=1;i<count;i++) if (strcmp(open_ips[i], min_ip) < 0) min_ip = open_ips[i];
+    const char *min_ip = cdsm_peers[0].ip;   /* table triée par IP */
     int is_min = (strcmp(local, min_ip)==0);
     CDSM_GLOBALS_RDUNLOCK();
 
@@ -324,7 +310,7 @@ void wait_for_jeton() {
 // Fonction pour envoyer le jeton au prochain nœud de l'anneau
 void release_jeton() {
     CDSM_GLOBALS_RDLOCK();
-    if (!open_ips || count <= 1) {
+    if (cdsm_peer_count <= 1) {
         CDSM_GLOBALS_RDUNLOCK();
         CDSM_GLOBALS_WRLOCK();
         has_jeton = 1;
@@ -332,23 +318,22 @@ void release_jeton() {
         return;
     }
     int my_index = find_local_index();
-    int local_count = count;
     if (my_index < 0) {
         CDSM_GLOBALS_RDUNLOCK();
-	snprintf(buff,sizeof(buff), "[jeton.c] Impossible de déterminer l'index local\n"); 
+	snprintf(buff,sizeof(buff), "[jeton.c] Impossible de déterminer l'index local\n");
         Log(LOG_INFO,buff);
 	return;
     }
-    if (local_count == 1) {
+    /* Copie de la table sous rdlock : I/O réseau hors verrou. */
+    int local_count = cdsm_peer_count;
+    cdsm_peer_t *peers_copy = malloc((size_t)local_count * sizeof(cdsm_peer_t));
+    if (!peers_copy) {
         CDSM_GLOBALS_RDUNLOCK();
-        CDSM_GLOBALS_WRLOCK();
-        has_jeton = 1;
-        CDSM_GLOBALS_WRUNLOCK();
+        snprintf(buff,sizeof(buff),"[jeton.c] Allocation copie table pairs impossible\n");
+        Log(LOG_ERR,buff);
         return;
     }
-    /* Copier les IPs nécessaires sous rdlock */
-    char **ips_copy = malloc(local_count * sizeof(char*));
-    for (int i=0; i<local_count; i++) ips_copy[i] = strdup(open_ips[i]);
+    memcpy(peers_copy, cdsm_peers, (size_t)local_count * sizeof(cdsm_peer_t));
     CDSM_GLOBALS_RDUNLOCK();
 
     int attempts = 0;
@@ -367,12 +352,13 @@ void release_jeton() {
         struct sockaddr_in server_addr; memset(&server_addr,0,sizeof(server_addr));
         server_addr.sin_family = AF_INET;
         server_addr.sin_port = htons(port + 2);
-        if (inet_pton(AF_INET, ips_copy[next], &server_addr.sin_addr) != 1) { perror("inet_pton"); close(sockfd); attempts++; continue; }
+        const char *next_ip = peers_copy[next].ip;
+        if (inet_pton(AF_INET, next_ip, &server_addr.sin_addr) != 1) { perror("inet_pton"); close(sockfd); attempts++; continue; }
         struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0;
         setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         if (connect(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) == -1) {
-            if (cdsm_token_fail_counts && next < local_count) cdsm_token_fail_counts[next]++;
+            cdsm_peers_record_token_failure(next_ip);
             close(sockfd); attempts++; continue;
         }
         /* Protocole v2 : '1' || nonce[16] || HMAC-SHA256(token, nonce) tronqué sur 16 octets */
@@ -395,13 +381,13 @@ void release_jeton() {
             CDSM_GLOBALS_WRLOCK();
             has_jeton = 0;
             CDSM_GLOBALS_WRUNLOCK();
-            if (cdsm_token_fail_counts && next < local_count) cdsm_token_fail_counts[next] = 0;
+            cdsm_peers_record_token_success(next_ip);
             cdsm_last_token_sent = time(NULL);
             close(sockfd);
             goto cleanup_release;
         } else {
             perror("send");
-            if (cdsm_token_fail_counts && next < local_count) cdsm_token_fail_counts[next]++;
+            cdsm_peers_record_token_failure(next_ip);
             close(sockfd); attempts++; continue;
         }
     }
@@ -411,8 +397,7 @@ void release_jeton() {
     CDSM_GLOBALS_WRUNLOCK();
 
 cleanup_release:
-    for (int i=0; i<local_count; i++) free(ips_copy[i]);
-    free(ips_copy);
+    free(peers_copy);
 }
 
 /* Ré-élection simple: si plus de rotation depuis trop longtemps, IP minimale reprend le jeton */
@@ -431,18 +416,20 @@ void cdsm_maybe_trigger_reelection() {
         char *local = find_local_ip_in_network_cidr(cidr);
         CDSM_GLOBALS_RDLOCK();
         int should_elect = 0;
-        if (local && open_ips && count > 0) {
-            const char *min_ip = open_ips[0];
-            if (strcmp(local, min_ip)==0) should_elect = 1;
-        }
+        const char *min_ip = (cdsm_peer_count > 0) ? cdsm_peers[0].ip : NULL;
+        if (local && min_ip && strcmp(local, min_ip) == 0) should_elect = 1;
         CDSM_GLOBALS_RDUNLOCK();
 
         if (should_elect) {
+            /* Copier l'IP minimale : `local` est libéré plus bas, le pointeur
+               `min_ip` ne doit donc pas être lu après le unlock. */
+            char min_copy[16];
+            snprintf(min_copy, sizeof(min_copy), "%s", min_ip);
             cdsm_relection_in_progress = 1;
             CDSM_GLOBALS_WRLOCK();
             has_jeton = 1;
             CDSM_GLOBALS_WRUNLOCK();
-            snprintf(buff,sizeof(buff), "[jeton.c] Re-election: absence de rotation depuis %lds, IP minimale %s reprend le jeton\n", (long)(now - cdsm_last_token_recv), local);
+            snprintf(buff,sizeof(buff), "[jeton.c] Re-election: absence de rotation depuis %lds, IP minimale %s reprend le jeton\n", (long)(now - cdsm_last_token_recv), min_copy);
 	    Log(LOG_ERR,buff);
             cdsm_relection_in_progress = 0;
         }

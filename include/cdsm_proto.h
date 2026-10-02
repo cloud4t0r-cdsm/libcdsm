@@ -3,8 +3,19 @@
 #include <stdint.h>
 #include <stddef.h>
 
-#define CDSM_PROTO_MAGIC 0x4344534d  /* 'CDSM' */
-#define CDSM_PROTO_VERSION 1
+/* Version du protocole de transport (header de frame + handshake).
+ *
+ * 2 : ajout de l'identité d'instance (iid) au handshake de découverte.
+ *     Un noeud qui redémarre conserve son IP mais présente une nouvelle iid ;
+ *     sans elle, un redémarrage survenant entre deux scans réseau (downtime
+ *     < intervalle de scan) est invisible : le pair redémarré n'est jamais
+ *     ré-enfilé dans pending_init et reste bloqué dans cdsm_init() indéfiniment.
+ *     Deux noeuds de versions différentes se rejettent (repli planned et
+ *     documenté : monter tous les noeuds du cluster d'un coup). */
+#define CDSM_PROTO_VERSION 2
+
+/* 'CDSM' */
+#define CDSM_PROTO_MAGIC 0x4344534d
 
 /* Type de message futur (pour extension) */
 typedef enum {
@@ -20,6 +31,17 @@ typedef struct {
     uint32_t crc32;      /* CRC32 des données brutes */
 } cdsm_msg_header_t;
 #pragma pack(pop)
+
+/* --- Handshake de découverte (port+1) --------------------------------------
+ *
+ * client -> serveur : [u32 proto_version][16 nonce][16 iid_client]   (36 o)
+ * serveur -> client : [32 SHA256(nonce||token)][16 iid_serveur]      (48 o)
+ *
+ * Le client compare le hash reçu à sa propre dérivation : égalité =>
+ * même token => même cluster. Il retient en plus l'iid du pair, qui sert
+ * à détecter les redémarrages. */
+#define CDSM_HS_CLIENT_SEND_SIZE (4 + CDSM_NONCE_WIRE_SIZE + CDSM_IID_SIZE)
+#define CDSM_HS_SERVER_SEND_SIZE (32 + CDSM_IID_SIZE)
 
 /* Encode et envoie un bloc (header + payload) sur un socket connecté */
 int cdsm_send_block(int sockfd, const void *data, size_t len);

@@ -13,11 +13,13 @@
 /* Structure SHM */
 #include "cdsm_shm.h"
 #include "cdsm_crypto.h"
+#include "cdsm_peers.h"
 
 /* ================================================================
  * Verrou RW global pour les variables partagées entre threads :
- *   open_ips, count, has_jeton
+ *   cdsm_peers / cdsm_peer_count (voir peers.c), has_jeton
  * Règle : toute lecture → rdlock, toute écriture → wrlock.
+ * Préférer les accesseurs de cdsm_peers.h : ils prennent le verrou.
  * ================================================================ */
 extern pthread_rwlock_t cdsm_globals_rwlock;
 
@@ -74,8 +76,11 @@ extern int has_jeton;
 extern const char *token;
 extern const char *cidr;
 extern int port;
-extern int count;
-extern char **open_ips;
+
+/* Identité d'instance de CE processus (16 octets aléatoires, générés au
+   cdsm_init). Échangée lors du handshake : c'est ce qui permet à un pair de
+   détecter un redémarrage, même si son IP n'a jamais quitté la table. */
+extern unsigned char cdsm_local_iid[CDSM_IID_SIZE];
 
 /* Suivi des échecs d'envoi de jeton par IP */
 extern int *cdsm_token_fail_counts;
@@ -92,10 +97,9 @@ extern void* update_shm(void*);
 extern void* update_ips(void*);
 extern void* token_listener_thread(void*);
 
-/* Réaligne / libère la table ip_infos (définie dans refresh_dsm.c).
-   cdsm_reset_ip_infos à appeler sous CDSM_GLOBALS_WRLOCK. */
-void cdsm_reset_ip_infos(unsigned int n);
-void cdsm_free_ip_infos(void);
+/* Les compteurs d'échec (diffusion et passage du jeton) sont désormais portés
+   par cdsm_peer_t : un seul tableau structuré au lieu de trois tableaux
+   parallèles qui se désynchronisaient. Voir cdsm_peers.h. */
 
 /* Prototypes pour gestion file d'attente initialisation nouveaux noeuds */
 void cdsm_enqueue_pending_init(const char *ip);

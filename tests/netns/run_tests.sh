@@ -1,0 +1,372 @@
+#!/bin/bash
+# =============================================================================
+#  Harnais d'integration libcdsm sur netns
+# =============================================================================
+#  Deux noeuds libcdsm dans deux network namespaces distincts, relies par une
+#  paire veth, chacun avec un /dev/shm PRIVE (mount namespace + tmpfs).
+#
+#  Pourquoi le /dev/shm prive : les noms de segments POSIX sont globaux a la
+#  machine. Sans isolation, les deux noeuds partageraient le meme segment et la
+#  convergence serait observee par la memoire locale, pas par le reseau -> test
+#  sans valeur. Chaque noeud a donc son propre tmpfs sur /dev/shm.
+#
+#  Topologie (CIDR /30 : 10.99.0.0 -> 4 adresses, scan rapide et borne) :
+#
+#     netns A                          netns B
+#     va 10.99.0.1/30  <-- veth -->   10.99.0.2/30 vb
+#     /dev/shm prive A                /dev/shm prive B
+#
+#  Chaque netns ne contient que `lo` + sa veth, donc
+#  find_local_ip_in_network_cidr() est deterministe et le bug D-1 (aliases
+#  loopback pris pour des pairs) ne peut pas polluer le resultat.
+#
+#  Prerequis :root NON requis (user namespace), ip, unshare, nsenter.
+#  Usage     : ./run_tests.sh [scenario...]
+#              (sans argument = tous les scenarios)
+# =============================================================================
+set -u
+
+HERE="$(cd "$(dirname "$0")" && pwd)"
+LIBDIR="${CDSM_LAB_LIBDIR:-$(cd "$HERE/../../build/src/.libs" 2>/dev/null && pwd)}"
+WORK="${CDSM_LAB_DIR:-/tmp/cdsm-netns-lab.$$}"
+CIDR="10.99.0.0/30"
+PORT="${CDSM_LAB_PORT:-9700}"
+TOKEN="${CDSM_LAB_TOKEN:-CDSMTOKEN42}"
+NODE_BIN="${CDSM_LAB_BIN:-$WORK/cdsm_lab}"
+SCAN_MS="${CDSM_LAB_SETTLE_MS:-1500}"   # marge apres un evenement
+
+PASS=0; FAIL=0; FAILED_NAMES=""
+
+# --- re-execution dans un user namespace -------------------------------------
+if [ "${CDSM_LAB_IN_NS:-0}" != "1" ]; then
+    exec unshare -Ur env CDSM_LAB_IN_NS=1 CDSM_LAB_LIBDIR="$LIBDIR" \
+        CDSM_LAB_DIR="$WORK" CDSM_LAB_BIN="$NODE_BIN" \
+        CDSM_LAB_PORT="$PORT" CDSM_LAB_TOKEN="$TOKEN" \
+        CDSM_LAB_KEEP="${CDSM_LAB_KEEP:-0}" \
+        CDSM_LAB_SETTLE_MS="$SCAN_MS" "$0" "$@"
+fi
+
+# --- helpers -----------------------------------------------------------------
+say()  { printf '\n\033[1m== %s\033[0m\n' "$*"; }
+info() { printf '   %s\n' "$*"; }
+ok()   { PASS=$((PASS+1)); printf '   \033[32mPASS\033[0m %s\n' "$*"; }
+ko()   { FAIL=$((FAIL+1)); FAILED_NAMES="$FAILED_NAMES\n     - $*"; printf '   \033[31mFAIL\033[0m %s\n' "$*"; }
+
+a() { nsenter --net="/proc/$APID/ns/net" -- "$@"; }
+b() { nsenter --net="/proc/$BPID/ns/net" -- "$@"; }
+
+wait_for() {  # fichier motif timeout_s  -> 0 si trouve
+    local f=$1 pat=$2 t=$3 i=0
+    while [ "$i" -lt $((t*5)) ]; do
+        [ -f "$f" ] && grep -qE "$pat" "$f" && return 0
+        sleep 0.2; i=$((i+1))
+    done
+    return 1
+}
+
+count_in() { grep -cE "$2" "$1" 2>/dev/null || echo 0; }
+
+# --- topologie ---------------------------------------------------------------
+topo_up() {
+    unshare -n sleep 1200 & APID=$!
+    unshare -n sleep 1200 & BPID=$!
+    sleep 0.4
+    a ip link add va type veth peer name vb >/dev/null 2>&1 || return 1
+    a ip link set va up; a ip link set lo up
+    a ip addr add 10.99.0.1/30 dev va >/dev/null 2>&1
+    a ip link set vb netns "$BPID" >/dev/null 2>&1 || return 1
+    b ip link set vb up; b ip link set lo up
+    b ip addr add 10.99.0.2/30 dev vb >/dev/null 2>&1
+    # connectivite
+    a timeout 3 ping -c2 -W1 10.99.0.2 >/dev/null 2>&1 || return 1
+    return 0
+}
+
+topo_down() {
+    [ -n "${APID:-}" ] && kill -9 "$APID" 2>/dev/null
+    [ -n "${BPID:-}" ] && kill -9 "$BPID" 2>/dev/null
+    APID=""; BPID=""
+}
+
+cleanup() {
+    topo_down
+    node_kill A KILL; node_kill B KILL
+    [ "${CDSM_LAB_KEEP:-0}" = "1" ] && printf '\n   (workdir conserve : %s)\n' "$WORK"
+    [ "${CDSM_LAB_KEEP:-0}" != "1" ] && rm -rf "$WORK"
+    return 0
+}
+trap cleanup EXIT INT TERM
+
+# --- lancement d'un noeud ---------------------------------------------------
+node_start() {   # node_start <A|B> <args agent...>
+    local lbl=$1; shift
+    local anchor dir fifo fd
+    case $lbl in
+        A) anchor=$APID; dir="$WORK/A"; fd=3 ;;
+        B) anchor=$BPID; dir="$WORK/B"; fd=4 ;;
+    esac
+    mkdir -p "$dir"
+    fifo="$dir/cmd"
+    rm -f "$fifo"; mkfifo "$fifo"
+    # On conserve le descripteur d'ecriture : le processus relancant un noeud
+    # (S3/S4) doit reutiliser le meme fd, sinon l'ancien reste ouvert sur le
+    # FIFO detruit et l'agent est tue par SIGPIPE a sa premiere lecture.
+    eval "exec $fd<>&-"
+
+    nsenter --net="/proc/$anchor/ns/net" -- \
+        unshare -m --propagation private -- \
+        sh -c 'mount -t tmpfs -o size=64m tmpfs /dev/shm && cd "$1" && shift && exec "$@"' \
+        _ "$dir" "$NODE_BIN" "$@" \
+        <"$fifo" >"$dir/node.log" 2>&1 &
+    eval "NODE_PID_$lbl=\$!"
+    disown $! 2>/dev/null || true   # les noeuds doivent survivre a la fin du harnais
+
+    # Rouvrir le fd d'ecriture SEULEMENT apres le lancement, pour ne pas
+    # bloque sur l'ouverture du FIFO (le lecteur ouvre deja en lecture).
+    eval "exec $fd<>\"\$fifo\""
+}
+
+node_send() {  # node_send <A|B> <commande>
+    local lbl=$1; shift
+    case $lbl in A) echo "$*" >&3 ;; B) echo "$*" >&4 ;; esac
+}
+
+node_kill() {   # node_kill <A|B> [signal]
+    local lbl=$1 sig=${2:-TERM} pid
+    case $lbl in A) pid=$NODE_PID_A ;; B) pid=$NODE_PID_B ;; esac
+    [ -n "${pid:-}" ] || return 0
+    kill -"$sig" "$pid" 2>/dev/null
+    disown "$pid" 2>/dev/null || true   # eviter la notification de fin de job de bash
+    wait  "$pid" 2>/dev/null || true
+    return 0
+}
+
+node_alive() {
+    local lbl=$1
+    case $lbl in A) kill -0 "$NODE_PID_A" 2>/dev/null ;;
+               B) kill -0 "$NODE_PID_B" 2>/dev/null ;; esac
+}
+
+nlog() { cat "$1/node.log" 2>/dev/null; }
+dump_node() {
+    local lbl=$1 dir
+    case $lbl in A) dir="$WORK/A" ;; B) dir="$WORK/B" ;; esac
+    say "diagnostic $lbl"
+    info "--- node.log ---"; sed 's/^/   /' "$dir/node.log" 2>/dev/null | tail -30
+    info "--- logs libcdsm ---"
+    for f in "$dir"/libcdsmlog_*.log; do [ -f "$f" ] && sed 's/^/   /' "$f" | tail -25; done
+    for f in "$dir"/libcdsmlog_*.err; do [ -f "$f" ] && sed 's/^/   /' "$f" | tail -15; done
+}
+
+# dernier mot/image vus par un noeud
+last_word() {  # last_word <A|B> -> 0x.... ou "-"
+    local dir; case $1 in A) dir="$WORK/A" ;; B) dir="$WORK/B" ;; esac
+    grep -oE 'word=0x[0-9A-Fa-f]+' "$dir/node.log" 2>/dev/null | tail -1
+}
+
+# =============================================================================
+#  S1 : convergence de base par le reseau
+# =============================================================================
+sc_basic() {
+    say "S1 - convergence de base (2 noeuds, reseaux distincts)"
+    if ! topo_up; then ko "S1 topologie (creation netns/veth)"; return; fi
+    ok "topologie etablie (10.99.0.1 <-> 10.99.0.2)"
+
+    node_start A "$CIDR" "$PORT" A "$TOKEN"
+    sleep 1
+    node_start B "$CIDR" "$PORT" B "$TOKEN"
+
+    wait_for "$WORK/A/node.log" 'ready' 30 || { ko "S1 A n'a pas demarre"; dump_node A; return; }
+    wait_for "$WORK/B/node.log" 'ready' 30 || { ko "S1 B n'a pas demarre"; dump_node B; return; }
+    ok "les deux noeuds ont initialise (cdsm_init rendu)"
+
+    # --- S2 empile : aucun hote fantome ne doit apparaitre -----------------
+    # Le scan initial est une course de demarrage : A demarre 1 s avant B et peut
+    # legitimement ne voir que lui-meme au premier scan. Ce qui compte pour D-1
+    # est l'absence d'IP fantomes (style alias 127.x) dans les logs.
+    say "S2 - purete de la topologie (controle de D-1 : alias loopback)"
+    sleep 4
+    # Toute IP citee dans les logs doit appartenir au CIDR /30 (10.99.0.x)
+    local phantom
+    phantom=$(cat "$WORK"/*/libcdsmlog_*.log "$WORK"/*/libcdsmlog_*.err 2>/dev/null \
+              | grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' \
+              | sort -u | grep -vE '^10\.99\.0\.[0-3]$' || true)
+    if [ -z "$phantom" ]; then
+        ok "aucune IP hors CIDR dans les logs (pas d'alias 127.x fantome)"
+    else
+        ko "IP hors CIDR detectees (aliases fantomes) : $(echo "$phantom" | tr '\n' ' ')"
+    fi
+    info "IP rencontrees : $(cat "$WORK"/*/libcdsmlog_*.log 2>/dev/null \
+          | grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' | sort -u | tr '\n' ' ')"
+
+    # --- convergence : B ecrit, A doit voir ---------------------------------
+    node_send B "w 1111 alice"
+    wait_for "$WORK/A/node.log" 'word=0x00001111' 25 \
+        && ok "A a recu la valeur ecrite par B (convergence reseau reelle)" \
+        || { ko "A n'a pas recu la valeur de B"; dump_node A; dump_node B; }
+}
+
+# =============================================================================
+#  S3 : redemarrage rapide (< intervalle de scan) -> le trou
+# =============================================================================
+sc_fast_restart() {
+    say "S3 - arret brutal + redemarrage IMMEDIAT (< intervalle de scan ~10 s)"
+    if [ ! -d "$WORK/A" ]; then ko "S3 depend de S1 (topologie absente)"; return; fi
+
+    # etat de reference produit par A
+    node_send A "w aaaa A-avant-crash"
+    wait_for "$WORK/A/node.log" 'word=0x0000AAAA' 10 || true
+    node_send A "r"
+    sleep 1
+    local ref_epoch
+    ref_epoch=$(grep -oE 'epoch=[0-9]+' "$WORK/A/node.log" | tail -1 | cut -d= -f2)
+    info "etat de reference produit par A : word=0x0000AAAA epoch=${ref_epoch:-?}"
+    node_send B "r"; sleep 1
+    if grep -qE 'word=0x0000AAAA' "$WORK/B/node.log"; then
+        ok "B confirme l'etat de A avant le crash"
+    else
+        info "B n'a pas (encore) l'etat de A - on le note et on continue"
+    fi
+
+    say "S3.1 - kill -9 de B puis relance immediat (< intervalle de scan ~10 s)"
+    node_kill B KILL
+    sleep 0.3
+    node_start B "$CIDR" "$PORT" B "$TOKEN"     # relance < 1 s apres le crash
+    disown 2>/dev/null || true   # le job est volontairement laisse vivant : B doit bloquer
+
+    # B ne doit RIEN ecrire : il doit recevoir l'etat de A.
+    local t0=$SECONDS ready=""
+    while [ $((SECONDS-t0)) -lt 30 ]; do
+        if grep -q 'LAB B ready' "$WORK/B/node.log" 2>/dev/null; then ready=1; break; fi
+        sleep 0.3
+    done
+
+    if [ -z "$ready" ]; then
+        # Avant le correctif iid, B restait bloque ici indefiniment : aucun
+        # scan n'avait vu son absence, donc il n'etait jamais re-enfile dans
+        # pending_init et aucun snapshot ne lui etait pousse.
+        # CDSM_INIT_TIMEOUT_MS borne desormais ce blocage (filet D-9).
+        if grep -q 'TIMEOUT d' "$WORK/B/libcdsmlog_$TOKEN.log" 2>/dev/null; then
+            ko "B a fini par TIMEOUT (30 s) -> le timeout a rattrape le defaut, pas la detection"
+            dump_node B
+        else
+            ko "B n'a jamais rendu la main -> bloque sans filet"
+            dump_node B
+        fi
+        return
+    fi
+    ok "B a rendu la main (cdsm_init termine)"
+
+    # Le mecanisme correctif : A doit avoir vu une iid differente et re-enfile B.
+    # Motif volontairement sans accent : le fichier de log est ecrit par la lib
+    # et l'encodage du caractere accentue n'est pas garanti par le locale.
+    # Chemin absolu : le CWD du harnais n'est pas $WORK.
+    if grep -q 'initialiser : 10' "$WORK/A/libcdsmlog_$TOKEN.log" 2>/dev/null; then
+        ok "A a detecte le redemarrage de B par changement d'iid (re-enfilement meme sans scan intermediaire)"
+    else
+        ko "A n'a pas re-enfile B : la detection par iid ne semble pas avoir joue"
+    fi
+
+    node_send B "r"; sleep 2
+    if grep -qE 'word=0x0000AAAA' "$WORK/B/node.log"; then
+        ok "B a bien recu l'etat de A (word=0x0000AAAA) - trou NON confirme"
+    else
+        ko "B n'a PAS recu l'etat de A -> etat non resynchronise (trou confirme)"
+        info "B a ete relance sans qu'aucun scan ne l'ait vu disparaitre,"
+        info "donc il n'est jamais re-enfile dans pending_init."
+        dump_node B
+    fi
+}
+
+# =============================================================================
+#  S4 : controle - arret brutal puis attente d'un scan avant relance
+# =============================================================================
+sc_slow_restart() {
+    say "S4 - CONTROLE : kill -9 puis attente de 2 scans (> 20 s) avant relance"
+    if [ ! -d "$WORK/A" ]; then ko "S4 depend de S1"; return; fi
+
+    node_send A "w bbbb A-avant-crash-2"
+    wait_for "$WORK/A/node.log" 'word=0x0000BBBB' 10 || true
+    node_send A "r"; sleep 1
+    info "A produit word=0x0000BBBB"
+
+    node_kill B KILL
+    info "B tue (kill -9) - on attend 22 s pour qu'un scan le retire de open_ips"
+    sleep 22
+
+    node_start B "$CIDR" "$PORT" B "$TOKEN"
+    local t0=$SECONDS ready=""
+    while [ $((SECONDS-t0)) -lt 30 ]; do
+        if grep -q 'LAB B ready' "$WORK/B/node.log" 2>/dev/null; then ready=1; break; fi
+        sleep 0.3
+    done
+    if [ -z "$ready" ]; then
+        ko "S4 : B bloque lui aussi apres un scan -> le trou est plus profond"
+        dump_node B; return
+    fi
+    ok "B a rendu la main"
+
+    sleep 3; node_send B "r"; sleep 2
+    if grep -qE 'word=0x0000BBBB' "$WORK/B/node.log"; then
+        ok "B a bien recu l'etat de A -> le scan intermediaire est bien le facteur declenchant"
+    else
+        ko "S4 : B n'a toujours pas recu l'etat de A"
+        dump_node B
+    fi
+}
+
+# =============================================================================
+sc_cleanup_shutdown() {
+    say "S5 - arret propre des deux noeuds (cdsm_cleanup)"
+    node_send A "q"; node_send B "q"
+    sleep 3
+    if node_alive A && node_alive B; then
+        ko "les noeuds ne se sont pas arretes proprement"
+    else
+        ok "arret propre (semaphore nommage + segment liberes par chaque noeud)"
+    fi
+    info "note : /dev/shm est prive par noeud ici, donc l'effet croise de D-6"
+    info "       (shm_unlink par un pair local) n'est pas exercible dans ce harnais."
+    info "       Ce qui l'est en revanche : les noms portent desormais le port"
+    info "       (cdsm_shm_<token>_<port>), donc deux clusters de meme token"
+    info "       ne se recouvrent plus."
+}
+
+# =============================================================================
+main() {
+    mkdir -p "$WORK" || exit 1
+    say "preparation"
+    info "workdir  : $WORK"
+    info "libdir   : $LIBDIR"
+    info "node_bin : $NODE_BIN"
+    info "cidr/port: $CIDR / $PORT   token: $TOKEN"
+
+    if [ ! -x "$NODE_BIN" ]; then
+        info "compilation de l'agent de test..."
+        gcc -O1 -g -Wall -Wextra -o "$NODE_BIN" "$HERE/cdsm_lab.c" \
+            -I"$HERE/../../include" -L"$LIBDIR" -lcdsm -lpthread \
+            -Wl,-rpath,"$LIBDIR" || { ko "compilation de l'agent"; exit 1; }
+    fi
+
+    local want=("$@")
+    [ ${#want[@]} -eq 0 ] && want=(S1 S2 S3 S4 S5)
+
+    for s in "${want[@]}"; do
+        case $s in
+            S1) sc_basic ;;
+            S2) : ;;                       # empile dans S1
+            S3) sc_fast_restart ;;
+            S4) sc_slow_restart ;;
+            S5) sc_cleanup_shutdown ;;
+            *) info "scenario inconnu : $s" ;;
+        esac
+    done
+
+    say "bilan"
+    info "PASS : $PASS"
+    info "FAIL : $FAIL"
+    [ "$FAIL" -gt 0 ] && info "echecs :$FAILED_NAMES"
+    [ "$FAIL" -eq 0 ]
+}
+
+main "$@"

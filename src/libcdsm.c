@@ -28,9 +28,14 @@ int has_jeton = 0;
 const char *token = NULL;
 const char *cidr = NULL;
 int port = 0;
-int count = 0;
-char **open_ips = NULL;
 cdsm_shm_info_t* cdsm_current_instance = NULL;
+
+/* Identité d'instance de ce processus : 16 octets aléatoires, régénérés à
+   chaque cdsm_init(). Échangés lors du handshake, ils permettent à un pair de
+   détecter un redémarrage (même IP, nouvelle instance) même si aucun scan
+   réseau n'a observé l'absence du pair — cas d'un downtime plus court que
+   l'intervalle de scan. */
+unsigned char cdsm_local_iid[CDSM_IID_SIZE];
 
 /* Verrou RW global — initialisé dans cdsm_init(), détruit dans cdsm_cleanup() */
 pthread_rwlock_t cdsm_globals_rwlock = PTHREAD_RWLOCK_INITIALIZER;
@@ -51,14 +56,6 @@ uint64_t cdsm_get_epoch(void) {
 const char *cdsm_version(void) {
     return CDSM_VERSION_STRING;
 }
-
-/* Comparateur lexicographique d'IPs (chaînes) pour qsort */
-static int cmp_ip_ptr(const void *a, const void *b) {
-    const char *const *ia = (const char *const *)a;
-    const char *const *ib = (const char *const *)b;
-    return strcmp(*ia, *ib);
-}
-
 
 void cdsm_cleanup(cdsm_shm_info_t*);
 cdsm_shm_info_t* cdsm_init(const char *, const char *, int, size_t ); 
@@ -119,16 +116,18 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
        mais on le réinitialise proprement au cas où cdsm_cleanup aurait été appelé avant) */
     pthread_rwlock_init(&cdsm_globals_rwlock, NULL);
 
+    /* Identité d'instance : régénérée à chaque init pour que deux processus
+       ne puissent jamais être confondus (détection de redémarrage). */
+    if (cdsm_generate_nonce(cdsm_local_iid) != 0) {
+        Log(LOG_ERR, "[libcdsm.c][cdsm_init] Generation de l'identite d'instance impossible — initialisation refusee.");
+        return NULL;
+    }
+
     CDSM_GLOBALS_WRLOCK();
     token=cl_token;
     cidr=cl_network;
     port=cl_port;
-    count=0;
     has_jeton=0;
-    if (open_ips) { /* nettoyage si réutilisation */
-        /* count est déjà 0 ici, pas de free nécessaire */
-    }
-    open_ips=NULL;
     CDSM_GLOBALS_WRUNLOCK();
 
     /* Validation du token : non vide et <= CDSM_TOKEN_MAXLEN caractères.
@@ -156,8 +155,11 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
-    snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s",token);
-    snprintf(sem_name,sizeof(sem_name),"/cdsm_sem_%s",token);
+    /* Nomsderivés du couple (token, port) : c'est l'identité d'un cluster.
+       Le port les distingue, donc deux clusters de même token mais de ports
+       différents ne se recouvrent plus sur la même machine. */
+    snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s_%d",token,cl_port);
+    snprintf(sem_name,sizeof(sem_name),"/cdsm_sem_%s_%d",token,cl_port);
 
     cdsm_shm_info_t* shm_info = malloc(sizeof(cdsm_shm_info_t));
     if (!shm_info) {
@@ -246,30 +248,32 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     /* (comparateur ip déjà défini dans scanlan.c pour qsort; ici on suppose tri déjà cohérent) */
 
     /* Scan initial synchronisé (accélère la prise de décision d'initialisation).
-       On exécute une passe de scan ici pour peupler immédiatement open_ips / count
-       sans attendre le premier cycle du thread périodique. */
-    extern char** generate_ips(const char *net_cidr, int port, int* out_count);
+       On exécute une passe de scan ici pour peupler immédiatement la table
+       des pairs sans attendre le premier cycle du thread périodique. */
+    extern cdsm_peer_t *generate_peers(const char *net_cidr, int port, int* out_count);
     if (cidr && port > 0) {
         int initial_count = 0;
-        char **initial_ips = generate_ips(cidr, port, &initial_count);
-        if (initial_ips) {
+        cdsm_peer_t *initial_peers = generate_peers(cidr, port, &initial_count);
+        if (initial_peers) {
+            int needs_cnt = 0, any_added = 0;
+            char **needs = NULL;
             CDSM_GLOBALS_WRLOCK();
-            /* Remplacer proprement open_ips existant */
-            if (open_ips) {
-                for (int i=0;i<count;i++) free(open_ips[i]);
-                free(open_ips);
-            }
-            open_ips = initial_ips;
-            count = initial_count;
-            if (count > 1) qsort(open_ips, count, sizeof(char*), cmp_ip_ptr);
+            needs = cdsm_peers_replace_locked(initial_peers, initial_count,
+                                              &needs_cnt, &any_added);
+            int n = cdsm_peer_count;
             CDSM_GLOBALS_WRUNLOCK();
+            /* La table est désormais la propriétaire de initial_peers.
+               `needs` ne contient que des IPrees (table vide au 1er init). */
+            for (int i = 0; i < needs_cnt; i++) free(needs[i]);
+            free(needs);
+
             pthread_mutex_lock(&shm_info->lock);
             if (!shm_info->first_scan_done) shm_info->first_scan_done = 1;
             pthread_mutex_unlock(&shm_info->lock);
-            snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Scan initial effectué (%d hôtes détectés).\n", count);
+            snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Scan initial effectué (%d hôtes détectés).\n", n);
 	    Log(LOG_INFO,buff);
         } else {
-            snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Scan initial impossible (generate_ips a retourné NULL).\n");
+            snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Scan initial impossible (generate_peers a retourné NULL).\n");
 	    Log(LOG_INFO,buff);
         }
     }
@@ -282,6 +286,18 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
        été initialisée par un snapshot reçu, on attend. */
     extern char *find_local_ip_in_network_cidr(const char *);
     unsigned int spin_ms = 0;
+    /* Filet de sécurité : sans lui, un noeud dont cluster ne le repousse
+       jamais de snapshot (pair mort sans scan intermédiaire, perte de jeton,
+       partition réseau) resterait bloqué ICI pour toujours, en silence, avec
+       une SHM vide et un pointeur valide. Timeout configurable. */
+    const char *tv_env = getenv("CDSM_INIT_TIMEOUT_MS");
+    unsigned long init_timeout_ms = 30000UL;   /* défaut 30 s */
+    if (tv_env && *tv_env) {
+        char *end = NULL;
+        long v = strtol(tv_env, &end, 10);
+        if (end != tv_env && v > 0 && v <= 3600000L) init_timeout_ms = (unsigned long)v;
+    }
+
     while (1) {
         int initialized, first_scan_local;
         pthread_mutex_lock(&shm_info->lock);
@@ -291,8 +307,19 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         if (initialized) break;
         if (cdsm_global_stop) break;
 
+        if (spin_ms >= init_timeout_ms) {
+            snprintf(buff,sizeof(buff),
+                     "[libcdsm.c][cdsm_init] TIMEOUT d'initialisation (%lu ms, CDSM_INIT_TIMEOUT_MS) — "
+                     "aucun snapshot recu du cluster. Etat local potentiellement non initialise.\n",
+                     init_timeout_ms);
+            Log(LOG_ERR,buff);
+            /* On rend la main pour que l'appelant puisse constater l'échec
+               au lieu de rester bloqué indéfiniment. */
+            break;
+        }
+
         CDSM_GLOBALS_RDLOCK();
-        int local_count = count;
+        int local_count = cdsm_peer_count;
         CDSM_GLOBALS_RDUNLOCK();
 
         if (local_count <= 1 && first_scan_local) break;
@@ -300,10 +327,9 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         char *local = find_local_ip_in_network_cidr(cidr);
         int is_min = 0;
         CDSM_GLOBALS_RDLOCK();
-        if (local && open_ips && count > 0) {
-            const char *min_ip = open_ips[0];
-            for (int i=1;i<count;i++) if (strcmp(open_ips[i], min_ip) < 0) min_ip = open_ips[i];
-            if (min_ip && strcmp(local, min_ip)==0) is_min = 1;
+        if (local && cdsm_peer_count > 0) {
+            const char *min_ip = cdsm_peers[0].ip;   /* table triée par IP */
+            if (min_ip && strcmp(local, min_ip) == 0) is_min = 1;
         }
         CDSM_GLOBALS_RDUNLOCK();
         if (local) free(local);
@@ -331,8 +357,12 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
 void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     char shm_name[BUFLEN1];
     char sem_name[BUFLEN1];
-    snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s",token);
-    snprintf(sem_name,sizeof(sem_name),"/cdsm_sem_%s",token);
+    /* Les noms portent le token ET le port : l'identité d'un cluster est le
+       couple (token, port) (cf. README). Sans le port, deux clusters distincts
+       partageant le même token s'écrasent mutuellement (le memset de cdsm_init
+       effacerait l'état de l'autre processus local). */
+    snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s_%d",token,port);
+    snprintf(sem_name,sizeof(sem_name),"/cdsm_sem_%s_%d",token,port);
 
     if (shm_info) {
     cdsm_global_stop = 1;
@@ -353,7 +383,7 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     pthread_join(shm_info->handshake_thread, NULL); // Attendre fin listener handshake
 
         // Nettoyage des ressources
-        cdsm_free_ip_infos();
+        cdsm_peers_free();
     sem_close(shm_info->shm_sem);
     pthread_mutex_destroy(&shm_info->lock);
         sem_unlink(sem_name);
@@ -365,14 +395,6 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
         }
         free(shm_info); // Libérer le tableau des ips du cluster
         }
-    if (open_ips){
-       CDSM_GLOBALS_WRLOCK();
-       for (int i = 0; i < count; ++i) free(open_ips[i]);
-       free(open_ips);
-       open_ips = NULL;
-       count = 0;
-       CDSM_GLOBALS_WRUNLOCK();
-       }
     pthread_rwlock_destroy(&cdsm_globals_rwlock);
 }
 
