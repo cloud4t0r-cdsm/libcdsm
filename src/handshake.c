@@ -37,13 +37,18 @@ static int read_exact(int fd, void *buf, size_t len) {
     return 0;
 }
 
+/* Écriture complète sur socket.
+   MSG_NOSIGNAL : le client du handshake peut se déconnecter entre notre accept()
+   et cette écriture (scan interrompu, pair arrêté). write() brut le tuerait par
+   SIGPIPE et donc tuerait le nœud entier. */
 static int write_exact(int fd, const void *buf, size_t len) {
     const unsigned char *p = (const unsigned char *)buf;
     size_t sent = 0;
     while (sent < len) {
-        ssize_t w = write(fd, p + sent, len - sent);
+        ssize_t w = send(fd, p + sent, len - sent, MSG_NOSIGNAL);
         if (w <= 0) {
             if (w < 0 && errno == EINTR) continue;
+            if (w < 0 && (errno == EPIPE || errno == ECONNRESET)) errno = EPIPE;
             return -1;
         }
         sent += (size_t)w;

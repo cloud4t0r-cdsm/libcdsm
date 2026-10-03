@@ -316,6 +316,55 @@ sc_slow_restart() {
 }
 
 # =============================================================================
+sc_torn_read() {
+    say "S6 - lecture dechiree de la SHM pendant le broadcast (cible D-3)"
+    if [ ! -d "$WORK/A" ]; then ko "S6 depend de S1 (topologie absente)"; return; fi
+
+    # D-3 : broadcast_shm_to_cluster compressait directement shm_ptr, sans
+    # sem_wait. L'application ecrit pendant que zlib lit => image dechiree
+    # (mi-ancienne, mi-nouvelle) envoyee aux pairs.
+    # L'agent ecrit pattern[8] avec 8 fois la meme valeur : un pair qui recoit
+    # un pattern heterogene a observe une dechirure.
+    info "A va ecrire en salve pendant que B observe (pattern[8] homogeneous attendu)"
+    node_send B "s 30000"        # B dort mais continue d'observer
+    sleep 2
+    # Ecriture quasi continue : 2000 ecritures, motif ecrit octet par octet
+    # (300 us d'ecart => 2.4 ms par ecriture) avec 5 ms de respiration entre
+    # deux ecritures. Le motif est donc en cours de reecriture une bonne
+    # partie du temps : une lecture non verrouillee a ~30 % de chances de le
+    # voir melange. Mesure de reference : torn_bench => 85-89 % de lectures
+    # non verrouillees dechirees quand l'ecriture est continue.
+    node_send A "burst 2000 5 300 rapid"
+    sleep 29
+
+    node_send A "r"
+    node_send B "r"
+    sleep 2
+
+    # grep -c sort 0 ET retourne 1 : ne pas ajouter '|| echo 0' (sinon "0\n0").
+    local torn_b torn_a rx_b
+    torn_b=$(grep -c 'LAB B torn ' "$WORK/B/node.log" 2>/dev/null; true)
+    torn_a=$(grep -c 'LAB A torn ' "$WORK/A/node.log" 2>/dev/null; true)
+    rx_b=$(grep -c 'LAB B rx ' "$WORK/B/node.log" 2>/dev/null; true)
+    info "lectures dechirees detectees : A=$torn_a  B=$torn_b"
+    info "receptions B : $rx_b"
+
+    if [ "${torn_b:-0}" -eq 0 ] && [ "${torn_a:-0}" -eq 0 ]; then
+        ok "aucune lecture dechiree observee (pattern toujours homogeneous)"
+    else
+        ko "lecture dechiree detectee : A=$torn_a B=$torn_b"
+        dump_node B
+    fi
+
+    # Contre-preuve : la salve a bien ete diffusee (sinon le test ne prouve rien).
+    if [ "${rx_b:-0}" -gt 0 ]; then
+        ok "B a bien recu les mutations de A pendant la salve"
+    else
+        ko "B n'a recu aucune mutation : la salve n'a pas ete diffusee, test non concluant"
+        dump_node B
+    fi
+}
+
 sc_cleanup_shutdown() {
     say "S5 - arret propre des deux noeuds (cdsm_cleanup)"
     node_send A "q"; node_send B "q"
@@ -349,7 +398,10 @@ main() {
     fi
 
     local want=("$@")
-    [ ${#want[@]} -eq 0 ] && want=(S1 S2 S3 S4 S5)
+    # S5 arrete les deux noeuds : il doit rester DERNIER, sinon les scenarios
+    # suivants tourneraient avec des processus morts et leurs assertions
+    # seraient vacuously vraies.
+    [ ${#want[@]} -eq 0 ] && want=(S1 S2 S3 S4 S6 S5)
 
     for s in "${want[@]}"; do
         case $s in
@@ -358,6 +410,7 @@ main() {
             S3) sc_fast_restart ;;
             S4) sc_slow_restart ;;
             S5) sc_cleanup_shutdown ;;
+            S6) sc_torn_read ;;
             *) info "scenario inconnu : $s" ;;
         esac
     done

@@ -8,11 +8,26 @@
 #include <zlib.h>
 #include "cdsm_proto.h"
 
+/* Le type de message est verifie a la reception : un header de type inconnu
+   doit etre rejete explicitement plutot que traite comme un bloc SHM. */
+static int msg_type_known(uint16_t type) {
+    return type == (uint16_t)CDSM_MSG_SHM_BLOCK;
+}
+
 static int send_all(int fd, const void *buf, size_t len) {
-    const unsigned char *p = buf; ssize_t w; size_t off=0; 
+    const unsigned char *p = buf; ssize_t w; size_t off=0;
     while (off < len) {
-        w = send(fd, p+off, len-off, 0);
-        if (w < 0) { if (errno==EINTR) continue; return -1; }
+        /* MSG_NOSIGNAL : sans lui, l'écriture sur un socket dont le pair a
+           fermé la connexion tue le processus par SIGPIPE. C'est un comportement
+           normal en cluster distribué (le pair peut s'arrêter entre notre
+           connexion et notre envoi), pas une erreur fatale : on veut un -1
+           propre, pas un signal. release_jeton() utilisait deja MSG_NOSIGNAL. */
+        w = send(fd, p+off, len-off, MSG_NOSIGNAL);
+        if (w < 0) {
+            if (errno==EINTR) continue;
+            if (errno==EPIPE || errno==ECONNRESET) { errno = EPIPE; }
+            return -1;
+        }
         if (w == 0) return -1;
         off += (size_t)w;
     }
@@ -48,6 +63,7 @@ ssize_t cdsm_recv_block(int sockfd, void **out_data) {
     if (recv_all(sockfd, &hdr, sizeof(hdr)) < 0) return -1;
     if (ntohl(hdr.magic) != CDSM_PROTO_MAGIC) { errno = EPROTO; return -1; }
     if (ntohs(hdr.version) != CDSM_PROTO_VERSION) { errno = EPROTO; return -1; }
+    if (!msg_type_known(ntohs(hdr.type))) { errno = EPROTO; return -1; }
     uint32_t payload_len = ntohl(hdr.payload_len);
     if (payload_len == 0 || payload_len > (64*1024*1024)) { errno = EINVAL; return -1; }
     void *buf = malloc(payload_len);

@@ -35,3 +35,8 @@ autotools/
 autom4te.cache/
 
 
+
+# Binaires des tests
+tests/unit/test_protocol
+tests/unit/torn_bench
+tests/netns/cdsm_lab

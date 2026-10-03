@@ -222,7 +222,10 @@ static int probe_ip(const char *ip, int port, int timeout_ms,
 
     size_t sent = 0;
     while (sent < sizeof(req)) {
-        ssize_t w = write(sock, req + sent, sizeof(req) - sent);
+        /* MSG_NOSIGNAL : la cible peut fermer entre notre connect() et cette
+           écriture (elle est morte, ou son listener a été arrêté). write() brut
+           tuerait le thread de scan — et donc le nœud — par SIGPIPE. */
+        ssize_t w = send(sock, req + sent, sizeof(req) - sent, MSG_NOSIGNAL);
         if (w <= 0) { close(sock); return 0; }
         sent += (size_t)w;
     }

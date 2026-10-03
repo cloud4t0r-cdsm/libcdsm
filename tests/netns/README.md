@@ -2,7 +2,8 @@
 
 Deux nœuds libcdsm dans deux *network namespaces* distincts, pour prouver le
 chemin réseau complet : découverte → handshake → jeton → chiffrement →
-convergence de la SHM, y compris après un redémarrage brutal.
+convergence de la SHM, y compris après un redémarrage brutal et pendant une
+écriture intensive.
 
 ## Pourquoi des netns
 
@@ -30,13 +31,17 @@ créés *depuis* netns A : on ne peut pas créer de device dans un netns hérit�
 
 ```sh
 cd libcdsm/tests/netns
-./run_tests.sh              # tous les scénarios
-./run_tests.sh S1 S3        # sélection
+./run_tests.sh              # tous les scénarios (~7 min)
+./run_tests.sh S1 S6        # sélection
 CDSM_LAB_KEEP=1 ./run_tests.sh    # conserve le workdir pour inspection
 ```
 
 Variables : `CDSM_LAB_PORT` (9700), `CDSM_LAB_TOKEN` (CDSMTOKEN42),
 `CDSM_LAB_DIR`, `CDSM_LAB_LIBDIR`, `CDSM_LAB_BIN`, `CDSM_INIT_TIMEOUT_MS`.
+
+`CDSM_LAB_LIBDIR` permet de pointer la suite vers une **autre** compilation de
+la bibliothèque — c'est ainsi qu'on démontre qu'un test détecte vraiment le
+défaut qu'il cible (voir « Contre-preuves »).
 
 ## Topologie
 
@@ -52,20 +57,60 @@ Le `/30` borné le scan à 4 adresses : rapide et déterministe.
 ## L'agent (`cdsm_lab.c`)
 
 Pilotable par stdin, il **observe en continu** (200 ms) et émet une ligne à
-chaque changement de `seq`/`word`/`epoch`/`shm_initialized` — c'est ce qui
-permet de constater une convergence *ou son absence* sans polling externe.
+chaque changement de `seq`/`word`/`pattern`/`epoch`/`shm_initialized` — c'est ce
+qui permet de constater une convergence *ou son absence* sans polling externe.
 
 ```
-w 1111 alice   écrit (seq++, word=0x1111, who=alice)
-r              rapport immédiat
-s 3000         dort en continuant d'observer
-q              arrêt propre
+wpad                     remplit `pad` en pseudo-aléatoire
+w <word_hex> <who>       écriture instantanée
+burst <n> <delay_ms> <us> <who>
+                         n écritures ; <us> = temporisation entre les octets du
+                         motif (0 = instantané) ; <delay_ms> = pause entre
+                         deux écritures
+r                        rapport immédiat
+s <ms>                   dort <ms> en continuant d'observer
+q                        arrêt propre
 ```
 
-Sortie : `LAB <label> <event> seq=.. word=0x.. who=.. epoch=.. init=..`
+Sortie :
+
+```
+LAB <label> <event> seq=.. word=0x.. who=.. pat=.. coherent=<0|1> torn=<n> epoch=.. init=..
+```
 
 `epoch` et `shm_initialized` sont lus sous `h->lock` : ce sont des champs
 internes de la lib, exposés par `cdsm_shm.h`.
+
+### Structure du payload : pourquoi `pad` et `pattern`
+
+```c
+typedef struct {
+    unsigned long long seq;
+    unsigned int       word;
+    char               who[32];
+    unsigned char      pad[1 MiB];    /* pseudo-aléatoire */
+    unsigned char      pattern[8];    /* 8 octets égaux à `word` */
+} lab_shm_t;
+```
+
+`pattern` est un **détecteur de lecture déchirée** (cible D-3). L'ancien
+`broadcast_shm_to_cluster` compressait `shm_ptr` sans `sem_wait` :
+l'application écrivait pendant que zlib lisait, et le pair recevait une image
+mi-ancienne mi-nouvelle.
+
+Trois choix rendent le défaut observable — chacun a coûté une itération :
+
+1. **`pad` de 1 Mio pseudo-aléatoire** : zlib doit parcourir tout le segment
+   (~15 ms), donc la lecture s'étale dans le temps au lieu d'être instantanée.
+2. **`pattern` en FIN de structure** : zlib compresse séquentiellement, il lit
+   les premiers octets en quelques µs. Le motif doit être atteint *au moment*
+   où l'application écrit, donc après les ~15 ms de compression du remplissage.
+3. **Écriture quasi continue** (`burst 2000 5 300`) : les 8 octets du motif sont
+   écrits un par un avec 300 µs d'écart, en tenant le sémaphore. Fenêtre
+   d'observation : ~2,4 ms toutes les ~7 ms.
+
+Calibration : `tests/unit/torn_bench.c` (`make torn-bench`) mesure **~86 %**
+de lectures non verrouillées qui voient un motif mélangé dans ces conditions.
 
 ## Scénarios
 
@@ -75,64 +120,52 @@ internes de la lib, exposés par `cdsm_shm.h`.
 | **S2** | Pureté de topologie : aucune IP hors CIDR dans les logs (contrôle D-1). |
 | **S3** | `kill -9` + **relance immédiate** (< intervalle de scan ~10 s). Vérifie la détection par iid. |
 | **S4** | **Contrôle** : `kill -9` + attente de 2 scans (> 20 s) avant relance. |
-| **S5** | Arrêt propre des deux nœuds. |
+| **S6** | **Lecture déchirée** (D-3) : A martèle la SHM, B vérifie que le motif reçu est toujours homogène. |
+| **S5** | Arrêt propre. **Doit rester le dernier** : il arrête les deux nœuds, sinon les scénarios suivants tourneraient avec des processus morts et leurs assertions seraient *vacuously* vraies. |
 
-## Résultat (2026-10-02, libcdsm 1.0.0 + correctif iid)
+## Résultats (2026-10-03)
 
 ```
-PASS : 11
+PASS : 13
 FAIL : 0
 ```
 
-### Avant le correctif
+Sous **ASan + UBSan** (binaire instrumenté, mêmes scénarios) : 13 PASS, **aucune
+trace** sanitizer dans les logs des deux nœuds.
 
-S3 échouait : `FAIL — B n'a jamais rendu la main depuis cdsm_init -> BLOQUE 30 s`.
-Le nœud relancé restait bloqué indéfiniment, `epoch=1`, pendant que son pair
-était à `epoch=5`, et aucun log ne mentionnait plus le pair disparu.
+### Contre-preuves
 
-### Après le correctif
+Un test qui ne peut pas échapper ne teste rien. Chaque scénario a donc été
+rejoué contre une bibliothèque compilée **avec le défaut réintroduit** :
 
-S3 passe et **vérifie le mécanisme**, pas seulement le résultat :
+| Cible | Bibliothèque actuelle | Avec le défaut réintroduit |
+|---|---|---|
+| **S3** (détection iid) | PASS | **FAIL** — B bloqué 30 s dans `cdsm_init`, `epoch=1` pendant que le pair est à `epoch=5` |
+| **S6** (lecture déchirée) | 0 déchirure / 159 réceptions | **52 déchirures / ~110 réceptions** — `pat=36363636363535` (7 octets à `0x36`, un à `0x35`) |
+| **test_protocol** (SIGPIPE) | 11 PASS | **FAIL** — « SIGPIPE a ete delivre au handler » |
 
-```
-PASS  B a rendu la main (cdsm_init termine)
-PASS  A a detecte le redemarrage de B par changement d'iid
-      (re-enfilement meme sans scan intermediaire)
-PASS  B a bien recu l'etat de A (word=0x0000AAAA)
-```
-
-Côté pair A :
+Méthode : recompiler la lib avec le correctif annulé dans un répertoire
+séparé, puis pointer `CDSM_LAB_LIBDIR` dessus.
 
 ```
-[scanlan.c] Pair à initialiser : 10.99.0.2
-[jeton.c][init-queue] Ajout 10.99.0.2 (total=1)
+CDSM_LAB_LIBDIR=/chemin/vers/lib-avant ./run_tests.sh
 ```
 
-Côté pair relancé B : `Scan initial effectué (2 hôtes détectés)` puis
-`Initialisation SHM confirmée (epoch=5)` **2 s après** son lancement — sans
-avoir eu besoin qu'un scan intermédiaire remarque son absence.
-
-S4 reste le contrôle : le chemin « le scan voit le pair disparaître » continue
-de fonctionner, il n'est plus le seul mécanisme.
-
-### Validé aussi sous sanitizer
-
-Suite complète passée sous **AddressSanitizer + UndefinedBehaviorSanitizer**
-(bin instrumenté, mêmes scénarios) : 11 PASS, 0 FAIL, **aucune trace**
-sanitizer dans les logs des deux nœuds.
+S3 vérifie le **mécanisme** (l'iid a bien changé et A a ré-enfilé B), pas
+seulement le résultat — sinon il passerait aussi bien avec le seul timeout.
 
 ## Limites connues
 
-- **D-6 n'est pas exerçable ici** : le `/dev/shm` est privé par nœud, donc un
-  nœud ne peut pas démonter le segment d'un pair local. Ce qui est vérifié en
-  revanche : les noms portent désormais le port (`cdsm_shm_<token>_<port>`), et
-  deux clusters de même token mais ports différents ne se recouvrent plus
-  (éprouvé hors harnais).
-- Le scénario « collision d'epoch » (nœud relancé qui écrit avant tout push
-  alors que le pair est à `epoch=2`) n'est pas couvert : difficile à garantir
-  l'alignement exact sans instrumentation supplémentaire. C'est le risque
-  résiduel le plus sérieux — il donne une divergence **définitive**, sans
-  blocage ni log d'erreur.
+- **D-1 n'est pas couvert.** Chaque netns ne contient que `lo` + sa veth, donc
+  aucun alias loopback dans le CIDR : le défaut ne peut pas se manifester. Il
+  faudrait un CIDR contenant des alias, ou deux IP sur la même interface.
+- **D-6 n'est pas exerçable** : `/dev/shm` est privé par nœud, donc un nœud ne
+  peut pas démonter le segment d'un pair local. Ce qui est vérifié en
+  revanche : les noms portent le port (`cdsm_shm_<token>_<port>`).
+- **Collision d'epoch** (nœud relancé qui écrit avant tout push alors que le
+  pair est à `epoch=2`) non couverte : difficile à garantir l'alignement exact
+  sans instrumentation. C'est le risque résiduel le plus sérieux — divergence
+  **définitive**, sans blocage ni log d'erreur.
 - Durées calibrées pour un intervalle de scan de 10 s (codé en dur,
   `scanlan.c`). Si le scan devient configurable, ajuster S3/S4.
-- Aucune mesure de performance (le CRC32 toutes les 100 ms n'est pas mesuré).
+- Aucune mesure de performance.

@@ -174,12 +174,33 @@ void* update_dsm(void* arg) {
                     // Flush des initialisations en attente avant éventuelle diffusion de changement
                     cdsm_flush_pending_init();
                     if (changed) {
-                        // Incrémenter epoch avant diffusion
-                        pthread_mutex_lock(&shm_info->lock);
-                        shm_info->shm_epoch++;
-                        shm_info->shm_initialized = 1;
-                        pthread_mutex_unlock(&shm_info->lock);
-                        broadcast_shm_to_cluster(shm_info->shm_ptr, shm_info->shm_size);
+                        /* Copie cohérente sous sémaphore AVANT diffusion.
+                           On ne compresse pas directement shm_ptr : l'application
+                           écrit pendant que zlib lit, ce qui produit une image
+                           déchirée (mi-ancien, mi-nouveau) partiée vers les
+                           pairs. Le CRC32 de contrôle ne protège pas contre ça :
+                           il est calculé puis le contenu peut changer avant
+                           l'envoi. cdsm_flush_pending_init() fait déjà ainsi. */
+                        void *snapshot = malloc(shm_info->shm_size);
+                        if (snapshot) {
+                            sem_wait(shm_info->shm_sem);
+                            memcpy(snapshot, shm_info->shm_ptr, shm_info->shm_size);
+                            sem_post(shm_info->shm_sem);
+
+                            // Incrémenter epoch avant diffusion
+                            pthread_mutex_lock(&shm_info->lock);
+                            shm_info->shm_epoch++;
+                            shm_info->shm_initialized = 1;
+                            pthread_mutex_unlock(&shm_info->lock);
+
+                            broadcast_shm_to_cluster(snapshot, shm_info->shm_size);
+                            free(snapshot);
+                        } else {
+                            snprintf(buff,sizeof(buff),
+                                     "[refresh_dsm.c][update_dsm] Allocation snapshot impossible (%zu octets) — diffusion ignoree\n",
+                                     shm_info->shm_size);
+                            Log(LOG_ERR,buff);
+                        }
                         previous_crc = current_crc;
                     }
                     release_jeton();
