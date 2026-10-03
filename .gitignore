@@ -40,3 +40,6 @@ autom4te.cache/
 tests/unit/test_protocol
 tests/unit/torn_bench
 tests/netns/cdsm_lab
+
+# ...mais le Makefile des tests unitaires est versionne
+!tests/unit/Makefile
