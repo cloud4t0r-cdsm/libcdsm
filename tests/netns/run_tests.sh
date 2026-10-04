@@ -16,9 +16,11 @@
 #     va 10.99.0.1/30  <-- veth -->   10.99.0.2/30 vb
 #     /dev/shm prive A                /dev/shm prive B
 #
-#  Chaque netns ne contient que `lo` + sa veth, donc
-#  find_local_ip_in_network_cidr() est deterministe et le bug D-1 (aliases
-#  loopback pris pour des pairs) ne peut pas polluer le resultat.
+#  Chaque netns de S1..S6 ne contient que `lo` + sa veth, donc
+#  find_local_ip_in_network_cidr() est deterministe. Le cas D-1 (noeud qui
+#  s'auto-enregistre via une adresse alias) exige justement plusieurs
+#  adresses dans le CIDR : c'est le scenario dedie S7, avec son propre netns
+#  et deux adresses, qui le couvre.
 #
 #  Prerequis :root NON requis (user namespace), ip, unshare, nsenter.
 #  Usage     : ./run_tests.sh [scenario...]
@@ -152,7 +154,13 @@ dump_node() {
     local lbl=$1 dir
     case $lbl in A) dir="$WORK/A" ;; B) dir="$WORK/B" ;; esac
     say "diagnostic $lbl"
-    info "--- node.log ---"; sed 's/^/   /' "$dir/node.log" 2>/dev/null | tail -30
+    dump_node_dir "$dir"
+}
+
+# Diagnostic d'un repertoire de noeud (A, B ou un workdir de scenario).
+dump_node_dir() {
+    local dir=$1
+    info "--- node.log ($dir) ---"; sed 's/^/   /' "$dir/node.log" 2>/dev/null | tail -30
     info "--- logs libcdsm ---"
     for f in "$dir"/libcdsmlog_*.log; do [ -f "$f" ] && sed 's/^/   /' "$f" | tail -25; done
     for f in "$dir"/libcdsmlog_*.err; do [ -f "$f" ] && sed 's/^/   /' "$f" | tail -15; done
@@ -365,6 +373,127 @@ sc_torn_read() {
     fi
 }
 
+# =============================================================================
+#  S7 : auto-enregistrement sur alias locaux (cible D-1)
+# =============================================================================
+#  UN noeud, DEUX adresses dans le CIDR. Le scan parcourt tout le CIDR et, avant
+#  le correctif, le listener de handshake bindant sur INADDR_ANY repondait sur
+#  TOUTE adresse locale routable du CIDR : le noeud s'enregistrait comme son
+#  PROPRE pair et se diffusait a lui-meme (244 auto-enregistrements mesures sur
+#  un /24 loopback).
+#
+#  Ce scenario est le contre-preuve de S2 : S2 passe meme sans le correctif,
+#  parce que la topologie de S1 n'a qu'une seule adresse par netns et ne peut
+#  donc pas produire d'alias. Ici le CIDR contient explicitement deux adresses.
+#
+#  Ce qui est reellement observe (et non suppose) :
+#    - le nombre de hotes detectes au scan initial (le noeud doit n'y voir
+#      que LUI-MEME : 1, pas 2) ;
+#    - une sonde TCP reelle sur chaque adresse du CIDR : seule celle sur
+#      laquelle le noeud ecoute doit accepter la connexion.
+sc_alias_self() {
+    say "S7 - auto-enregistrement sur alias local (cible D-1)"
+    local W7="$WORK/S7" CIDR7="10.98.0.0/24"
+    local IP_A="10.98.0.1" IP_B="10.98.0.7" PORT7=$((PORT + 100))
+    local PROBE="$WORK/conn_probe"
+
+    if [ ! -x "$PROBE" ]; then
+        gcc -O1 -Wall -Wextra -o "$PROBE" "$HERE/conn_probe.c" \
+            || { ko "compilation de conn_probe"; return; }
+    fi
+
+    # netns dedie : ce scenario est autonome et ne doit pas dependre de S1
+    unshare -n sleep 900 & local p7=$!
+    sleep 0.4
+    local c7="nsenter --net=/proc/$p7/ns/net --"
+    $c7 ip link set lo up >/dev/null 2>&1
+    $c7 ip link add v7 type dummy >/dev/null 2>&1 || \
+        $c7 ip link add v7 type veth peer name v7p >/dev/null 2>&1
+    if ! $c7 ip addr add "$IP_A"/24 dev v7 >/dev/null 2>&1; then
+        ko "S7 : impossible d ajouter $IP_A"; kill -9 $p7 2>/dev/null; return
+    fi
+    $c7 ip link set v7 up >/dev/null 2>&1
+    # seconde adresse de la MEME machine, dans le meme CIDR : c'est l'alias
+    if ! $c7 ip addr add "$IP_B"/24 dev v7 >/dev/null 2>&1; then
+        ko "S7 : impossible d ajouter l alias $IP_B"; kill -9 $p7 2>/dev/null; return
+    fi
+    info "noeud unique, deux adresses dans $CIDR7 : $IP_A et $IP_B"
+
+    mkdir -p "$W7"
+    # stdin DOIT rester ouvert : l'agent cdsm_lab lit ses commandes sur stdin et
+    # sort sur EOF. Un simple `>` sur node.log lui donne un stdin immediatement
+    # ferme, il fait cdsm_cleanup() et ses listeners disparaissent — le test
+    # alors mesurerait un noeud mort. D'ou le FIFO, comme pour A et B.
+    local fifo7="$W7/cmd"
+    rm -f "$fifo7"; mkfifo "$fifo7"
+    $c7 unshare -m --propagation private -- \
+        sh -c 'mount -t tmpfs -o size=64m tmpfs /dev/shm && cd "$1" && shift && exec "$@"' \
+        _ "$W7" "$NODE_BIN" "$CIDR7" "$PORT7" S7 "$TOKEN" \
+        <"$fifo7" >"$W7/node.log" 2>&1 &
+    local npid=$!
+    disown $npid 2>/dev/null || true
+    # Rouvrir en ecriture SEULEMENT apres le lancement, sinon l'ouverture
+    # bloquerait (le lecteur ouvre deja en lecture).
+    exec 7<>"$fifo7"
+
+    if ! wait_for "$W7/node.log" 'ready' 30; then
+        ko "S7 : le noeud n'a pas rendu la main (cdsm_init bloque)"
+        dump_node_dir "$W7"; kill -9 "$npid" "$p7" 2>/dev/null; return
+    fi
+    # deux cycles de scan (intervalle ~10 s) : le defaut aurait eu le temps
+    # de se manifester
+    sleep 22
+
+    # --- Observation 1 : combien de hotes le noeud a-t-il decouverts ? ------
+    # Avant le correctif : 2 (lui-mere + son alias). Apres : 1.
+    local detected
+    # Motif en pur ASCII : le nombre d'hôtes est entre parentheses juste
+    # apres "Scan initial", et la suite du mot accentue n'a pas un
+    # encodage garanti selon le locale du processus redacteur.
+    detected=$(grep -aoE 'Scan initial[^0-9(]*\(([0-9]+)' "$W7"/libcdsmlog_*.log 2>/dev/null \
+               | grep -oE '[0-9]+' | tail -1)
+    detected=${detected:-0}
+    info "hotes detectes au scan initial : $detected"
+    if [ "$detected" -le 1 ]; then
+        ok "le noeud ne s'enregistre que comme lui-meme ($detected hote)"
+    else
+        ko "auto-enregistrement (D-1) : le noeud s'est vu comme $detected hotes"
+        info "il s'enregistre sur une adresse locale qui n'est pas la sienne"
+        dump_node_dir "$W7"
+    fi
+
+    # --- Observation 2 : sur quelles adresses le listener repond-il ? --------
+    # Preuve directe du bind : seule l'IP sur laquelle le noeud ecoute doit
+    # accepter une connexion TCP sur port+1.
+    local ip rc listening=""
+    for ip in "$IP_A" "$IP_B"; do
+        # La sonde DOIT tourner dans le net namespace : lancee depuis
+        # l'exterieur, elle n'atteint pas le noeud (le namespace est clos) et
+        # le test jugerait un listener parfaitement sain de casse.
+        $c7 "$PROBE" "$ip" "$((PORT7 + 1))" 2000 >/dev/null 2>&1
+        rc=$?
+        if [ $rc -eq 0 ]; then listening="$listening $ip"; fi
+    done
+    listening="${listening# }"
+    info "adresses du CIDR acceptant une connexion sur port+1 :${listening:- (aucune)}"
+
+    if [ -z "$listening" ]; then
+        ko "le listener ne repond sur aucune adresse : test non concluant (listener casse ?)"
+        dump_node_dir "$W7"
+    elif [ "$listening" = "$IP_A $IP_B" ]; then
+        ko "le listener repond sur les DEUX adresses locales : bind trop large (D-1)"
+        dump_node_dir "$W7"
+    else
+        ok "le listener n'ecoute qu'une seule adresse ($listening)"
+    fi
+
+    kill -9 "$npid" 2>/dev/null; disown "$npid" 2>/dev/null || true
+    wait "$npid" 2>/dev/null || true
+    kill -9 "$p7" 2>/dev/null; disown "$p7" 2>/dev/null || true
+    wait "$p7" 2>/dev/null || true
+    exec 7>&- 2>/dev/null || true
+}
+
 sc_cleanup_shutdown() {
     say "S5 - arret propre des deux noeuds (cdsm_cleanup)"
     node_send A "q"; node_send B "q"
@@ -401,7 +530,7 @@ main() {
     # S5 arrete les deux noeuds : il doit rester DERNIER, sinon les scenarios
     # suivants tourneraient avec des processus morts et leurs assertions
     # seraient vacuously vraies.
-    [ ${#want[@]} -eq 0 ] && want=(S1 S2 S3 S4 S6 S5)
+    [ ${#want[@]} -eq 0 ] && want=(S1 S2 S3 S4 S6 S7 S5)
 
     for s in "${want[@]}"; do
         case $s in
@@ -411,6 +540,7 @@ main() {
             S4) sc_slow_restart ;;
             S5) sc_cleanup_shutdown ;;
             S6) sc_torn_read ;;
+            S7) sc_alias_self ;;
             *) info "scenario inconnu : $s" ;;
         esac
     done

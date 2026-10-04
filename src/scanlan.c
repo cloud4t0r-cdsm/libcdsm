@@ -31,13 +31,6 @@
 #define CDSM_SCAN_MAX_HOSTS_DEFAULT     1024  /* ~ /22 */
 #define CDSM_CONNECT_TIMEOUT_MS_DEFAULT 800
 
-/* Comparateur pour tri lexicographique des pointeurs d'IP */
-static int cmp_ip_ptr(const void *a, const void *b) {
-    const char *const *ia = (const char *const *)a;
-    const char *const *ib = (const char *const *)b;
-    return strcmp(*ia, *ib);
-}
-
 extern void Log(unsigned short int mode,char *message);
 extern int has_jeton;
 extern void release_jeton();
@@ -49,6 +42,64 @@ void* update_ips(void*);
 cdsm_peer_t *generate_peers(const char *, int , int* );
 char *find_local_ip_in_network_cidr(const char *);
 
+/* ================================================================
+ * D-1 : adresses IP de cette machine, exclues du scan
+ * ================================================================
+ * Le scan parcourt tout le CIDR, y compris les adresses qui sont les
+ * nôtres. Sans filtre, une machine dont le listener de découverte
+ * répondait sur une adresse qu'elle ne possède pas — c'est exactement ce
+ * que produit un bind INADDR_ANY : le listener répond sur TOUTES les
+ * adresses du CIDR qui sont routables localement, dont 127.0.0.0/8 si le
+ * CIDR est un préfixe loopback. Le nœud s'enregistrait alors comme son
+ * propre pair sur chacune d'elles : mesuré à 244 enregistrements pour un
+ * nœud seul sur un /24 loopback, avec diffusion de la SHM vers soi-même.
+ *
+ * Le listener de handshake n'écoutant plus que sur l'IP locale
+ * (handshake.c), cette barrière est une défense en profondeur : elle
+ * garantit l'invariant « je n'apparais dans ma propre table que sous mon
+ * IP canonique » même si un bind trop large réapparaît.
+ *
+ * L'IP locale canonique est VOLONTAIREMENT conservée : le design la
+ * compte dans la table (cdsm_peer_count >= 1 signifie « moi, et peut-être
+ * d'autres »), et cdsm_peer_min_ip()/find_local_index() en dépendent. Ce
+ * sont les ALIAS qui sont écartés. */
+#define CDSM_LOCAL_ADDR_MAX 16
+
+typedef struct {
+    struct in_addr v[CDSM_LOCAL_ADDR_MAX]; /* network byte order */
+    int n;
+    int saturated;                        /* plus de CDSM_LOCAL_ADDR_MAX alias */
+} local_addrs_t;
+
+/* Remplit `out` avec les adresses IPv4 locales SAUF l'IP canonique du CIDR.
+   Retourne le nombre d'adresses retenues (0 = rien à exclure). */
+static int collect_alias_addrs(const char *cidr_str, local_addrs_t *out) {
+    memset(out, 0, sizeof(*out));
+    char *canon = find_local_ip_in_network_cidr(cidr_str);
+    struct in_addr canon_addr;
+    int have_canon = 0;
+    if (canon && inet_pton(AF_INET, canon, &canon_addr) == 1) have_canon = 1;
+
+    struct ifaddrs *ifa = NULL, *it;
+    if (getifaddrs(&ifa) != 0) { free(canon); return 0; }
+    for (it = ifa; it; it = it->ifa_next) {
+        if (!it->ifa_addr || it->ifa_addr->sa_family != AF_INET) continue;
+        struct in_addr a = ((struct sockaddr_in *)it->ifa_addr)->sin_addr;
+        if (have_canon && a.s_addr == canon_addr.s_addr) continue;
+        if (out->n < CDSM_LOCAL_ADDR_MAX) out->v[out->n++] = a;
+        else out->saturated = 1;
+    }
+    freeifaddrs(ifa);
+    free(canon);
+    return out->n;
+}
+
+static int is_local_alias(const local_addrs_t *L, const struct in_addr *a) {
+    for (int i = 0; i < L->n; i++)
+        if (L->v[i].s_addr == a->s_addr) return 1;
+    return 0;
+}
+
 /* Contexte partagé par les workers du pool de scan */
 typedef struct {
     uint32_t base;            /* adresse réseau (host order) */
@@ -59,6 +110,8 @@ typedef struct {
     pthread_mutex_t mtx;
     cdsm_peer_t *found;       /* pairs validés (ip + iid), dimensionné à total */
     int      found_count;     /* protégé par mtx */
+    local_addrs_t aliases;    /* adresses locales à ne pas sonder (D-1) */
+    int      skipped;         /* probes écartés car alias locaux (protégé par mtx) */
 } scan_ctx_t;
 
 /* Lecture d'un entier depuis l'environnement avec valeur par défaut et borne min */
@@ -261,6 +314,19 @@ static void* scan_worker(void *arg) {
         char ip[16];
         snprintf(ip, sizeof ip, "%u.%u.%u.%u",
                  (v>>24)&0xFF, (v>>16)&0xFF, (v>>8)&0xFF, v&0xFF);
+
+        /* D-1 : ne jamais sonder une adresse qui est la nôtre, sauf l'IP
+           canonique (cf. commentaire de local_addrs_t). Sans cela un nœud
+           s'enregistre comme pair sur ses propres alias. */
+        struct in_addr cand;
+        cand.s_addr = htonl(v);
+        if (is_local_alias(&c->aliases, &cand)) {
+            pthread_mutex_lock(&c->mtx);
+            c->skipped++;
+            pthread_mutex_unlock(&c->mtx);
+            continue;
+        }
+
         cdsm_peer_t peer;
         memset(&peer, 0, sizeof(peer));
         snprintf(peer.ip, sizeof(peer.ip), "%s", ip);
@@ -293,7 +359,8 @@ cdsm_peer_t *generate_peers(const char *net_cidr, int port, int* count) {
 
     scan_ctx_t c;
     c.base = base; c.total = total; c.port = port;
-    c.timeout_ms = timeout_ms; c.next = 0; c.found_count = 0;
+    c.timeout_ms = timeout_ms; c.next = 0; c.found_count = 0; c.skipped = 0;
+    int n_alias = collect_alias_addrs(net_cidr, &c.aliases);
     pthread_mutex_init(&c.mtx, NULL);
     c.found = malloc((size_t)total * sizeof(cdsm_peer_t));
     if (!c.found) {
@@ -324,6 +391,16 @@ cdsm_peer_t *generate_peers(const char *net_cidr, int port, int* count) {
         started++;
     }
     for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+
+    /* Journaliser l'écart D-1 : le nombre d'adresses locales non sondées
+       est la grandeur qui distingue un nœud sain (0..1) d'un nœud qui
+       s'auto-enregistre (des dizaines). */
+    if (n_alias > 0) {
+        snprintf(aux, sizeof aux,
+                 "[scanlan.c] %d adresse(s) locale(s) non canonique(s) exclue(s) du scan (D-1)%s\n",
+                 c.skipped, c.aliases.saturated ? " [liste tronquee]" : "");
+        Log(LOG_INFO, aux);
+    }
     Log(LOG_INFO, "End of lan network scan for cluster members.");
 
     free(th);

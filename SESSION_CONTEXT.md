@@ -1,11 +1,12 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-10-03.** Document de reprise pour une session future.
+**Mis à jour le 2026-10-04.** Document de reprise pour une session future.
 État du travail, décisions prises, ce qui est vérifié, ce qui reste à faire.
 
 Branche `main`. Derniers commits :
 `fix(cluster): detecter un redemarrage par identite d'instance (proto v2)`,
-puis `fix(shm): copie sous semaphore avant broadcast + MSG_NOSIGNAL (D-3, D-4)`.
+`fix(shm): copie sous semaphore avant broadcast + MSG_NOSIGNAL (D-3, D-4)`,
+puis `fix(cluster): handshake limite a l'IP locale, alias exclus du scan (D-1)`.
 
 ---
 
@@ -84,7 +85,39 @@ Corrige **D-6** (un `cdsm_cleanup` supprimait les noms encore utilisés par un
 pair local) et **D-6 bis** (le `memset` d'init effaçait l'état d'un processus
 local vivant).
 
-### e) Filets et divers
+### e) Auto-enregistrement sur alias locaux — D-1
+
+`src/handshake.c`, `src/scanlan.c`, `tests/netns/{run_tests.sh,conn_probe.c}`.
+
+Le listener de handshake bindait sur `INADDR_ANY` alors que le listener de
+données bindait sur l'IP locale. Conséquence : le listener répondait sur
+**toute adresse locale routable du CIDR**, dont l'intégralité de
+`127.0.0.0/8` si le CIDR est un préfixe loopback. Le scan sondait ces
+adresses, obtenait un handshake valide et enregistrait le nœud comme son
+**propre** pair. **Mesuré : 244 auto-enregistrements pour un nœud seul** sur
+un `/24` loopback (le document annonçait 108–209, la valeur dépend de la
+durée du run) ; le nœud se diffusait ensuite sa SHM à lui-même.
+
+Le correctif aligne les deux listeners sur l'IP locale du cluster, et le
+listener réessaie le bind (comme `ensure_listener`) car un bind sur IP
+précise peut échouer là où `INADDR_ANY` réussissait. Seconde barrière dans
+le scan : les adresses locales non canoniques sont exclues de la sonde.
+
+**Ce qui porte la correction, mesuré séparément** : c'est le **bind**. La
+barrière du scan seule laisse 247 auto-enregistrements sur loopback, car
+`getifaddrs` ne déclare que `127.0.0.1` alors que tout le `/8` est routable
+— une liste d'alias ne peut donc pas, à elle seule, fermer le trou.
+
+Limite connue de la barrière scan : la liste d'alias est plafonnée à 16
+(`CDSM_LOCAL_ADDR_MAX`) ; au-delà le log porte `[liste tronquee]` et le
+filtre ne s'applique plus. Sans conséquence, le bind restant la coupure.
+
+S7 (nouveau) est le contre-preuve de S2 : S2 passait **sans** le correctif,
+sa topologie n'ayant qu'une adresse par netns. S7 monte un netns à deux
+adresses dans le CIDR et observe (a) le nombre d'hôtes au scan initial et
+(b) une sonde TCP réelle sur chaque adresse.
+
+### f) Filets et divers
 
 - `CDSM_INIT_TIMEOUT_MS` (défaut 30 s) borne l'attente de `cdsm_init` : un
   nœud orphelin rend la main au lieu de bloquer en silence (**D-9**).
@@ -99,7 +132,6 @@ local vivant).
 
 | # | Défaut | Fichier | Priorité |
 |---|---|---|---|
-| **D-1** | **Un seul nœud se détecte lui-même 108 à 209 fois** sur un `/24` loopback (mesuré). Le listener handshake bind sur `INADDR_ANY` alors que le listener de données bind sur l'IP locale. Toute machine ayant 2 IP dans le CIDR s'auto-enregistre comme pair et se diffuse à elle-même. | `src/handshake.c:34` | 🔴 P0 |
 | **D-5** | **Deadlock permanent si un processus meurt tenant le sémaphore.** `shm_sem` est un sémaphore POSIX nommé exposé à l'application. Un `kill -9` pendant une écriture le laisse verrouillé → les 3 threads internes bloqués à jamais. | `include/cdsm_shm.h`, `src/cdsm_test_shared.h` | 🔴 P0 |
 | **D-8** | `pthread_create` (×5), `malloc`, `strdup` non vérifiés. | `src/libcdsm.c:239`, `src/scanlan.c`, `src/jetons.c` | 🟠 P1 |
 | **D-7** | `localtime()` non thread-safe appelé par 6 threads. | `src/logs.c:50` | 🟠 P1 |
@@ -147,11 +179,19 @@ lectures non verrouillées qui voient un motif mélangé.
 cd tests/netns && ./run_tests.sh          # 13 PASS / 0 FAIL, ~7 min
 ```
 
-6 scénarios : convergence (S1), pureté de topologie (S2), redémarrage rapide
-(S3), contrôle scan intermédiaire (S4), lecture déchirée (S6), arrêt propre (S5).
+7 scénarios : convergence (S1), pureté de topologie (S2), redémarrage rapide
+(S3), contrôle scan intermédiaire (S4), lecture déchirée (S6), alias locaux
+(S7), arrêt propre (S5). **15 PASS / 0 FAIL**, ~8 min.
 S5 **doit rester dernier** : il arrête les nœuds, sinon les scénarios suivants
 tourneraient avec des processus morts et leurs assertions seraient *vacuously*
 vraies.
+
+S7 a son propre netns et son propre port : il est autonome et peut être joué
+seul (`./run_tests.sh S7`). `tests/netns/conn_probe.c` est une sonde TCP
+minimale écrite en C — la redirection `/dev/tcp` de bash n'est pas fiable sous
+`unshare -Ur`, et la sonde **doit** tourner dans le net namespace (lancée de
+l'extérieur elle n'atteint pas le nœud et le test jugerait un listener sain de
+cassé).
 
 `CDSM_LAB_LIBDIR` pointe la suite vers une autre compilation de la bibliothèque —
 c'est ainsi qu'on démontre qu'un test détecte réellement son défaut.
@@ -162,6 +202,7 @@ c'est ainsi qu'on démontre qu'un test détecte réellement son défaut.
 |---|---|---|
 | S3 (détection iid) | PASS | **FAIL** — B bloqué 30 s, `epoch=1` pendant que le pair est à `epoch=5` |
 | S6 (lecture déchirée) | 0 déchirure / 159 réceptions | **52 déchirures / ~110** — `pat=36363636363535` |
+| S7 (alias, D-1) | 2 PASS (1 hôte, 1 adresse à l'écoute) | **2 FAIL** — 2 hôtes, le listener répond sur `.1` **et** `.7` |
 | `test_protocol` | 11 PASS | **FAIL** — « SIGPIPE a ete delivre au handler » |
 
 S6 a demandé trois itérations avant de pouvoir échouer : `pad` de 1 Mio
@@ -194,9 +235,7 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 
 ## 6. Suite — par ordre de priorité
 
-1. **D-1** — binder le handshake sur l'IP locale, et/ou rejeter toute IP dont
-   `getsockname()` résout sur l'IP locale. Le harnais ne le couvre pas : il
-   faudrait un CIDR contenant des alias.
+1. ~~**D-1**~~ — **fait** (voir §2e). Le harnais couvre désormais le cas.
 2. **D-5** — remplacer le sémaphore nommé par un `pthread_mutex` avec
    `PTHREAD_MUTEX_ROBUST` dans le segment. Supprime toute la classe des
    deadlocks sur crash. À traiter avec D-14 (ftruncate inconditionnel sur un
@@ -212,6 +251,11 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
    cible `TESTS`), CI. La CI (`.gitlab-ci.yml`) n'a qu'un job de compilation et
    son stage `test` est commenté.
 
+   Le préalable `cmp_ip_ptr()` (fonction `static` inutilisée depuis le
+   remplacement des tableaux parallèles, qui faisait échouer `-Werror`) est
+   fait. `src/scanlan.c` et `src/handshake.c` compilent maintenant en
+   `-Wall -Wextra -Werror` ; le reste du dépôt n'a pas été vérifié.
+
 ---
 
 ## 7. Comment reprendre
@@ -220,7 +264,7 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 cd /home/brunets/BUILD/CDSM/libcdsm
 ./autoregenere.sh && cd build && make      # 0 warning attendu
 cd ../tests/unit && make                  # 11 PASS attendu
-cd ../tests/netns && ./run_tests.sh       # 13 PASS / 0 FAIL attendu
+cd ../tests/netns && ./run_tests.sh       # 15 PASS / 0 FAIL attendu
 ```
 
 Sous sanitizer :
@@ -232,7 +276,7 @@ gcc -g -O1 -fsanitize=address,undefined -DHAVE_CONFIG_H -I$S/build \
     $S/src/{scanlan,logs,compress_mem,uncompress_mem,connect,jetons,\
 refresh_dsm,refresh_shm,protocol,libcdsm,handshake,cdsm_crypto,peers}.c \
     $S/tests/netns/cdsm_lab.c -lcrypto -lz -lpthread
-cd $S/tests/netns && CDSM_LAB_BIN=/tmp/cdsm_lab_asan ./run_tests.sh
+cd $S/tests/netns && CDSM_LAB_BIN=/tmp/cdsm_lab_asan ./run_tests.sh  # 15 PASS
 ```
 
 Pour prouver qu'un test détecte son défaut :

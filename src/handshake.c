@@ -19,6 +19,8 @@ extern volatile int cdsm_global_stop;
 extern const char *token;
 extern int port; /* port de base cluster (données). Handshake utilise port+1 */
 extern void Log(unsigned short int mode,char *message);
+/* IP locale du CIDR : c'est sur elle que le listener s'écoute (cf. D-1). */
+extern char *find_local_ip_in_network_cidr(const char *);
 static __thread char buff[4096]; /* buffer de Logging thread-local */
 
 /* Lecture bloquante jusqu'à `len` octets. Retourne 0 si tout est lu. */
@@ -64,33 +66,110 @@ static int write_exact(int fd, const void *buf, size_t len) {
  *
  * Le token ne transite jamais en clair ; seule sa dérivation est observée.
  * L'iid permet à un pair de détecter qu'un pair connu a redémarré (voir
- * cdsm_peers_replace_locked). */
-void* cdsm_handshake_listener_thread(void *arg) {
-    cdsm_shm_info_t *shm_info = (cdsm_shm_info_t*)arg;
+ * cdsm_peers_replace_locked).
+ *
+ * D-1 : ce listener n'écoute QUE sur l'IP locale du cluster, jamais sur
+ * INADDR_ANY (voir open_handshake_listener). Un bind INADDR_ANY répondait
+ * sur toutes les adresses que la machine possède dans le CIDR — alias
+ * d'interface, et surtout tout le 127.0.0.0/8 de lo quand le CIDR est un
+ * préfixe loopback. Le scan sondait ces adresses, obtenait un handshake
+ * valide et enregistrait le nœud comme son PROPRE pair : mesuré, 244
+ * auto-enregistrements pour un nœud seul sur un /24 loopback. Le listener
+ * de données (refresh_shm.c, ensure_listener) étant déjà lié sur l'IP
+ * locale, on aligne les deux : la topologie découverte correspond enfin à
+ * une topologie réellement joignable. */
+
+/* Prépare le socket d'écoute du handshake. Retourne le fd, ou -1.
+   `verbose` : journaliser la cause de l'échec (1re tentative seulement,
+   pour ne pas noyer le log toutes les secondes). */
+static int open_handshake_listener(int verbose) {
     int sockfd = socket(AF_INET, SOCK_STREAM, 0);
     if (sockfd == -1) {
-       snprintf(buff,sizeof(buff),"[handshaker.c] Erreur socket [%s]", strerror(errno));
-       Log(LOG_ERR,buff);
-       return NULL;
+       if (verbose) {
+          snprintf(buff,sizeof(buff),"[handshaker.c] Erreur socket [%s]", strerror(errno));
+          Log(LOG_ERR,buff);
+       }
+       return -1;
     }
     int opt=1; setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     struct sockaddr_in addr; memset(&addr,0,sizeof(addr));
-    addr.sin_family = AF_INET; addr.sin_addr.s_addr = INADDR_ANY; addr.sin_port = htons(port+1);
-    if (bind(sockfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
-       snprintf(buff,sizeof(buff),"[handshaker.c] Erreur bind [%s]", strerror(errno));
-       Log(LOG_ERR,buff);
+    addr.sin_family = AF_INET; addr.sin_port = htons(port+1);
+    char *local_ip = find_local_ip_in_network_cidr(cidr);
+    if (!local_ip) {
+       if (verbose) {
+          snprintf(buff,sizeof(buff),"[handshaker.c] Aucune IP locale dans le CIDR %s — listener handshake non demarre",
+                   cidr ? cidr : "(null)");
+          Log(LOG_ERR,buff);
+       }
        close(sockfd);
-       return NULL;
+       return -1;
+    }
+    int conv = inet_pton(AF_INET, local_ip, &addr.sin_addr);
+    if (conv != 1) {
+       if (verbose) {
+          snprintf(buff,sizeof(buff),"[handshaker.c] IP locale illisible (%s) [%s]", local_ip, strerror(errno));
+          Log(LOG_ERR,buff);
+       }
+       free(local_ip);
+       close(sockfd);
+       return -1;
+    }
+    /* Adresse d'écoute mémorisée pour le message de démarrage. */
+    char bind_ip[INET_ADDRSTRLEN];
+    snprintf(bind_ip,sizeof(bind_ip),"%s",local_ip);
+    free(local_ip);
+
+    if (bind(sockfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+       if (verbose) {
+          snprintf(buff,sizeof(buff),"[handshaker.c] Erreur bind sur %s:%d [%s]",
+                   bind_ip, port+1, strerror(errno));
+          Log(LOG_ERR,buff);
+       }
+       close(sockfd);
+       return -1;
     }
     if (listen(sockfd, 16) < 0) {
-       snprintf(buff,sizeof(buff),"[handshaker.c] Erreur listen [%s]", strerror(errno));
-       Log(LOG_ERR,buff);
+       if (verbose) {
+          snprintf(buff,sizeof(buff),"[handshaker.c] Erreur listen [%s]", strerror(errno));
+          Log(LOG_ERR,buff);
+       }
        close(sockfd);
-       return NULL;
+       return -1;
+    }
+    snprintf(buff,sizeof(buff),"[handshaker.c] Handshake v%d pret sur %s:%d (IP locale, pas INADDR_ANY)",
+             CDSM_PROTO_VERSION, bind_ip, port+1);
+    Log(LOG_INFO,buff);
+    return sockfd;
+}
+
+void* cdsm_handshake_listener_thread(void *arg) {
+    cdsm_shm_info_t *shm_info = (cdsm_shm_info_t*)arg;
+    /* Le bind étant désormais lié à une IP locale précise, il peut échouer
+       là où INADDR_ANY réussissait (interface pas encore levée, IP retirée).
+       On réessaie comme le fait ensure_listener() pour refresh_shm.c : un
+       listener de découverte mort en silence condamne le nœud à l'isolement. */
+    int sockfd = -1, tentative = 0;
+    while (sockfd < 0) {
+        if (cdsm_global_stop || shm_info->stop_thread) return NULL;
+        sockfd = open_handshake_listener(tentative == 0);
+        tentative++;
+        if (sockfd < 0) {
+            if (tentative % 60 == 0) {
+                /* Rythme : 1 ligne/minute, pas 1 ligne/seconde. */
+                char *ip = find_local_ip_in_network_cidr(cidr);
+                snprintf(buff,sizeof(buff),"[handshaker.c] Ecoute handshake toujours impossible apres %d tentatives (IP locale dans %s : %s, port %d)",
+                         tentative, cidr ? cidr : "(null)", ip ? ip : "AUCUNE", port+1);
+                Log(LOG_ERR,buff);
+                free(ip);
+            }
+            /* cdsm_cleanup() fait pthread_join sur ce thread : on dort par
+               petites tranches pour que l'arret reste reactionnel meme quand
+               le bind echoue en boucle. */
+            for (int k = 0; k < 10 && !cdsm_global_stop && !shm_info->stop_thread; k++)
+                usleep(100000); /* 100 ms x 10 = 1 s */
+        }
     }
     shm_info->handshake_listener_fd = sockfd;
-    snprintf(buff,sizeof(buff),"[handshaker.c] Handshake v%d prêt sur %d.\n", CDSM_PROTO_VERSION, port+1);
-    Log(LOG_INFO,buff);
 
     while (!cdsm_global_stop && !shm_info->stop_thread) {
         fd_set rfds; FD_ZERO(&rfds); FD_SET(sockfd, &rfds);

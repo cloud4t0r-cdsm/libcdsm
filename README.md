@@ -396,7 +396,10 @@ Afin d'empêcher qu'un nœud lancé avec un token différent apparaisse dans la 
 
 Principe (port découverte sécurisé = `port+1`):
 
-1. Le thread `handshake_listener` écoute sur TCP `(port+1)`.
+1. Le thread `handshake_listener` écoute sur TCP `IP_locale:(port+1)` — sur
+   l'IP locale du cluster uniquement, **jamais sur `INADDR_ANY`**. Même
+   contrainte que le listener de snapshots. Voir [Auto-enregistrement sur
+   alias](#auto-enregistrement-sur-alias-locaux).
 2. Le nœud scanne en se connectant sur `(port+1)` (au lieu de l'ancien simple connect sur `port`).
 3. Le client envoie un nonce aléatoire de 16 octets.
 4. Le serveur lit ce nonce et répond avec `H = SHA256( nonce || token )` (32 octets bruts).
@@ -423,6 +426,33 @@ Compatibilite:
 
 - Versions anterieures (sans listener handshake) ne seront plus decouvertes.
 - Le scan continue d'utiliser le port cluster original pour le trafic SHM; seul le filtrage passe par `(port+1)`.
+
+### Auto-enregistrement sur alias locaux
+
+Le listener de handshake écoute sur l'IP locale du cluster, pas sur
+`INADDR_ANY`. Ce n'est pas un détail : avec un bind large, le listener
+répond sur **toute adresse locale routable du CIDR**, dont l'intégralité de
+`127.0.0.0/8` si le CIDR est un préfixe loopback. Le scan sondait ces
+adresses, obtenait un handshake valide, et enregistrait le nœud comme son
+**propre** pair — mesuré à 244 auto-enregistrements pour un nœud seul, le
+nœud se diffusant ensuite sa SHM à lui-même.
+
+Deux garde-fous, dont **seul le premier ferme réellement le trou** :
+
+1. **Le bind sur l'IP locale.** Une liste d'alias ne suffit pas : sur
+   loopback, `getifaddrs` ne déclare que `127.0.0.1` alors que tout le `/8`
+   est routable, donc aucune liste d'adresses locales ne peut le savoir.
+2. **L'exclusion des alias locaux du scan** (`scanlan.c`). Défense en
+   profondeur : garantit qu'un nœud n'apparaît dans sa propre table que sous
+   son IP canonique, même si un bind trop large réapparaît. La liste est
+   plafonnée à 16 alias ; au-delà, le log le signale (`[liste tronquee]`)
+   et le filtre ne s'applique plus — sans conséquence, puisque le bind
+   reste la coupure effective.
+
+L'IP locale canonique reste volontairement dans la table : `cdsm_peer_count >= 1`
+signifie « moi, et peut-être d'autres », et l'election du detenteur du jeton
+en depend. Ce sont les **alias** qui sont ecartes. Le scenario de test `S7`
+couvre ce cas (deux adresses dans le CIDR, un seul noeud).
 
 ## Architecture du scan reseau
 
