@@ -13,6 +13,20 @@ int cdsm_generate_nonce(unsigned char nonce[CDSM_NONCE_WIRE_SIZE]) {
     return (RAND_bytes(nonce, CDSM_NONCE_WIRE_SIZE) == 1) ? 0 : -1;
 }
 
+int cdsm_generate_random_u64(uint64_t *out) {
+    if (!out) return -1;
+    unsigned char buf[8];
+    if (RAND_bytes(buf, sizeof(buf)) != 1) return -1;
+    /* On évite 0 (valeur réservée) en forçant le bit de poids fort si nécessaire */
+    uint64_t val = 0;
+    for (int i = 0; i < 8; i++) {
+        val = (val << 8) | buf[i];
+    }
+    if (val == 0) val = 1; /* garantie non-nul */
+    *out = val;
+    return 0;
+}
+
 int cdsm_derive_key(const unsigned char *nonce, size_t nonce_len, unsigned char key[32]) {
     if (!nonce || !key) return -1;
     const char *tok = token ? token : "cdsm-default-token";

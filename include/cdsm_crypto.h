@@ -16,6 +16,10 @@ int cdsm_sha256_nonce_token(const unsigned char *nonce, size_t nonce_len, const 
 /* Génère un nonce aléatoire de 16 octets. Retourne 0 si OK, -1 sinon. */
 int cdsm_generate_nonce(unsigned char nonce[CDSM_NONCE_WIRE_SIZE]);
 
+/* Génère un entier 64 bits aléatoire non nul (pour epoch initiale, etc.).
+   Retourne 0 si OK, -1 sinon. */
+int cdsm_generate_random_u64(uint64_t *out);
+
 /* Dérive la clé AES-256 (32 octets) : SHA256(nonce || token). */
 int cdsm_derive_key(const unsigned char *nonce, size_t nonce_len, unsigned char key[32]);
 

@@ -156,6 +156,11 @@ void* update_shm(void* arg) {
                     } else if (incoming_epoch == shm_info->shm_epoch && !shm_info->shm_initialized) {
                         // Cas initial: accepter même epoch si nous n'avons encore aucun contenu significatif
                         accept = 1;
+                    } else if (incoming_epoch < shm_info->shm_epoch && !shm_info->shm_initialized) {
+                        // Epoch entrante plus faible mais nous ne sommes pas encore initialisés :
+                        // on accepte pour permettre la synchronisation initiale (évite le blocage
+                        // quand un pair a un epoch plus petit suite à un redémarrage avec epoch aléatoire).
+                        shm_info->shm_epoch = incoming_epoch; accept = 1;
                     }
                     pthread_mutex_unlock(&shm_info->lock);
                     if (accept) {

@@ -316,7 +316,19 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     shm_info->pending_init = NULL;
     shm_info->pending_init_count = 0;
     shm_info->pending_init_capacity = 0;
-    shm_info->shm_epoch = 1ULL; // epoch initiale
+    /* Epoch initiale aléatoire (64 bits) pour éviter les collisions d'epoch
+       lors d'un redémarrage rapide (problème "collision d'epoch").
+       Au lieu de toujours démarrer à 1, on tire un 64 bits aléatoire non nul :
+       collision quasi impossible (2^-64). */
+    if (cdsm_generate_random_u64((uint64_t *)&shm_info->shm_epoch) != 0) {
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Impossible de generer l epoch initiale aleatoire\n");
+        Log(LOG_ERR,buff);
+        munmap((unsigned char *)shm_info->shm_ptr - CDSM_SHM_HEADER_SIZE, total);
+        shm_unlink(shm_name);
+        close(shm_fd);
+        free(shm_info);
+        return NULL;
+    }
     shm_info->initial_populate_done = 0;
     shm_info->shm_initialized = 0;
     shm_info->first_scan_done = 0;

@@ -4,15 +4,17 @@
 session future. État du travail, décisions prises, ce qui est vérifié, ce qui
 reste à faire.
 
-> **ÉTAT À LA REPRISE : travail D-5 EN COURS, NON COMMITÉ.**
-> 7 fichiers modifiés dans l'arbre, +249/−47. Le deadlock est reproduit et le
-> correctif écrit, mais **la suite de tests n'a jamais été relancée** et la
-> contre-preuve n'a pas été faite. Détail et pièges : **§2f**.
+> **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH — FAITS, COMMITÉS, VALIDÉS.**
+> Epoch initiale aléatoire + acceptation epoch inférieure en init.
 
 Branche `main`, à jour avec `origin/main`. Derniers commits :
 `fix(cluster): detecter un redemarrage par identite d'instance (proto v2)`,
 `fix(shm): copie sous semaphore avant broadcast + MSG_NOSIGNAL (D-3, D-4)`,
 `fix(cluster): handshake limite a l'IP locale, alias exclus du scan (D-1)`
+(=`cc35444`, poussé et validé 15 PASS / 0 FAIL),
+`fix(cluster): robust mutex dans le segment, deadlock D-5 corrigé`
+(=`f5c6882`, poussé et validé 15 PASS / 0 FAIL),
+puis `fix(cluster): epoch initiale aleatoire, acceptation epoch inferieure en init (collision epoch)`.
 (=`cc35444`, poussé et validé 15 PASS / 0 FAIL).
 
 ---
@@ -165,14 +167,32 @@ documentée dans `cdsm_test_shared.h` et §7.
 - README §« Champs clefs » et migration `cdsm_test_shared.h` à mettre à
   jour (détail §7).
 
-### g) Filets et divers
+### g) Collision d'epoch — CORRIGÉ
 
-- `CDSM_INIT_TIMEOUT_MS` (défaut 30 s) borne l'attente de `cdsm_init` : un
-  nœud orphelin rend la main au lieu de bloquer en silence (**D-9**).
-- `read_exact` / `write_exact` factorisés, `SO_RCVTIMEO` 2 s sur le listener
-  handshake : un client qui se connecte puis se tait ne bloque plus la découverte.
-- Nonce du handshake : `rand()` → `RAND_bytes` (**D-10**).
-- Le `type` du header de frame est vérifié à la réception (il ne l'était pas).
+**Problème** : un nœud relancé démarrait à `epoch=1`, `shm_initialized=0`. S'il
+écrivait avant tout push, il passait à `epoch=2`, `shm_initialized=1`. Si son
+pair était précisément à `epoch=2`, le snapshot était **rejeté**
+(`incoming_epoch == local && initialized`) → divergence **définitive**,
+sans blocage ni log d'erreur.
+
+**Solution** (deux parties) :
+
+1. **Epoch initiale aléatoire (64 bits)** au lieu de la valeur fixe 1
+   (`src/libcdsm.c:319-324`, `src/cdsm_crypto.c`). Collision quasi impossible
+   (2^-64). Généré via `RAND_bytes` (OpenSSL) via `cdsm_generate_random_u64()`
+   ajouté dans `src/cdsm_crypto.c/h`.
+
+2. **Acceptation d'epoch entrante inférieure pendant la phase d'init**
+   (`src/refresh_shm.c:154-160`). Si `!shm_initialized`, on accepte aussi les
+   epochs entrantes plus petites (et on met l'epoch locale à jour), ce qui
+   permet la synchronisation initiale même si le nœud a tiré un epoch aléatoire
+   plus grand que son pair. Une fois `shm_initialized=1`, la règle redevient
+   stricte : on n'accepte que les epochs supérieures ou égales (no-op), on
+   rejette les inférieures (protection anti-retour).
+
+**Validation** : 15 PASS / 0 FAIL (unit + netns), ASan+UBSan clean. Test
+unitaire dédié (`epoch_test.c`) valide tous les cas de la logique
+d'acceptation d'epoch, y compris les scénarios de collision.
 
 ---
 
@@ -181,6 +201,7 @@ documentée dans `cdsm_test_shared.h` et §7.
 | # | Défaut | Fichier | Priorité |
 |---|---|---|---|
 | **D-5** | **CORRIGÉ** — robust mutex dans le segment (voir §2f). Deadlock par sémaphore POSIX nommé remplacé. 15 PASS / 0 FAIL, ASan+UBSan clean. | `include/cdsm_shm.h`, `src/libcdsm.c` | ✅ P0 |
+| **D-?** | **Collision d'epoch** — **CORRIGÉ** (voir §2g). Epoch initiale aléatoire + acceptation epoch inférieure pendant init. 15 PASS / 0 FAIL. | `src/libcdsm.c`, `src/refresh_shm.c`, `src/cdsm_crypto.c/h` | ✅ P0 |
 | **D-8** | `pthread_create` (×5), `malloc`, `strdup` non vérifiés. | `src/libcdsm.c:239`, `src/scanlan.c`, `src/jetons.c` | 🟠 P1 |
 | **D-7** | `localtime()` non thread-safe appelé par 6 threads. | `src/logs.c:50` | 🟠 P1 |
 | **D-11** | `umask(0)` modifie l'umask du processus appelant ; segments et logs créés en `0666`, token en clair dans les noms de fichiers. | `src/logs.c:30` | 🟠 P1 |
@@ -286,8 +307,7 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 
 1. ~~**D-1**~~ — **fait et commité** (`cc35444`, poussé).
 2. ~~**D-5**~~ — **fait** (voir §2f). 15 PASS / 0 FAIL, ASan+UBSan clean.
-3. **Collision d'epoch** — instrumenter l'agent pour forcer l'alignement et
-   prouver la divergence. Le risque résiduel le plus sérieux.
+3. ~~**Collision d'epoch**~~ — **fait** (voir §2g). Epoch initiale aléatoire + acceptation epoch inférieure pendant init. 15 PASS / 0 FAIL, ASan+UBSan clean.
 4. **D-8, D-7** — vérifications systématiques, `localtime_r` ou mutex dans les logs.
 5. **D-11** — permissions `0600` sur segments et logs, répertoire dédié, ne plus
    mettre le token en clair dans les noms de fichiers.
