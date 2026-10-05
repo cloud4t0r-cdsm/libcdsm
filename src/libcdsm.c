@@ -52,6 +52,61 @@ uint64_t cdsm_get_epoch(void) {
     return val;
 }
 
+/* ================================================================
+ *  Verrou de la SHM (D-5)
+ * ================================================================
+ *  Remplace sem_wait/sem_post par un robust mutex logé dans le segment.
+ *
+ *  Le point important est EOWNERDEAD : si un thread (ou un processus) est
+ *  mort en tenant le verrou, le noyau NE nous laisse pas bloquer — il nous
+ *  rend la main et signale que les données sont peut-être incohérentes. On
+ *  remet alors le verrou en état "consistent" et on trace l'incident. C'est
+ *  exactement ce qui rend le deadlock du SESSION_CONTEXT §D-5 impossible.
+ *
+ *  Contre-vérifié : EOWNERDEAD est bien retourné après un kill -9, et
+ *  pthread_mutex_consistent rend le verrou normalement utilisable ensuite. */
+
+int cdsm_shm_lock(cdsm_shm_info_t *h) {
+    if (!h || !h->shm_mtx) return -1;
+    int rc = pthread_mutex_lock(h->shm_mtx);
+    if (rc == EOWNERDEAD) {
+        /* Le précédent propriétaire est mort EN TENANT le verrou : les
+           données peuvent avoir été laissées à mi-écriture. On récupère la
+           main (c'est le seul choix possible), on marque le verrou
+           consistent, et on trace : ce n'est pas anodin et un opérateur doit
+           pouvoir le voir dans les logs. */
+        int cr = pthread_mutex_consistent(h->shm_mtx);
+        Log(LOG_WARN, "[libcdsm.c][shm_lock] Verrou de la SHM recupere apres mort du proprietaire (EOWNERDEAD) — la section critique precedente a pu etre interrompue en cours.\n");
+        if (cr != 0) {
+            Log(LOG_ERR, "[libcdsm.c][shm_lock] pthread_mutex_consistent a echoue — etat du segment indetermine.\n");
+            return -1;
+        }
+        return 0;
+    }
+    if (rc == ENOTRECOVERABLE) {
+        /* Le verrou est définitivement corrompu : aucune reprise possible.
+           On le dit clairement plutôt que de laisser croire que la SHM est
+           encore exploitable. */
+        Log(LOG_ERR, "[libcdsm.c][shm_lock] Verrou de la SHM irrecuperable (ENOTRECOVERABLE) — le segment doit etre considere comme perdu.\n");
+        return -1;
+    }
+    if (rc != 0) {
+        Log(LOG_ERR, "[libcdsm.c][shm_lock] pthread_mutex_lock a échoué.\n");
+        return -1;
+    }
+    return 0;
+}
+
+int cdsm_shm_unlock(cdsm_shm_info_t *h) {
+    if (!h || !h->shm_mtx) return -1;
+    int rc = pthread_mutex_unlock(h->shm_mtx);
+    if (rc != 0) {
+        Log(LOG_ERR, "[libcdsm.c][shm_unlock] pthread_mutex_unlock a échoué.\n");
+        return -1;
+    }
+    return 0;
+}
+
 /* Version de la bibliothèque, "MAJOR.MINOR.PATCH" */
 const char *cdsm_version(void) {
     return CDSM_VERSION_STRING;
@@ -167,6 +222,11 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
+    /* Le segment contient l'en-tête interne (verrou D-5) PUIS les données de
+       l'application. `size` est la taille demandée par l'appelant : on
+       agrège la taille de l'en-tête. */
+    size_t total = size + CDSM_SHM_HEADER_SIZE;
+
     // Création de la mémoire partagée
     int shm_fd = shm_open(shm_name, O_RDWR | O_CREAT, 0666);
     if (shm_fd == -1) {
@@ -175,8 +235,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
-    // Définition de la taille de la mémoire partagée
-    if (ftruncate(shm_fd, size) == -1) {
+    // Définition de la taille de la mémoire partagée (en-tête + données)
+    if (ftruncate(shm_fd, (off_t)total) == -1) {
         perror("ftruncate");
         shm_unlink(shm_name);
         close(shm_fd);
@@ -185,7 +245,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     }
 
     // Mapping de la mémoire partagée
-    shm_info->shm_ptr = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
+    shm_info->shm_ptr = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
     if (shm_info->shm_ptr == MAP_FAILED) {
         perror("mmap");
         shm_unlink(shm_name);
@@ -194,11 +254,53 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
+    /* En-tête interne : le robust mutex du segment (D-5).
+       Il est (re)posé à CHAQUE cdsm_init, ce qui referme le deadlock décrit
+       dans SESSION_CONTEXT §D-5. Un sémaphore POSIX nommé, lui, survivait au
+       processus dans /dev/shm et restait à 0 après un kill -9 : tous les
+       threads internes ET l'application se bloquaient alors à jamais.
+       Ici le verrou vit dans le segment — détruit avec lui, recréé au
+       démarrage — et un propriétaire mort est signalé EOWNERDEAD par le
+       noyau au lieu de bloquer. */
+    cdsm_shm_header_t *hdr = (cdsm_shm_header_t *)shm_info->shm_ptr;
+    memset(hdr, 0, CDSM_SHM_HEADER_SIZE);
+
+    pthread_mutexattr_t mattr;
+    int attr_rc = pthread_mutexattr_init(&mattr);
+    if (attr_rc == 0) attr_rc = pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED);
+    if (attr_rc == 0) attr_rc = pthread_mutexattr_setrobust(&mattr, PTHREAD_MUTEX_ROBUST);
+    if (attr_rc == 0) attr_rc = pthread_mutex_init(&hdr->shm_mtx, &mattr);
+    /* Le robust mutex conditionne toute la garantie D-5 : s'il est
+       indisponible, on refuse l'initialisation plutôt que de laisser
+       l'appelant croire que ses écritures sont protégées. */
+    if (attr_rc != 0) {
+        Log(LOG_ERR, "[libcdsm.c][cdsm_init] Impossible d initialiser le robust mutex du segment — initialisation refusee.");
+        if (attr_rc == 0) pthread_mutexattr_destroy(&mattr);
+        munmap(shm_info->shm_ptr, total);
+        shm_unlink(shm_name);
+        close(shm_fd);
+        free(shm_info);
+        return NULL;
+    }
+    pthread_mutexattr_destroy(&mattr);
+
+    hdr->magic     = CDSM_SHM_MAGIC;
+    hdr->version   = CDSM_SHM_VERSION;
+    hdr->data_size = size;
+    hdr->reserved  = 0;
+
+    /* shm_ptr pointe sur les DONNÉES de l'application, jamais sur l'en-tête :
+       la disposition mémoire vue par l'appelant est inchangée. */
+    shm_info->shm_ptr = (void *)((unsigned char *)shm_info->shm_ptr + CDSM_SHM_HEADER_SIZE);
+    shm_info->shm_mtx = &hdr->shm_mtx;   /* usage interne, cf. cdsm_shm_lock */
+
     /* Réinitialisation proactive du segment :
        Objectif: éviter de relire des valeurs résiduelles si un précédent
        processus s'est terminé brutalement sans cdsm_cleanup.
        Le vrai contenu cohérent sera ensuite reçu (snapshot) si d'autres
-       noeuds existent; sinon, on part d'un état propre vide. */
+       noeuds existent; sinon, on part d'un état propre vide.
+       On ne touche QUE les données : l'en-tête et son verrou viennent d'être
+       posés. */
     memset(shm_info->shm_ptr, 0, size);
 
     // Fermeture du descripteur de fichier
@@ -220,22 +322,17 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     shm_info->first_scan_done = 0;
     if (pthread_mutex_init(&shm_info->lock, NULL) != 0) {
         perror("pthread_mutex_init");
-        sem_unlink(sem_name);
-        munmap(shm_info->shm_ptr, size);
+        /* shm_ptr a déjà été décalé sur les données : on repart de l'en-tête
+           pour désmapper la TOTALITE (en-tête + données). */
+        munmap((unsigned char *)shm_info->shm_ptr - CDSM_SHM_HEADER_SIZE, total);
         shm_unlink(shm_name);
         free(shm_info);
         return NULL;
     }
 
-    // Création du sémaphore
-    shm_info->shm_sem = sem_open(sem_name, O_RDWR | O_CREAT, 0666, 1);
-    if (shm_info->shm_sem == SEM_FAILED) {
-        perror("sem_open");
-        munmap(shm_info->shm_ptr, size);
-        shm_unlink(shm_name);
-        free(shm_info);
-        return NULL;
-    }
+    /* Le sémaphore nommé a disparu (D-5) : le verrou vit dans le segment,
+       il n'y a donc plus rien à ouvrir ici. shm_sem reste NULL, et
+       shm_mtx pointe sur le robust mutex posé plus haut. */
 
     // Démarrage des threads (diffusion, réception, scan IPs)
     pthread_create(&shm_info->token_thread, NULL, token_listener_thread, shm_info); // listener jeton (port+2)
@@ -356,13 +453,11 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
 // Fonction pour arrêter le thread et nettoyer les ressources
 void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     char shm_name[BUFLEN1];
-    char sem_name[BUFLEN1];
     /* Les noms portent le token ET le port : l'identité d'un cluster est le
        couple (token, port) (cf. README). Sans le port, deux clusters distincts
        partageant le même token s'écrasent mutuellement (le memset de cdsm_init
        effacerait l'état de l'autre processus local). */
     snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s_%d",token,port);
-    snprintf(sem_name,sizeof(sem_name),"/cdsm_sem_%s_%d",token,port);
 
     if (shm_info) {
     cdsm_global_stop = 1;
@@ -377,17 +472,24 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
             shm_info->listener_fd = -1;
         }
     pthread_join(shm_info->shm_thread, NULL);  // Attendre la fin du thread 1
-    pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2 
+    pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2
     pthread_join(shm_info->shm_thread3, NULL); // Attendre la fin du thread 3
     pthread_join(shm_info->token_thread, NULL); // Attendre fin listener jeton
     pthread_join(shm_info->handshake_thread, NULL); // Attendre fin listener handshake
 
         // Nettoyage des ressources
         cdsm_peers_free();
-    sem_close(shm_info->shm_sem);
     pthread_mutex_destroy(&shm_info->lock);
-        sem_unlink(sem_name);
-        munmap(shm_info->shm_ptr, shm_info->shm_size);
+        /* D-5 : le robust mutex vit dans le segment, il est détruit avec
+           lui — pas de sem_close/sem_unlink, et rien à libérer ici. */
+        if (shm_info->shm_mtx) {
+            pthread_mutex_destroy(shm_info->shm_mtx);
+            shm_info->shm_mtx = NULL;
+        }
+        /* shm_ptr pointe sur les données : on repart de l'en-tête pour
+           désmapper la totalité mmapée. */
+        munmap((unsigned char *)shm_info->shm_ptr - CDSM_SHM_HEADER_SIZE,
+               shm_info->shm_size + CDSM_SHM_HEADER_SIZE);
         shm_unlink(shm_name);
         if (shm_info->pending_init) {
             for (int i=0;i<shm_info->pending_init_count;i++) free(shm_info->pending_init[i]);

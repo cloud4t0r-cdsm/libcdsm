@@ -19,6 +19,9 @@ extern cdsm_shm_info_t* cdsm_current_instance;
 
 // Accès global à la structure partagée pour flush init (exposé via prototypes existants)
 extern char *find_local_ip_in_network_cidr(const char *);
+/* Verrou de la SHM : robuste au crash (D-5), remplace sem_wait/sem_post. */
+extern int cdsm_shm_lock(cdsm_shm_info_t *);
+extern int cdsm_shm_unlock(cdsm_shm_info_t *);
 
 // Variables globales
 extern int has_jeton;
@@ -96,9 +99,9 @@ void cdsm_flush_pending_init() {
     void *copy = malloc(inst->shm_size);
     int shm_non_vide = 0;
     if (copy) {
-        sem_wait(inst->shm_sem);
+        cdsm_shm_lock(inst);
         memcpy(copy, inst->shm_ptr, inst->shm_size);
-        sem_post(inst->shm_sem);
+        cdsm_shm_unlock(inst);
         for (size_t bi=0; bi < inst->shm_size; ++bi) {
             if (((unsigned char*)copy)[bi] != 0) { shm_non_vide = 1; break; }
         }

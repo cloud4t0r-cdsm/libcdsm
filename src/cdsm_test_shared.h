@@ -10,7 +10,6 @@
 
 #include <stdint.h>
 #include <string.h>
-#include <semaphore.h>
 #include "libcdsm.h"
 
 #define CDSM_TEST_TOKEN   "CDSMTEST123"  /* identique sur tous les noeuds */
@@ -27,9 +26,14 @@ typedef struct {
 
 /* Verrou LOCAL autour de la SHM : les threads internes de la lib y accèdent
  * aussi (réception de snapshots, calcul CRC). On encadre donc tout accès
- * applicatif par ces helpers. NB : ce sémaphore est local à la machine, il
- * ne fournit PAS d'exclusion mutuelle distribuée. */
-static inline void cdsm_test_lock(cdsm_shm_info_t *h)   { if (h && h->shm_sem) sem_wait(h->shm_sem); }
-static inline void cdsm_test_unlock(cdsm_shm_info_t *h) { if (h && h->shm_sem) sem_post(h->shm_sem); }
+ * applicatif par ces helpers. NB : ce verrou est local à la machine, il
+ * ne fournit PAS d'exclusion mutuelle distribuée.
+ *
+ * D-5 : depuis la v2 de l'API, le verrou est un robust mutex logé DANS le
+ * segment. Il survit donc au crash d'un processus : le suivant qui le prend
+ * récupère la main (EOWNERDEAD) au lieu de se bloquer à jamais. C'est ce que
+ * fait cdsm_shm_lock() ; un sem_wait() sur l'ancien shm_sem ne le fait pas. */
+static inline void cdsm_test_lock(cdsm_shm_info_t *h)   { (void)cdsm_shm_lock(h); }
+static inline void cdsm_test_unlock(cdsm_shm_info_t *h) { (void)cdsm_shm_unlock(h); }
 
 #endif /* CDSM_TEST_SHARED_H */

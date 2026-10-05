@@ -17,6 +17,9 @@
 extern void Log(unsigned short int mode,char *message);
 extern int establish_connection(connection_info_t* , const char* , int );
 extern char *find_local_ip_in_network_cidr(const char *);
+/* Verrou de la SHM : robuste au crash (D-5), remplace sem_wait/sem_post. */
+extern int cdsm_shm_lock(cdsm_shm_info_t *);
+extern int cdsm_shm_unlock(cdsm_shm_info_t *);
 void* update_shm(void* ); 
 
 //Globales
@@ -165,11 +168,11 @@ void* update_shm(void* arg) {
                         size_t plain_len = (size_t)orig_size32;
                         unsigned char *plain = cdsm_decrypt_uncompress(cipher_ptr, cipher_size32, &plain_len, key, iv, (size_t)orig_size32);
                         if (plain && plain_len == (size_t)orig_size32) {
-                            sem_wait(shm_info->shm_sem);
+                            cdsm_shm_lock(shm_info);
                             size_t copy_len = plain_len < shm_info->shm_size ? plain_len : shm_info->shm_size;
                             memcpy(shm_info->shm_ptr, plain, copy_len);
                             if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
-                            sem_post(shm_info->shm_sem);
+                            cdsm_shm_unlock(shm_info);
                             pthread_mutex_lock(&shm_info->lock);
                             if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
                             pthread_mutex_unlock(&shm_info->lock);

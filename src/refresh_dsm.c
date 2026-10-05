@@ -20,6 +20,9 @@ extern int establish_connection(connection_info_t* , const char* , int );
 extern void wait_for_jeton();
 extern void release_jeton();
 extern char *find_local_ip_in_network_cidr(const char *);
+/* Verrou de la SHM : robuste au crash (D-5), remplace sem_wait/sem_post. */
+extern int cdsm_shm_lock(cdsm_shm_info_t *);
+extern int cdsm_shm_unlock(cdsm_shm_info_t *);
 static void broadcast_shm_to_cluster(void* data, size_t size);
 /* La gestion des échecs par IP est désormais portée par cdsm_peer_t (voir
    peers.c) : un seul tableau structuré au lieu de trois tableaux parallèles
@@ -126,10 +129,10 @@ void* update_dsm(void* arg) {
     while (!shm_info->stop_thread) {
         extern void cdsm_maybe_trigger_reelection();
         cdsm_maybe_trigger_reelection();
-        sem_wait(shm_info->shm_sem);
+        cdsm_shm_lock(shm_info);
         unsigned long current_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
         if (!previous_crc) previous_crc = current_crc;
-        sem_post(shm_info->shm_sem);
+        cdsm_shm_unlock(shm_info);
 
         int changed = (current_crc != previous_crc);
         /*if (changed) {
@@ -183,9 +186,9 @@ void* update_dsm(void* arg) {
                            l'envoi. cdsm_flush_pending_init() fait déjà ainsi. */
                         void *snapshot = malloc(shm_info->shm_size);
                         if (snapshot) {
-                            sem_wait(shm_info->shm_sem);
+                            cdsm_shm_lock(shm_info);
                             memcpy(snapshot, shm_info->shm_ptr, shm_info->shm_size);
-                            sem_post(shm_info->shm_sem);
+                            cdsm_shm_unlock(shm_info);
 
                             // Incrémenter epoch avant diffusion
                             pthread_mutex_lock(&shm_info->lock);

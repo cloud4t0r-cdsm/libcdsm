@@ -71,12 +71,12 @@ typedef struct { lab_shm_t snap; unsigned long long epoch; int init; int coheren
 static void fill_pad(void) {
     unsigned char *pad = ((lab_shm_t *)H->shm_ptr)->pad;
     unsigned int st = 12345u;
-    sem_wait(H->shm_sem);
+    cdsm_shm_lock(H);
     for (size_t i = 0; i < PAD_SIZE; i++) {
         st = st * 1103515245u + 12345u;
         pad[i] = (unsigned char)(st >> 16);
     }
-    sem_post(H->shm_sem);
+    cdsm_shm_unlock(H);
 }
 
 static void observe(obs_t *o) {
@@ -84,9 +84,9 @@ static void observe(obs_t *o) {
     o->epoch = H->shm_epoch;
     o->init  = H->shm_initialized;
     pthread_mutex_unlock(&H->lock);
-    sem_wait(H->shm_sem);
+    cdsm_shm_lock(H);
     memcpy(&o->snap, H->shm_ptr, sizeof(o->snap));
-    sem_post(H->shm_sem);
+    cdsm_shm_unlock(H);
 
     o->coherent = 1;
     for (int i = 1; i < PAT_N; i++) {
@@ -120,12 +120,12 @@ static int differs(const obs_t *a, const obs_t *b) {
 }
 
 /* Ecriture. slow_us > 0 : les octets du pattern sont ecrits un par un avec
-   `slow_us` microsecondes d'ecart, semaphore tenu. Une lecture concurrente non
+   `slow_us` microsecondes d'ecart, verrou tenu. Une lecture concurrente non
    verrouillee voit alors un pattern melange. */
 static void do_write(unsigned int word, const char *who, int slow_us) {
     lab_shm_t *m = (lab_shm_t *)H->shm_ptr;
     unsigned char v = (unsigned char)(word & 0xFF);
-    sem_wait(H->shm_sem);
+    cdsm_shm_lock(H);
     m->seq++;
     m->word = word;
     snprintf(m->who, sizeof(m->who), "%s", who);
@@ -134,7 +134,7 @@ static void do_write(unsigned int word, const char *who, int slow_us) {
     } else {
         for (int i = 0; i < PAT_N; i++) { m->pattern[i] = v; usleep((useconds_t)slow_us); }
     }
-    sem_post(H->shm_sem);
+    cdsm_shm_unlock(H);
 }
 
 int main(int argc, char **argv) {

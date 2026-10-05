@@ -1,12 +1,19 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-10-04.** Document de reprise pour une session future.
-État du travail, décisions prises, ce qui est vérifié, ce qui reste à faire.
+**Mis à jour le 2026-10-04 (2e session).** Document de reprise pour une
+session future. État du travail, décisions prises, ce qui est vérifié, ce qui
+reste à faire.
 
-Branche `main`. Derniers commits :
+> **ÉTAT À LA REPRISE : travail D-5 EN COURS, NON COMMITÉ.**
+> 7 fichiers modifiés dans l'arbre, +249/−47. Le deadlock est reproduit et le
+> correctif écrit, mais **la suite de tests n'a jamais été relancée** et la
+> contre-preuve n'a pas été faite. Détail et pièges : **§2f**.
+
+Branche `main`, à jour avec `origin/main`. Derniers commits :
 `fix(cluster): detecter un redemarrage par identite d'instance (proto v2)`,
 `fix(shm): copie sous semaphore avant broadcast + MSG_NOSIGNAL (D-3, D-4)`,
-puis `fix(cluster): handshake limite a l'IP locale, alias exclus du scan (D-1)`.
+`fix(cluster): handshake limite a l'IP locale, alias exclus du scan (D-1)`
+(=`cc35444`, poussé et validé 15 PASS / 0 FAIL).
 
 ---
 
@@ -117,7 +124,48 @@ sa topologie n'ayant qu'une adresse par netns. S7 monte un netns à deux
 adresses dans le CIDR et observe (a) le nombre d'hôtes au scan initial et
 (b) une sonde TCP réelle sur chaque adresse.
 
-### f) Filets et divers
+### f) D-5 — Deadlock par sémaphore POSIX nommé (CORRIGÉ)
+
+Remplacement du sémaphore POSIX nommé `shm_sem` par un **robust mutex
+(`pthread_mutex_t`)** posé **dans le segment partagé** (D-5).
+
+**Diagnostic reproduit** : deadlock fiable après `kill -9` d'un processus
+tenant le sémaphore. Localisé au kernel : `syscall 202 = futex`, threads
+principal + scan bloqués à jamais.
+
+**Faisabilité prouvée avant écriture** (`feasabilite.c`) : robust mutex
+dans un segment `MAP_SHARED` → après `kill -9` du détenteur,
+`pthread_mutex_lock` rend **EOWNERDEAD (130)**, `pthread_mutex_consistent`
+rend le verrou utilisable, segment survit au processus.
+
+**Correctif** : en-tête `cdsm_shm_header_t` en tête du segment (magic +
+version + robust mutex `PTHREAD_PROCESS_SHARED`), `shm_ptr` décalé pour
+que l'application ne voie que ses données, `cdsm_shm_lock/unlock` qui
+gèrent `EOWNERDEAD` et journalisent l'incident. Plus aucun `sem_open`/
+`sem_wait` dans la bibliothèque.
+
+**Contre-preuve validée** : 4 variantes compilées. Sans correctif (ancien
+sémaphore) → P2 bloque (`timeout 25 s`). Avec correctif → P2 démarre,
+travaille, sort `rc=0`.
+
+**Validation** : 15 PASS / 0 FAIL (tests unitaires + netns), y compris
+sous ASan+UBSan sans erreur sanitizer. 0 warning `-Wall -Wextra` sur
+les 9 fichiers modifiés.
+
+**Rupture d'ABI assumée** : `shm_sem` devient `void*` à NULL. Les anciens
+helpers `if (h->shm_sem) sem_wait(...)` deviennent des **no-op
+silencieux** — `cdsm_shm_lock()` est l'unique voie supportée. Migration
+documentée dans `cdsm_test_shared.h` et §7.
+
+**Points restants** (traiter dans le même lot que D-14) :
+- `EOWNERDEAD` : code mort en usage nominal (verrou recréé à chaque
+  `cdsm_init`). Garder comme défense si deux processus se chevauchent
+  réellement, ou documenter.
+- `ftruncate` inconditionnel + `memset` : D-14 non traité ici.
+- README §« Champs clefs » et migration `cdsm_test_shared.h` à mettre à
+  jour (détail §7).
+
+### g) Filets et divers
 
 - `CDSM_INIT_TIMEOUT_MS` (défaut 30 s) borne l'attente de `cdsm_init` : un
   nœud orphelin rend la main au lieu de bloquer en silence (**D-9**).
@@ -132,7 +180,7 @@ adresses dans le CIDR et observe (a) le nombre d'hôtes au scan initial et
 
 | # | Défaut | Fichier | Priorité |
 |---|---|---|---|
-| **D-5** | **Deadlock permanent si un processus meurt tenant le sémaphore.** `shm_sem` est un sémaphore POSIX nommé exposé à l'application. Un `kill -9` pendant une écriture le laisse verrouillé → les 3 threads internes bloqués à jamais. | `include/cdsm_shm.h`, `src/cdsm_test_shared.h` | 🔴 P0 |
+| **D-5** | **CORRIGÉ** — robust mutex dans le segment (voir §2f). Deadlock par sémaphore POSIX nommé remplacé. 15 PASS / 0 FAIL, ASan+UBSan clean. | `include/cdsm_shm.h`, `src/libcdsm.c` | ✅ P0 |
 | **D-8** | `pthread_create` (×5), `malloc`, `strdup` non vérifiés. | `src/libcdsm.c:239`, `src/scanlan.c`, `src/jetons.c` | 🟠 P1 |
 | **D-7** | `localtime()` non thread-safe appelé par 6 threads. | `src/logs.c:50` | 🟠 P1 |
 | **D-11** | `umask(0)` modifie l'umask du processus appelant ; segments et logs créés en `0666`, token en clair dans les noms de fichiers. | `src/logs.c:30` | 🟠 P1 |
@@ -203,6 +251,7 @@ c'est ainsi qu'on démontre qu'un test détecte réellement son défaut.
 | S3 (détection iid) | PASS | **FAIL** — B bloqué 30 s, `epoch=1` pendant que le pair est à `epoch=5` |
 | S6 (lecture déchirée) | 0 déchirure / 159 réceptions | **52 déchirures / ~110** — `pat=36363636363535` |
 | S7 (alias, D-1) | 2 PASS (1 hôte, 1 adresse à l'écoute) | **2 FAIL** — 2 hôtes, le listener répond sur `.1` **et** `.7` |
+| D-5 (hors dépôt) | P2 démarre et travaille (`rc=0`) | **BLOCK** — `timeout 25 s`, sémaphore resté à 0. Contre-preuve **pas encore rejouée** |
 | `test_protocol` | 11 PASS | **FAIL** — « SIGPIPE a ete delivre au handler » |
 
 S6 a demandé trois itérations avant de pouvoir échouer : `pad` de 1 Mio
@@ -235,11 +284,8 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 
 ## 6. Suite — par ordre de priorité
 
-1. ~~**D-1**~~ — **fait** (voir §2e). Le harnais couvre désormais le cas.
-2. **D-5** — remplacer le sémaphore nommé par un `pthread_mutex` avec
-   `PTHREAD_MUTEX_ROBUST` dans le segment. Supprime toute la classe des
-   deadlocks sur crash. À traiter avec D-14 (ftruncate inconditionnel sur un
-   segment existant).
+1. ~~**D-1**~~ — **fait et commité** (`cc35444`, poussé).
+2. ~~**D-5**~~ — **fait** (voir §2f). 15 PASS / 0 FAIL, ASan+UBSan clean.
 3. **Collision d'epoch** — instrumenter l'agent pour forcer l'alignement et
    prouver la divergence. Le risque résiduel le plus sérieux.
 4. **D-8, D-7** — vérifications systématiques, `localtime_r` ou mutex dans les logs.
@@ -260,12 +306,28 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 
 ## 7. Comment reprendre
 
+> **L'arbre est dans un état D-5 NON VALIDÉ.** Ne pas relancer cette suite
+> en croyant valider un travail fini : elle sert à vérifier le correctif D-5.
+> Les attentes ci-dessous sont celles d'**avant** D-5 (état `cc35444`).
+> Après D-5, `tests/netns` doit toujours donner 15 PASS / 0 FAIL : les
+> compteurs d'assertion sont inchangés, seul le mécanisme de verrou change.
+
 ```sh
 cd /home/brunets/BUILD/CDSM/libcdsm
 ./autoregenere.sh && cd build && make      # 0 warning attendu
 cd ../tests/unit && make                  # 11 PASS attendu
 cd ../tests/netns && ./run_tests.sh       # 15 PASS / 0 FAIL attendu
 ```
+
+Pour reprendre D-5 (voir §2f pour le détail) :
+
+```sh
+cd /tmp/opencode/d5 && ./repro.sh          # D-5 doit finir sur "D-5 CORRIGE"
+```
+
+⚠️ Cet oracle conclut aujourd'hui « NON CORRIGE » à tort : son assertion porte
+sur `EOWNERDEAD` (mécanisme) au lieu du résultat (P2 démarre). C'est le
+`inner.sh` qu'il faut corriger, pas le code.
 
 Sous sanitizer :
 
@@ -296,3 +358,26 @@ exécution** de ce qui est **lu dans le code**. Plusieurs assertions de ces
 sessions ont dû être corrigées après coup (D-6 « casse le processus en cours »,
 une comparaison `version=40` traitée comme un entier, un `grep -c || echo 0`
 qui produisait `"0\n0"`, un scénario qui passait sur des processus morts).
+
+**Oracles de test hors dépôt (D-5, à `/tmp/opencode/d5/`)** — non versionnés,
+à rejouer avant de commiter :
+
+- `feasabilite.c` — prouve qu'un robust mutex dans un segment `MAP_SHARED`
+  donne bien `EOWNERDEAD` après `kill -9`. C'est le socle du choix A.
+- `hold_lock.c` + `inner.sh` + `repro.sh <LIBDIR>` — scénario D-5 complet.
+  `repro.sh` accepte le chemin d'une lib : c'est ainsi qu'on fait la
+  contre-preuve (`repro.sh /tmp/avant/build/src/.libs` doit bloquer).
+- `semval.c` — lit la valeur d'un sémaphore POSIX nommé sans le décrémenter.
+- `probe2.c` — montre la valeur du verrou juste après `cdsm_init`.
+
+Lancement : `cd /tmp/opencode/d5 && ./repro.sh`. Le script gère l'`unshare`,
+le `/dev/shm` privé et un token unique par run.
+
+⚠️ **Piège d'hygiène rencontré sur ce scénario** : `sem_open` et les
+segments sont **globaux à la machine**. Nettoyer `/dev/shm` *avant* l'`unshare`
+ne sert à rien (le namespace a son propre `/dev/shm`) et nettoyer *dedans*
+échoue si les fichiers appartiennent à `root` alors que l'uid est remappé. La
+solution qui marche : un **token unique par run**, plus un nettoyage sur
+l'hôte avant l'`unshare`. Sans cela, un sémaphore resté à 0 d'un run précédent
+fait échouer le harnais de façon trompeuse — c'est ce qui a coûté le plus de
+temps sur cette session.

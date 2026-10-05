@@ -1,12 +1,59 @@
-// Structure pour stocker les informations de la mémoire partagée
+// cdsm_shm.h — Structure d'information de la mémoire partagée
 #ifndef CDSM_SHM_H
 #define CDSM_SHM_H
 #include <pthread.h>
-#include <semaphore.h>
+#include <stddef.h>
+#include <stdint.h>
+
+/* ================================================================
+ *  VERROU DE LA SHM — rupture d'ABI (v2)
+ * ================================================================
+ *  Jusqu'à v1, `shm_sem` était un `sem_t*` (sémaphore POSIX nommé) et les
+ *  applications protégeaient leurs accès par :
+ *
+ *      sem_wait(h->shm_sem);  ...  sem_post(h->shm_sem);
+ *
+ *  Un `kill -9` pendant l'écriture laissait le sémaphore à 0 dans /dev/shm :
+ *  il survivait au processus, et TOUT nœud suivant se bloquait à jamais
+ *  dessus (les 3 threads internes, mais aussi l'application). C'est le
+ *  défaut D-5.
+ *
+ *  Le sémaphore nommé est remplacé par un **robust mutex placé dans le
+ *  segment lui-même** (D-5). Un robust mutex a deux propriétés que le
+ *  sémaphore n'avait pas :
+ *    - il est détecté comme "propriétaire mort" par le noyau : le prochain
+ *      `pthread_mutex_lock` rend EOWNERDEAD au lieu de bloquer, donc aucun
+ *      deadlock n'est possible après un crash ;
+ *    - il vit dans le segment, donc il est recreé à chaque `cdsm_init`
+ *      au lieu d'être hérité d'un processus mort.
+ *
+ *  PORTABILITÉ : `pthread_mutex_t` est un type **d'implémentation**. Deux
+ *  nœuds ne partagent le mutex qu'au sein d'une MACHINE (le segment SHM est
+ *  local, cf. README §contrainte de co-location), donc même sur du matériel
+ *  hétérogène un nœud ne verrouille jamais le mutex d'un autre. Le mutex
+ *  n'est donc jamais traversé par le réseau.
+ *
+ *  >> MIGRATION OBLIGATOIRE <<
+ *  Remplacer dans le code applicatif :
+ *      sem_wait(h->shm_sem)   ->  cdsm_shm_lock(h)
+ *      sem_post(h->shm_sem)   ->  cdsm_shm_unlock(h)
+ *  `shm_sem` reste dans la structure pour compatibilité binaire de la
+ *  disposition mémoire, mais vaut NULL : le test `if (h && h->shm_sem)`
+ *  que faisaient les anciens helpers devient un no-op SILENCIEUX, ce qui
+ *  laisserait l'application sans protection. C'est pourquoi `cdsm_shm_lock`
+ *  est l'unique voie supportée. */
+
 typedef struct {
-    void* shm_ptr;         // Pointeur vers la mémoire partagée
-    size_t shm_size;       // Taille de la mémoire partagée
-    sem_t* shm_sem;        // Sémaphore pour synchroniser les accès
+    void* shm_ptr;         // Pointeur vers la mémoire partagée (données applicatives)
+    size_t shm_size;       // Taille de la mémoire partagée (données seules, hors en-tête)
+    /* DEPRECATE (v2) : toujours NULL. Le verrou est désormais dans le segment,
+       accessible par cdsm_shm_lock()/cdsm_shm_unlock(). Un appelant qui teste
+       `if (h->shm_sem)` croit verrouiller alors qu'il ne verrouille pas. */
+    void* shm_sem;         // @deprecated
+    /* Robust mutex du segment (D-5). Pointeur vers l'en-tête interne.
+       Usage concurrent par les 5 threads internes : ne pas y toucher
+       directement, passer par cdsm_shm_lock()/cdsm_shm_unlock(). */
+    pthread_mutex_t *shm_mtx;
     pthread_t shm_thread;  // Thread pour les mises à jour dsm
     pthread_t shm_thread2;  // Thread pour les mises à jour shm
     pthread_t shm_thread3;  // Thread pour les mises à jour des ips des noeuds du cluster
@@ -26,5 +73,45 @@ typedef struct {
     int shm_initialized;          // flag: contenu significatif déjà appliqué (local ou distant)
     int first_scan_done; /* marque la complétion du premier scan réseau */
 } cdsm_shm_info_t;
+
+/* ================================================================
+ *  En-tête interne posé par la bibliothèque EN TÊTE du segment.
+ *  L'application ne le voit jamais : cdsm_init décale shm_ptr de
+ *  sizeof(cdsm_shm_header_t) et arrondit au multiple de l'alignement.
+ * ================================================================ */
+typedef struct {
+    uint32_t magic;        /* CDSM_SHM_MAGIC : le segment est bien à nous */
+    uint32_t version;      /* version de la disposition (pour migration)  */
+    size_t   data_size;    /* taille utile des données applicatives       */
+    size_t   reserved;     /* evolution future                           */
+    /* Le robust mutex doit être correctement aligné : on lui réserve un
+       emplacement après un bourrage d'alignement calculé par le
+       compilateur (_Alignas), ce qui évite toute hypothèse sur la taille. */
+    pthread_mutex_t shm_mtx;
+} cdsm_shm_header_t;
+
+#define CDSM_SHM_MAGIC   0x4344534Du  /* 'CDSM' */
+#define CDSM_SHM_VERSION 2u
+
+/* Octets d'en-tête : taille arrondie à l'alignement du mutex, pour que
+   shm_ptr reste correctement aligné pour les données de l'application. */
+#define CDSM_SHM_HEADER_SIZE \
+    ((sizeof(cdsm_shm_header_t) + 7u) & ~(size_t)7u)
+
+/* ================================================================
+ *  API de verrouillage (v2) — remplace sem_wait/sem_post
+ * ================================================================
+ *  Ces deux fonctions gèrent le cas EOWNERDEAD : si le propriétaire
+ *  précédent est mort en tenant le verrou, le noyau le signale au lieu de
+ *  nous laisser bloqués. On remet alors le verrou en état "consistent" et
+ *  on journalise l'incident, car la section critique a pu être interrompue
+ *  en plein milieu par le crash. */
+
+/* Prend le verrou de la SHM. Retourne 0, ou -1 si l'instance est invalide.
+   Ne bloque pas indéfiniment : si le propriétaire est mort, il répare. */
+int  cdsm_shm_lock(cdsm_shm_info_t *h);
+
+/* Relâche le verrou. Retourne 0, ou -1 si l'instance est invalide. */
+int  cdsm_shm_unlock(cdsm_shm_info_t *h);
 
 #endif // CDSM_SHM_H
