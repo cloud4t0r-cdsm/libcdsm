@@ -498,6 +498,50 @@ sc_alias_self() {
     exec 7>&- 2>/dev/null || true
 }
 
+sc_size_mismatch() {
+    say "S8 - B relance avec une SHM PLUS GRANDE : A doit rejeter, pas tronquer (D-14)"
+    if [ ! -d "$WORK/A" ]; then ko "S8 depend de S1 (topologie absente)"; return; fi
+
+    node_kill A; node_kill B
+    sleep 0.5
+    node_start A "$CIDR" "$PORT" A "$TOKEN"
+    # B ne recevra AUCUN snapshot compatible (tailles differentes) : il ne
+    # rendra la main qu'au timeout d'init — borne a 12 s pour le scenario.
+    CDSM_INIT_TIMEOUT_MS=12000 node_start B "$CIDR" "$PORT" B "$TOKEN" 64  # segment de B : 64 octets de plus
+
+    local t0=$SECONDS ra="" rb=""
+    while [ $((SECONDS-t0)) -lt 45 ]; do
+        grep -q 'LAB A ready' "$WORK/A/node.log" 2>/dev/null && ra=1
+        grep -q 'LAB B ready' "$WORK/B/node.log" 2>/dev/null && rb=1
+        [ -n "$ra" ] && [ -n "$rb" ] && break
+        sleep 0.3
+    done
+    if [ -z "$ra" ] || [ -z "$rb" ]; then
+        ko "S8 : au moins un noeud n'a pas initialise"
+        dump_node A; dump_node B
+        return
+    fi
+    ok "les deux noeuds tournent avec des tailles SHM differentes"
+
+    # B produit un etat. Sans le correctif, A copiait les 128 premiers octets
+    # du payload de 192 : troncature silencieuse, l'etat de B « passait ».
+    # Avec le correctif : rejet trace avant dechiffrement, rien n'est applique.
+    node_send B "w bbbb B-taille-differente"
+    sleep 3
+    if grep -q 'taille SHM incompatible' "$WORK"/A/libcdsmlog_*.err 2>/dev/null; then
+        ok "A a trace le rejet (taille SHM incompatible)"
+    else
+        ko "A n'a trace aucun rejet de taille"
+    fi
+
+    node_send A "r"; sleep 1
+    if grep -qE 'word=0x0000BBBB' "$WORK/A/node.log"; then
+        ko "A a applique l'etat de B malgre les tailles differentes -> troncature silencieuse"
+    else
+        ok "A n'a pas applique l'etat de B (pas de troncature silencieuse)"
+    fi
+}
+
 sc_cleanup_shutdown() {
     say "S5 - arret propre des deux noeuds (cdsm_cleanup)"
     node_send A "q"; node_send B "q"
@@ -534,7 +578,7 @@ main() {
     # S5 arrete les deux noeuds : il doit rester DERNIER, sinon les scenarios
     # suivants tourneraient avec des processus morts et leurs assertions
     # seraient vacuously vraies.
-    [ ${#want[@]} -eq 0 ] && want=(S1 S2 S3 S4 S6 S7 S5)
+    [ ${#want[@]} -eq 0 ] && want=(S1 S2 S3 S4 S6 S7 S8 S5)
 
     for s in "${want[@]}"; do
         case $s in
@@ -545,6 +589,7 @@ main() {
             S5) sc_cleanup_shutdown ;;
             S6) sc_torn_read ;;
             S7) sc_alias_self ;;
+            S8) sc_size_mismatch ;;
             *) info "scenario inconnu : $s" ;;
         esac
     done

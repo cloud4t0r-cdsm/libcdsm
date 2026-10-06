@@ -147,6 +147,17 @@ void* update_shm(void* arg) {
                     // corruption taille
                 } else if (cipher_size32 < CDSM_AES_TAG_SIZE) {
                     // trop court pour contenir un tag GCM
+                } else if ((uint64_t)orig_size32 != (uint64_t)shm_info->shm_size) {
+                    /* D-14 : orig_size est la taille SHM de l'emetteur. Taille
+                       differente = structures applicatives differentes : la copie
+                       tronquerait (emetteur plus grand) ou complerait au zero
+                       (emetteur plus petit) SANS BRUIT — les deux noeuds croiraient
+                       converger avec des layouts differents. On rejette avant meme
+                       d'accepter l'epoch, et on journalise : l'operateur doit
+                       aligner la taille SHM sur tous les noeuds.
+                       Oracle : scenario S8 du harnais netns. */
+                    snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot REJETE: taille SHM incompatible (recue=%u, locale=%zu) — aligner la taille SHM sur tous les noeuds (epoch=%llu)\n", orig_size32, shm_info->shm_size, (unsigned long long)incoming_epoch);
+                    Log(LOG_ERR,buff);
                 } else {
                     unsigned char *cipher_ptr = ptr;
                     int accept = 0;

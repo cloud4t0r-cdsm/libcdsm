@@ -248,13 +248,26 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
-    // Définition de la taille de la mémoire partagée (en-tête + données)
-    if (ftruncate(shm_fd, (off_t)total) == -1) {
-        perror("ftruncate");
-        shm_unlink(shm_name);
-        close(shm_fd);
-        free(shm_info);
-        return NULL;
+    /* D-14 : ne toucher la taille que si nécessaire. Le pré-vol des ports
+       garantit qu'aucun processus VIVANT ne détient ce couple (token, port) :
+       un segment existant est un reste d'arrêt brutal et la remise à zéro est
+       légitime (décision SESSION_CONTEXT §5) — mais un redimensionnement doit
+       être visible au log, et un ftruncate de même taille est du bruit. */
+    struct stat stab;
+    off_t old_size = 0;
+    if (fstat(shm_fd, &stab) == 0) old_size = stab.st_size;
+    if (old_size != (off_t)total) {
+        if (old_size > 0) {
+            snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Segment existant redimensionne (%lld -> %zu octets) — reste d'un arret brutal, etat remis a zero.\n", (long long)old_size, total);
+            Log(LOG_WARN,buff);
+        }
+        if (ftruncate(shm_fd, (off_t)total) == -1) {
+            perror("ftruncate");
+            shm_unlink(shm_name);
+            close(shm_fd);
+            free(shm_info);
+            return NULL;
+        }
     }
 
     // Mapping de la mémoire partagée
@@ -276,6 +289,16 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
        démarrage — et un propriétaire mort est signalé EOWNERDEAD par le
        noyau au lieu de bloquer. */
     cdsm_shm_header_t *hdr = (cdsm_shm_header_t *)shm_info->shm_ptr;
+    /* D-14 : premier usage du champ data_size de l'en-tete — si le segment
+       existait deja avec notre magic et une taille utile differente, c'est
+       l'application qui a change de taille entre deux demarrages : l'etat
+       est ecarte (legitime, §5) mais la ligne doit tracer le changement.
+       Garde : on ne lit l'en-tete que si l'ancienne taille le permettait. */
+    if (old_size >= (off_t)CDSM_SHM_HEADER_SIZE &&
+        hdr->magic == CDSM_SHM_MAGIC && hdr->data_size != size) {
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Taille utile du segment changee (%zu -> %zu octets) — donnees precedentes ecartees.\n", hdr->data_size, size);
+        Log(LOG_WARN,buff);
+    }
     memset(hdr, 0, CDSM_SHM_HEADER_SIZE);
 
     pthread_mutexattr_t mattr;

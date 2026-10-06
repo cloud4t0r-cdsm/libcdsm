@@ -139,23 +139,29 @@ static void do_write(unsigned int word, const char *who, int slow_us) {
 
 int main(int argc, char **argv) {
     if (argc < 4) {
-        fprintf(stderr, "usage: %s <cidr> <port> <label> [token]\n", argv[0]);
+        fprintf(stderr, "usage: %s <cidr> <port> <label> [token] [shm_extra]\n", argv[0]);
+        fprintf(stderr, "  shm_extra : octets SUPPLEMENTAIRES dans le segment (S8, D-14)\n");
         return 2;
     }
     const char *cidr  = argv[1];
     int         port  = atoi(argv[2]);
     LBL               = argv[3];
     const char *token = (argc > 4) ? argv[4] : "CDSMTOKEN42";
+    /* S8 (D-14) : segment volontairement plus grand que lab_shm_t. Seule une
+       taille SUPERIEURE est supportee — le lab ecrit ses champs normalement,
+       les octets supplementaires ne servent qu'a desaligner la taille vue par
+       les pairs. */
+    size_t shm_extra = (argc > 5) ? (size_t)atoi(argv[5]) : 0;
 
     setvbuf(stdout, NULL, _IOLBF, 0);
 
-    H = cdsm_init(token, cidr, port, sizeof(lab_shm_t));
+    H = cdsm_init(token, cidr, port, sizeof(lab_shm_t) + shm_extra);
     if (!H) {
         printf("LAB %s init_failed cidr=%s port=%d\n", LBL, cidr, port);
         fflush(stdout);
         return 1;
     }
-    printf("LAB %s ready cidr=%s port=%d shm=%zu\n", LBL, cidr, port, sizeof(lab_shm_t));
+    printf("LAB %s ready cidr=%s port=%d shm=%zu\n", LBL, cidr, port, sizeof(lab_shm_t) + shm_extra);
     fflush(stdout);
 
     fill_pad();
