@@ -113,7 +113,7 @@ node_start() {   # node_start <A|B> <args agent...>
     # On conserve le descripteur d'ecriture : le processus relancant un noeud
     # (S3/S4) doit reutiliser le meme fd, sinon l'ancien reste ouvert sur le
     # FIFO detruit et l'agent est tue par SIGPIPE a sa premiere lecture.
-    eval "exec $fd<>&-"
+    eval "exec $fd<&-"
 
     nsenter --net="/proc/$anchor/ns/net" -- \
         unshare -m --propagation private -- \
@@ -254,7 +254,7 @@ sc_fast_restart() {
         # scan n'avait vu son absence, donc il n'etait jamais re-enfile dans
         # pending_init et aucun snapshot ne lui etait pousse.
         # CDSM_INIT_TIMEOUT_MS borne desormais ce blocage (filet D-9).
-        if grep -q 'TIMEOUT d' "$WORK/B/libcdsmlog_$TOKEN.log" 2>/dev/null; then
+        if grep -q 'TIMEOUT d' "$WORK"/B/libcdsmlog_*.log 2>/dev/null; then
             ko "B a fini par TIMEOUT (30 s) -> le timeout a rattrape le defaut, pas la detection"
             dump_node B
         else
@@ -269,7 +269,11 @@ sc_fast_restart() {
     # Motif volontairement sans accent : le fichier de log est ecrit par la lib
     # et l'encodage du caractere accentue n'est pas garanti par le locale.
     # Chemin absolu : le CWD du harnais n'est pas $WORK.
-    if grep -q 'initialiser : 10' "$WORK/A/libcdsmlog_$TOKEN.log" 2>/dev/null; then
+    # Glob et non nom literal : depuis D-11 le fichier porte le HASH du token
+    # (libcdsmlog_<sha256>.log), plus le token en clair — un grep sur
+    # "libcdsmlog_$TOKEN.log" ne trouvait jamais le fichier et faisait
+    # échouer l'assertion de facon deterministe (fausse cause du S3 « instable »).
+    if grep -q 'initialiser : 10' "$WORK"/A/libcdsmlog_*.log 2>/dev/null; then
         ok "A a detecte le redemarrage de B par changement d'iid (re-enfilement meme sans scan intermediaire)"
     else
         ko "A n'a pas re-enfile B : la detection par iid ne semble pas avoir joue"
