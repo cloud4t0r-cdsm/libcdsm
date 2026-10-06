@@ -9,6 +9,7 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include "cdsm_common.h"
+#include "cdsm_crypto.h"
 
 void Log(unsigned short int mode,char *message);
 
@@ -23,19 +24,30 @@ void Log(unsigned short int mode, char *message)
   char buff[BUFLEN10];
   char  err_file[BUFLEN2+1];
   char  log_file[BUFLEN2+1];
+  unsigned char token_hash[32];
+  char token_hash_hex[65];
 
-  snprintf(nlock,sizeof(nlock),"/tmp/libcdsmlog_%s.lck",token);
-  snprintf(log_file,sizeof(log_file),"libcdsmlog_%s.log",token);
-  snprintf(err_file,sizeof(err_file),"libcdsmlog_%s.err",token);
+  /* Hash du token pour les noms de fichiers (ne pas mettre le token en clair) */
+  unsigned char fixed_nonce[8] = "cdsmlog";  /* nonce fixe pour hash déterministe */
+  if (token && cdsm_sha256_nonce_token((unsigned char*)fixed_nonce, 8, token, token_hash) == 0) {
+      for (int i = 0; i < 32; i++) snprintf(token_hash_hex + i*2, 3, "%02x", token_hash[i]);
+  } else {
+      snprintf(token_hash_hex, sizeof(token_hash_hex), "unknown");
+  }
 
-  umask(0);
+  snprintf(nlock,sizeof(nlock),"/tmp/libcdsmlog_%s.lck",token_hash_hex);
+  snprintf(log_file,sizeof(log_file),"libcdsmlog_%s.log",token_hash_hex);
+  snprintf(err_file,sizeof(err_file),"libcdsmlog_%s.err",token_hash_hex);
 
-   if ((fdlock = open(nlock,O_CREAT|O_RDWR,S_IRWXU|S_IRWXG|S_IRWXO)) < 0) {
-       fprintf(stderr, "**** Impossible d ouvrir le fichier de verrou des logs: '%s': errno[%d]\n",
-               nlock,errno);
-       perror("open_nlock");
-       goto theend ;
-       }
+  /* umask(0) retiré : on utilise des permissions restrictives (0600) au lieu d'ouvrir
+     les permissions à tout le monde. Les fichiers sont créés avec les bons droits. */
+
+  if ((fdlock = open(nlock,O_CREAT|O_RDWR,S_IRUSR|S_IWUSR)) < 0) {
+      fprintf(stderr, "**** Impossible d ouvrir le fichier de verrou des logs: '%s': errno[%d]\n",
+              nlock,errno);
+      perror("open_nlock");
+      goto theend ;
+      }
 
 
 /* verrouillage de l ecriture dans les logs */

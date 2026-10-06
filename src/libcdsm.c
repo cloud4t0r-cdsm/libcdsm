@@ -227,8 +227,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
        agrège la taille de l'en-tête. */
     size_t total = size + CDSM_SHM_HEADER_SIZE;
 
-    // Création de la mémoire partagée
-    int shm_fd = shm_open(shm_name, O_RDWR | O_CREAT, 0666);
+    // Création de la mémoire partagée (0600 : accès propriétaire uniquement)
+    int shm_fd = shm_open(shm_name, O_RDWR | O_CREAT, 0600);
     if (shm_fd == -1) {
         perror("shm_open");
         free(shm_info);
