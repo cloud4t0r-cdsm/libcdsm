@@ -480,7 +480,7 @@ cd /home/brunets/BUILD/CDSM/libcdsm
 make clean-build 2>/dev/null      # repartir de zéro si build/ existe
 ./autoregenere.sh                 # autoreconf + configure + make dans build/
 cd build && make check            # 5 PASS / 0 FAIL attendu
-cd tests/netns && ./run_tests.sh  # 14 PASS / 1 FAIL attendu (S3 connu)
+cd tests/netns && ./run_tests.sh  # 15 PASS / 0 FAIL attendu
 ```
 
 Si `configure` râle (« source directory already configured »), c'est qu'un
