@@ -5,8 +5,8 @@ session future. État du travail, décisions prises, ce qui est vérifié, ce qu
 reste à faire.
 
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
-> INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3 — FAITS, COMMITÉS, VALIDÉS.**
-> Baseline courante : `make check` **5 PASS / 0 FAIL** ; netns **15 PASS / 0 FAIL**.
+> INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14 — FAITS, COMMITÉS, VALIDÉS.**
+> Baseline courante : `make check` **5 PASS / 0 FAIL** ; netns **18 PASS / 0 FAIL**.
 
 Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologique) :
 
@@ -26,6 +26,7 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `f6c6263` | Robustesse : timeout listener jeton, CIDR NULL, nettoyage err_init + 3 oracles |
 | `c689a6c` | Hygiène : parasites hors git, macros AX vendorees, install nettoyé |
 | `f25bcfa` | S3 : le harnais greppait un nom de log en clair (cassé par D-11) — baseline 15/0 restaurée |
+| `63687f7` | D-14 : rejet des snapshots de taille SHM différente + scénario S8 — baseline 18/0 |
 
 ---
 
@@ -320,6 +321,40 @@ l'existence est garantie (glob) ou vérifier cette existence.
 
 **Validation** : S1+S3 8 PASS/0 FAIL ×3 ; suite complète **15 PASS / 0 FAIL**.
 
+### p) D-14 — tailles SHM différentes : rejet explicite, plus de troncature silencieuse (`63687f7`)
+
+**Le danger** : deux nœuds dont la taille SHM diffère (déploiement hétérogène,
+upgrade partiel) « convergaient » silencieusement vers un état faux :
+`update_shm` copiait `min(taille_émetteur, taille_locale)` — troncature si
+l'émetteur est plus grand, padding zéro sinon. Les layouts applicatifs
+divergeaient sans bruit ni log, l'epoch était acceptée, tout le monde se
+croyait synchronisé.
+
+**Correctif (côté fil)** : `orig_size` (la taille SHM de l'émetteur, déjà
+présente dans l'en-tête de transport) est comparée à `shm_size` local **avant**
+l'acceptation de l'epoch et le déchiffrement. Désaccord = rejet journalisé en
+LOG_ERR (« taille SHM incompatible »). La taille ne fait pas partie de la
+frame chiffrée à rejeter silencieusement : c'est une erreur de déploiement,
+elle doit se voir.
+
+**Correctif (côté local)** : `ftruncate` seulement si la taille change (plus de
+syscall inutile sur le segment en place) ; le redimensionnement est tracé ; le
+champ `data_size` de l'en-tête (posé en D-5, jamais lu jusqu'ici) est enfin
+vérifié — changement de taille utile entre deux démarrages = ligne au log. Le
+`memset` de remise à zéro reste légitime (décision §5 : le pré-vol des ports
+garantit qu'aucun processus vivant ne détient le couple token/port).
+
+**Oracle** : scénario **S8** du harnais — B relancé avec un segment de 64
+octets de plus ; A doit tracer le rejet et ne rien appliquer. Le lab accepte
+un argument `shm_extra` ; B borne son timeout d'init (il ne recevra jamais de
+snapshot compatible, c'est le comportement attendu).
+
+**Contre-épreuve** : sans le correctif fil, S8 = **2 FAIL** et l'état de B est
+appliqué à A — la troncature silencieuse est démontrée, pas supposée.
+
+**Validation** : S1+S8 7/0 avec correctif, 5/2 sans ; suite complète
+**18 PASS / 0 FAIL** ; `make check` 5/0 ; lab ASan+UBSan sans erreur.
+
 ---
 
 ## 3. Défauts encore ouverts
@@ -331,7 +366,7 @@ l'existence est garantie (glob) ou vérifier cette existence.
 | **D-8** | **CORRIGÉ** (voir §2h) — vérifications `pthread_create`/`malloc`/`strdup` ajoutées, nettoyage en cas d'échec. | `src/libcdsm.c`, `src/scanlan.c`, `src/jetons.c` | ✅ P1 |
 | **D-7** | **CORRIGÉ** (voir §2h) — `localtime()` remplacé par `localtime_r()` thread-safe. | `src/logs.c` | ✅ P1 |
 | **D-11** | **CORRIGÉ** (voir §2i) — permissions 0600, `umask(0)` retiré, token hashé dans les noms de fichiers. | `src/logs.c`, `src/libcdsm.c` | ✅ P1 |
-| **D-14** | `shm_size` absent du header : deux nœuds de tailles différentes tronquent silencieusement. `ftruncate` inconditionnel + `memset` à l'init écrasent l'état d'un segment existant — interagit avec l'en-tête D-5. | `src/refresh_shm.c`, `src/libcdsm.c` | 🟡 P2 |
+| **D-14** | **CORRIGÉ** (voir §2p) — rejet journalisé des snapshots de taille différente (avant epoch/déchiffrement) ; `ftruncate` conditionnel + tracé ; `data_size` enfin vérifié. Oracle : scénario S8. | `src/refresh_shm.c`, `src/libcdsm.c` | ✅ P2 |
 | **D-12** | Clé et IV dérivés du même hash : `IV = SHA256(nonce‖token)[0..11]` est un préfixe de la clé. Correctif : HKDF avec deux labels. | `src/cdsm_crypto.c:16` | 🟡 P2 |
 | **D-13** | **Le handshake est une oracle de brute-force hors-ligne.** Serveur sans état : l'attaquant choisit son nonce et teste ses dictionnaires à vitesse maximale, sans limite de débit ni facteur de travail. Le README propose « remplacer par HMAC » — **ça n'aide pas**, c'est aussi bruteforcable. Seul un KDF lent (Argon2/PBKDF2) ou mTLS aide. | `src/handshake.c` | 🟡 P2 |
 
@@ -383,14 +418,15 @@ gcc -g -O1 -fsanitize=address,undefined -DHAVE_CONFIG_H -Ibuild -Iinclude -Isrc 
 ### `tests/netns` — intégration sur netns
 
 ```sh
-cd build/tests/netns && ./run_tests.sh     # 15 PASS / 0 FAIL attendu, ~8 min
+cd build/tests/netns && ./run_tests.sh     # 18 PASS / 0 FAIL attendu, ~9 min
 ```
 
-7 scénarios : convergence (S1), pureté de topologie (S2), redémarrage rapide
+8 scénarios : convergence (S1), pureté de topologie (S2), redémarrage rapide
 (S3), contrôle scan intermédiaire (S4), lecture déchirée (S6), alias locaux
-(S7), arrêt propre (S5). **Baseline courante : 15 PASS / 0 FAIL** — l'échec S3
-observé pendant une session était un bug du harnais (grep sur un nom de log
-en clair, cassé par D-11), corrigé en `f25bcfa`, voir §2o.
+(S7), tailles SHM différentes (S8), arrêt propre (S5). **Baseline courante :
+18 PASS / 0 FAIL** — l'échec S3 observé pendant une session était un bug du
+harnais (grep sur un nom de log en clair, cassé par D-11), corrigé en
+`f25bcfa`, voir §2o.
 S5 **doit rester dernier** : il arrête les nœuds, sinon les scénarios suivants
 tourneraient avec des processus morts et leurs assertions seraient *vacuously*
 vraies.
@@ -413,6 +449,7 @@ c'est ainsi qu'on démontre qu'un test détecte réellement son défaut.
 | S3 (détection iid) | PASS | **FAIL** — B bloqué 30 s, `epoch=1` pendant que le pair est à `epoch=5` |
 | S6 (lecture déchirée) | 0 déchirure / 159 réceptions | **52 déchirures / ~110** — `pat=36363636363535` |
 | S7 (alias, D-1) | 2 PASS (1 hôte, 1 adresse à l'écoute) | **2 FAIL** — 2 hôtes, le listener répond sur `.1` **et** `.7` |
+| S8 (tailles SHM, D-14) | 3 PASS (rejet tracé, rien d'appliqué) | **2 FAIL** — l'état de B est appliqué à A : troncature silencieuse |
 | D-5 (hors dépôt) | P2 démarre et travaille (`rc=0`) | **BLOCK** — `timeout 25 s`, sémaphore resté à 0. Contre-preuve **pas encore rejouée** |
 | `test_protocol` | 11 PASS | **FAIL** — « SIGPIPE a ete delivre au handler » |
 
@@ -453,12 +490,9 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
    **faits** (voir §2k–n).
 4. ~~**S3 intermittent**~~ — **fausse piste corrigée** (voir §2o) : c'était le
    harnais qui grepait un nom de log en clair, cassé par D-11. Baseline 15/0.
-5. **D-14** — `ftruncate`/`memset` inconditionnels à l'init : détruisent l'état
-   d'un segment existant (redémarrage sans `cdsm_cleanup`). Interagit avec
-   l'en-tête D-5 (`data_size` déjà posé dans le header, jamais vérifié).
-   Le `memset` de réinitialisation a une justification reconnue (§5) : le
-   correctif viserait le cas « segment laissé par un processus VIVANT », pas
-   celui du `kill -9`.
+5. ~~**D-14**~~ — **fait** (voir §2p) : rejet journalisé des snapshots de taille
+   différente, `ftruncate` conditionnel, `data_size` vérifié, scénario S8.
+   Baseline 18/0.
 6. **D-12** — clé et IV dérivés du même hash (`IV = préfixe de la clé`) :
    passer à HKDF avec deux labels.
 7. **D-13** — le handshake est une oracle de brute-force hors-ligne (nonce
@@ -480,7 +514,7 @@ cd /home/brunets/BUILD/CDSM/libcdsm
 make clean-build 2>/dev/null      # repartir de zéro si build/ existe
 ./autoregenere.sh                 # autoreconf + configure + make dans build/
 cd build && make check            # 5 PASS / 0 FAIL attendu
-cd tests/netns && ./run_tests.sh  # 15 PASS / 0 FAIL attendu
+cd tests/netns && ./run_tests.sh  # 18 PASS / 0 FAIL attendu
 ```
 
 Si `configure` râle (« source directory already configured »), c'est qu'un
