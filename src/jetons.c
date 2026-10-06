@@ -417,17 +417,22 @@ void cdsm_maybe_trigger_reelection() {
     if (cdsm_last_token_recv == 0) return;
     if ((now - cdsm_last_token_recv) > TIMEOUT_ROTATION) {
         char *local = find_local_ip_in_network_cidr(cidr);
-        CDSM_GLOBALS_RDLOCK();
+        /* Copier l'IP minimale SOUS le verrou de lecture : apres le unlock,
+           le thread de scan peut remplacer la table (cdsm_peers_replace_locked
+           fait free(cdsm_peers)) et min_ip devient un pointeur pendule. La
+           lire apres le unlock etait un use-after-free — reproduit sous ASan
+           (lecture jetons.c vs free peers.c), voir tests/unit/test_peers_race.c. */
         int should_elect = 0;
+        char min_copy[16] = "";
+        CDSM_GLOBALS_RDLOCK();
         const char *min_ip = (cdsm_peer_count > 0) ? cdsm_peers[0].ip : NULL;
-        if (local && min_ip && strcmp(local, min_ip) == 0) should_elect = 1;
+        if (local && min_ip && strcmp(local, min_ip) == 0) {
+            should_elect = 1;
+            snprintf(min_copy, sizeof(min_copy), "%s", min_ip);
+        }
         CDSM_GLOBALS_RDUNLOCK();
 
         if (should_elect) {
-            /* Copier l'IP minimale : `local` est libéré plus bas, le pointeur
-               `min_ip` ne doit donc pas être lu après le unlock. */
-            char min_copy[16];
-            snprintf(min_copy, sizeof(min_copy), "%s", min_ip);
             cdsm_relection_in_progress = 1;
             CDSM_GLOBALS_WRLOCK();
             has_jeton = 1;
