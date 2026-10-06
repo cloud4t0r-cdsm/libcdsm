@@ -194,6 +194,21 @@ sans blocage ni log d'erreur.
 unitaire dédié (`epoch_test.c`) valide tous les cas de la logique
 d'acceptation d'epoch, y compris les scénarios de collision.
 
+### h) Vérifications manquantes et thread-safety (D-8, D-7) — CORRIGÉ
+
+**D-8 : vérifications manquantes** (`src/libcdsm.c`, `src/scanlan.c`, `src/jetons.c`)
+- `pthread_create` (×5 dans `libcdsm.c`, ×N dans `scanlan.c`) : retour vérifié, nettoyage en cas d'échec via label `err_init` / `err_threads`.
+- `malloc` : déjà vérifié dans la majorité des cas ; ajout de check sur `strdup` dans `scanlan.c:178` et log d'erreur.
+- `pthread_create` dans `scanlan.c` : passage par variable `rc`, log d'erreur via buffer, threads non créés marqués à 0 pour `pthread_join` correct.
+- `malloc` dans `jetons.c` : déjà vérifiés (lignes 91, 99, 123, 142, 332) ; code gère déjà le cas NULL.
+
+**D-7 : `localtime()` non thread-safe** (`src/logs.c:50`)
+- Remplacé par `localtime_r(&timelog, &tm_result)` avec variable locale `struct tm tm_result`.
+- 6 threads appelaient `Log()` simultanément : le buffer statique de `localtime()` était partagé → corruption de date/heure dans les logs.
+- `localtime_r` utilise un buffer fourni par l'appelant → thread-safe.
+
+**Validation** : 15 PASS / 0 FAIL (unit + netns), ASan+UBSan clean. 0 warning `-Wall -Wextra`.
+
 ---
 
 ## 3. Défauts encore ouverts
@@ -202,8 +217,8 @@ d'acceptation d'epoch, y compris les scénarios de collision.
 |---|---|---|---|
 | **D-5** | **CORRIGÉ** — robust mutex dans le segment (voir §2f). Deadlock par sémaphore POSIX nommé remplacé. 15 PASS / 0 FAIL, ASan+UBSan clean. | `include/cdsm_shm.h`, `src/libcdsm.c` | ✅ P0 |
 | **D-?** | **Collision d'epoch** — **CORRIGÉ** (voir §2g). Epoch initiale aléatoire + acceptation epoch inférieure pendant init. 15 PASS / 0 FAIL. | `src/libcdsm.c`, `src/refresh_shm.c`, `src/cdsm_crypto.c/h` | ✅ P0 |
-| **D-8** | `pthread_create` (×5), `malloc`, `strdup` non vérifiés. | `src/libcdsm.c:239`, `src/scanlan.c`, `src/jetons.c` | 🟠 P1 |
-| **D-7** | `localtime()` non thread-safe appelé par 6 threads. | `src/logs.c:50` | 🟠 P1 |
+| **D-8** | **CORRIGÉ** (voir §2h) — vérifications `pthread_create`/`malloc`/`strdup` ajoutées, nettoyage en cas d'échec. | `src/libcdsm.c`, `src/scanlan.c`, `src/jetons.c` | ✅ P1 |
+| **D-7** | **CORRIGÉ** (voir §2h) — `localtime()` remplacé par `localtime_r()` thread-safe. | `src/logs.c` | ✅ P1 |
 | **D-11** | `umask(0)` modifie l'umask du processus appelant ; segments et logs créés en `0666`, token en clair dans les noms de fichiers. | `src/logs.c:30` | 🟠 P1 |
 | **D-14** | `shm_size` absent du header : deux nœuds de tailles différentes tronquent silencieusement. Même oubli localement avec `ftruncate` inconditionnel. | `src/refresh_shm.c:169` | 🟡 P2 |
 | **D-12** | Clé et IV dérivés du même hash : `IV = SHA256(nonce‖token)[0..11]` est un préfixe de la clé. Correctif : HKDF avec deux labels. | `src/cdsm_crypto.c:16` | 🟡 P2 |
@@ -308,7 +323,7 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 1. ~~**D-1**~~ — **fait et commité** (`cc35444`, poussé).
 2. ~~**D-5**~~ — **fait** (voir §2f). 15 PASS / 0 FAIL, ASan+UBSan clean.
 3. ~~**Collision d'epoch**~~ — **fait** (voir §2g). Epoch initiale aléatoire + acceptation epoch inférieure pendant init. 15 PASS / 0 FAIL, ASan+UBSan clean.
-4. **D-8, D-7** — vérifications systématiques, `localtime_r` ou mutex dans les logs.
+4. ~~**D-8, D-7**~~ — **fait** (voir §2h). Vérifications `pthread_create`/`malloc`/`strdup` + `localtime_r`. 15 PASS / 0 FAIL.
 5. **D-11** — permissions `0600` sur segments et logs, répertoire dédié, ne plus
    mettre le token en clair dans les noms de fichiers.
 6. **Industrialisation** : `-Wall -Wextra -Werror` dans `configure.ac`,

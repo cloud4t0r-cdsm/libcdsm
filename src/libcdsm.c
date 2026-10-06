@@ -347,12 +347,18 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
        shm_mtx pointe sur le robust mutex posé plus haut. */
 
     // Démarrage des threads (diffusion, réception, scan IPs)
-    pthread_create(&shm_info->token_thread, NULL, token_listener_thread, shm_info); // listener jeton (port+2)
+    int rc;
     extern void* cdsm_handshake_listener_thread(void*);
-    pthread_create(&shm_info->handshake_thread, NULL, cdsm_handshake_listener_thread, shm_info); // listener handshake (port+1)
-    pthread_create(&shm_info->shm_thread, NULL, update_dsm, shm_info);
-    pthread_create(&shm_info->shm_thread2, NULL, update_shm, shm_info); 
-    pthread_create(&shm_info->shm_thread3, NULL, update_ips, shm_info);
+    rc = pthread_create(&shm_info->token_thread, NULL, token_listener_thread, shm_info);
+    if (rc != 0) { Log(LOG_ERR, "[libcdsm.c][cdsm_init] pthread_create token_thread echoue"); goto err_init; }
+    rc = pthread_create(&shm_info->handshake_thread, NULL, cdsm_handshake_listener_thread, shm_info);
+    if (rc != 0) { Log(LOG_ERR, "[libcdsm.c][cdsm_init] pthread_create handshake_thread echoue"); goto err_init; }
+    rc = pthread_create(&shm_info->shm_thread, NULL, update_dsm, shm_info);
+    if (rc != 0) { Log(LOG_ERR, "[libcdsm.c][cdsm_init] pthread_create shm_thread echoue"); goto err_init; }
+    rc = pthread_create(&shm_info->shm_thread2, NULL, update_shm, shm_info);
+    if (rc != 0) { Log(LOG_ERR, "[libcdsm.c][cdsm_init] pthread_create shm_thread2 echoue"); goto err_init; }
+    rc = pthread_create(&shm_info->shm_thread3, NULL, update_ips, shm_info);
+    if (rc != 0) { Log(LOG_ERR, "[libcdsm.c][cdsm_init] pthread_create shm_thread3 echoue"); goto err_init; }
 
     /* (comparateur ip déjà défini dans scanlan.c pour qsort; ici on suppose tri déjà cohérent) */
 
@@ -460,6 +466,21 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
 	Log(LOG_INFO,buff);
     }
     return shm_info;
+
+err_init:
+    /* Nettoyage en cas d'échec d'initialisation après création de threads */
+    if (shm_info->token_thread) pthread_cancel(shm_info->token_thread);
+    if (shm_info->handshake_thread) pthread_cancel(shm_info->handshake_thread);
+    if (shm_info->shm_thread) pthread_cancel(shm_info->shm_thread);
+    if (shm_info->shm_thread2) pthread_cancel(shm_info->shm_thread2);
+    if (shm_info->shm_thread3) pthread_cancel(shm_info->shm_thread3);
+    if (shm_info->shm_mtx) pthread_mutex_destroy(shm_info->shm_mtx);
+    if (shm_info->lock.__data.__owner) pthread_mutex_destroy(&shm_info->lock);
+    munmap((unsigned char *)shm_info->shm_ptr - CDSM_SHM_HEADER_SIZE, total);
+    shm_unlink(shm_name);
+    close(shm_fd);
+    free(shm_info);
+    return NULL;
 }
 
 // Fonction pour arrêter le thread et nettoyer les ressources

@@ -176,6 +176,9 @@ char *find_local_ip_in_network_cidr(const char *lan_cidr)
 
         if (partie_interface == partie_reseau) {
             ip_trouvee = strdup(inet_ntoa(adresse->sin_addr));
+            if (!ip_trouvee) {
+                Log(LOG_ERR, "[scanlan.c] strdup echoue pour IP locale");
+            }
             break;
         }
     }
@@ -384,13 +387,19 @@ cdsm_peer_t *generate_peers(const char *net_cidr, int port, int* count) {
     Log(LOG_INFO, "Start of lan network scan for cluster members.");
     int started = 0;
     for (int i = 0; i < nworkers; i++) {
-        if (pthread_create(&th[i], NULL, scan_worker, &c) != 0) {
-            Log(LOG_ERR, "Erreur creation thread scan");
+        int rc = pthread_create(&th[i], NULL, scan_worker, &c);
+        if (rc != 0) {
+            char errbuf[128];
+            snprintf(errbuf, sizeof(errbuf), "[scanlan.c] Erreur creation thread scan: %s", strerror(rc));
+            Log(LOG_ERR, errbuf);
+            th[i] = 0;
             continue;
         }
         started++;
     }
-    for (int i = 0; i < started; i++) pthread_join(th[i], NULL);
+    for (int i = 0; i < nworkers; i++) {
+        if (th[i]) pthread_join(th[i], NULL);
+    }
 
     /* Journaliser l'écart D-1 : le nombre d'adresses locales non sondées
        est la grandeur qui distingue un nœud sain (0..1) d'un nœud qui

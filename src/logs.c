@@ -17,6 +17,7 @@ void Log(unsigned short int mode, char *message)
   FILE *fpi=0,*fpe=0;
   int fdlock=-1 ;
   time_t timelog;
+  struct tm tm_result;
   struct tm * t;
   char nlock[256];
   char buff[BUFLEN10];
@@ -47,7 +48,7 @@ void Log(unsigned short int mode, char *message)
       }
 
   timelog = (time_t)time(NULL);
-  t = (struct tm *)localtime(&timelog);
+  t = localtime_r(&timelog, &tm_result);
    snprintf(buff,sizeof(buff),"[INFO][%d][%02u/%02u/%04u %02u:%02u:%02u] %s",(int)getpid(),t->tm_mday,t->tm_mon+1,1900 + t->tm_year,t->tm_hour, t->tm_min, t->tm_sec,message);
 
 if ( mode & LOG_INFO ) {
