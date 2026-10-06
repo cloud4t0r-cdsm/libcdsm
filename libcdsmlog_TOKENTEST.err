@@ -1,2 +1,0 @@
-[ERROR][61113][05/10/2026 08:00:23] [libcdsm.c][cdsm_init] Aucune IP locale dans le CIDR 10.99.0.0/24 — vérifie l'interface/sous-réseau.
-

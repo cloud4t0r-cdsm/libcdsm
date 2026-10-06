@@ -1,22 +1,34 @@
 sample
 *.log
+*.err
 
-# Fichiers générés par la compilation
+# Sauvegardes d'editeur et fichiers de secours
+*~
+*.swp
+
+# Fichiers generes par la compilation
 *.o
 *.lo
 *.la
 *.so
 *.a
+.deps/
 
-# Fichiers de configuration générés par Autotools
-src/Makefile.in
+# Fichiers generes par Autotools (regeneres par autoregenere.sh)
+# NOTE : pas de '*.m4' global — les macros AX_* de m4/ sont vendorees
+# (versionnees) pour que le build fonctionne sans autoconf-archive installe.
+/aclocal.m4
+m4/libtool.m4
+m4/ltoptions.m4
+m4/ltsugar.m4
+m4/ltversion.m4
+m4/lt~obsolete.m4
 Makefile
 Makefile.in
 config.h
 config.h.in
 configure
-configure~
-*.m4
+*.m4~
 autom4te.cache
 libtool
 compile
@@ -27,19 +39,24 @@ depcomp
 install-sh
 ltmain.sh
 missing
+test-driver
+ar-lib
 
+# Binaires d'exemple construits dans src/
+src/sample
+src/cdsm_view
+src/cdsm_node
 
-# Fichiers de build
+# Dossiers de build
 build/
 autotools/
-autom4te.cache/
-
-
 
 # Binaires des tests
 tests/unit/test_protocol
 tests/unit/torn_bench
+tests/unit/test_peers_race
+tests/unit/test_init_args
+tests/unit/test_token_listener
+tests/unit/test_init_fail_threads
 tests/netns/cdsm_lab
-
-# ...mais le Makefile des tests unitaires est versionne
-!tests/unit/Makefile
+tests/netns/conn_probe

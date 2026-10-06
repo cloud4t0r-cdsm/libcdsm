@@ -7,7 +7,9 @@ libcdsm_la_LIBADD = -lssl -lcrypto -lz
 
 AM_CPPFLAGS = -I../../include
 
-bin_PROGRAMS = sample cdsm_view cdsm_node
+# sample : demonstration d'usage, pas d'interet a etre installe dans $(bindir)
+noinst_PROGRAMS = sample
+bin_PROGRAMS = cdsm_view cdsm_node
 sample_SOURCES = sample.c
 sample_CFLAGS = -fPIE
 sample_LDADD = libcdsm.la
