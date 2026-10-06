@@ -1,12 +1,17 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-10-06 (3e session).** Document de reprise pour une
+**Mis à jour le 2026-10-06 (fin de 3e session).** Document de reprise pour une
 session future. État du travail, décisions prises, ce qui est vérifié, ce qui
 reste à faire.
 
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
 > INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14 — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : `make check` **5 PASS / 0 FAIL** ; netns **18 PASS / 0 FAIL**.
+>
+> **Reprise convenue (lendemain) : §6 item 6 — D-12 (HKDF) d'abord, puis item 7
+> (D-13), puis les trois restes de review items 8a–8c. Vérifier au passage si
+> le pipeline GitLab a tourné vert (nombreux pushes du 2026-10-06, aucun
+> pipeline observé à ce jour).**
 
 Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologique) :
 
@@ -494,13 +499,30 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
    différente, `ftruncate` conditionnel, `data_size` vérifié, scénario S8.
    Baseline 18/0.
 6. **D-12** — clé et IV dérivés du même hash (`IV = préfixe de la clé`) :
-   passer à HKDF avec deux labels.
+   passer à HKDF avec deux labels. **Attention : rupture de compatibilité
+   fil** (les deux nœuds doivent dériver pareil) — comme proto v2, montée à
+   coordonner sur tout le cluster, ou cohabitation transitoire versionnée.
 7. **D-13** — le handshake est une oracle de brute-force hors-ligne (nonce
    choisi par l'attaquant, aucune limite de débit). KDF lent (Argon2/PBKDF2)
-   ou mTLS ; remplacer par HMAC **n'aide pas**.
-8. **Observer le pipeline GitLab réel** — les séquences de jobs ont été
+   ou mTLS ; remplacer par HMAC **n'aide pas**. Le plus ouvert
+   architecturalement — concevoir avant coder.
+8. **Restes de la review (relecture de septembre) non traités** — petits
+   correctifs ciblés, chacun reproductible :
+   - **8a.** `cdsm_shm_lock()` : retour ignoré aux 4 points d'appel
+     (`refresh_shm.c` copie snapshot entrant, `refresh_dsm.c` CRC + copie
+     avant broadcast, `jetons.c` flush). Sur échec (`-1`, cas
+     `ENOTRECOVERABLE`) la copie dans le segment part **sans protection**.
+   - **8b.** `cdsm_init` mémorise les pointeurs `token`/`cidr` de l'appelant
+     sans copie (`libcdsm.c`, affectations des globales) — dangling si
+     l'appelant libère sa chaîne après le retour. `strdup` à l'init + `free`
+     au cleanup (et attention : ces globales sont lues par tous les threads).
+   - **8c.** Listener jeton : bind `INADDR_ANY` (`jetons.c`,
+     `token_listener_thread`) — incohérent avec D-1 où les autres listeners
+     bindent l'IP locale du cluster. L'HMAC protège le contenu, mais sur un
+     CIDR loopback le port+2 répond sur toutes les alias.
+9. **Observer le pipeline GitLab réel** — les séquences de jobs ont été
    rejouées localement mais aucun pipeline n'a encore été vu vert.
-9. Option : job CI sous ASan (`test_peers_race` y deviendrait un oracle fort).
+10. Option : job CI sous ASan (`test_peers_race` y deviendrait un oracle fort).
 
 ---
 
