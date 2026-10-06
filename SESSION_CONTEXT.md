@@ -5,9 +5,8 @@ session future. État du travail, décisions prises, ce qui est vérifié, ce qu
 reste à faire.
 
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
-> INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE — FAITS, COMMITÉS, VALIDÉS.**
-> Baseline courante : `make check` **5 PASS / 0 FAIL** ; netns **14 PASS / 1 FAIL**
-> (S3, échec pré-existant intermittent, voir §3).
+> INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3 — FAITS, COMMITÉS, VALIDÉS.**
+> Baseline courante : `make check` **5 PASS / 0 FAIL** ; netns **15 PASS / 0 FAIL**.
 
 Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologique) :
 
@@ -26,6 +25,7 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `7df0f38` | UAF réélection : copie de l'IP minimale sous verrou + oracle `test_peers_race` |
 | `f6c6263` | Robustesse : timeout listener jeton, CIDR NULL, nettoyage err_init + 3 oracles |
 | `c689a6c` | Hygiène : parasites hors git, macros AX vendorees, install nettoyé |
+| `f25bcfa` | S3 : le harnais greppait un nom de log en clair (cassé par D-11) — baseline 15/0 restaurée |
 
 ---
 
@@ -294,6 +294,32 @@ n'a pas autoconf-archive ne peut pas `autoreconf` ; hack `install-data-local:
 install-data-recursive` supprimé (vérifié inutile : il faisait installer les
 sous-répertoires deux fois ; le vrai correctif était `cdsmincludedir`).
 
+### o) S3 « intermittent » — fausse piste, corrigé (`f25bcfa`)
+
+**Symptôme** : S3 échouait sur « A n'a pas re-enfile B » depuis la session
+D-11, tenu pour pré-existant et intermittent.
+
+**Vraie cause** : le harnais assertait sur
+`$WORK/A/libcdsmlog_$TOKEN.log` — or depuis D-11 le fichier s'appelle
+`libcdsmlog_<sha256>.log`. Le grep ne trouvait jamais le fichier : échec
+**déterministe de l'assertion**, alors que le mécanisme iid fonctionnait
+(parole trouvée dans le log hashé : « Pair à initialiser : 10.99.0.2 », et
+B recevait bien l'état de A). La « vérification par git stash » de la
+session précédente était fausse : le stash laissait D-11 en place des deux
+côtés, donc le défaut était présent dans les deux arbres testés.
+
+**Correctif** : grep sur le glob `libcdsmlog_*.log` (déjà utilisé partout
+ailleurs dans le harnais) pour l'assertion iid et le filet TIMEOUT ; au
+passage `exec $fd<>&-` → `exec $fd<&-` (syntaxe bash invalide qui crachait
+une erreur à chaque relance de nœud).
+
+**Leçon d'hygiène** : un grep dont le fichier cible n'existe pas échoue comme
+un grep dont le motif est absent — `2>/dev/null` rend les deux silencieusement
+identiques. Les assertions de harnais doivent cibler des fichiers dont
+l'existence est garantie (glob) ou vérifier cette existence.
+
+**Validation** : S1+S3 8 PASS/0 FAIL ×3 ; suite complète **15 PASS / 0 FAIL**.
+
 ---
 
 ## 3. Défauts encore ouverts
@@ -305,7 +331,6 @@ sous-répertoires deux fois ; le vrai correctif était `cdsmincludedir`).
 | **D-8** | **CORRIGÉ** (voir §2h) — vérifications `pthread_create`/`malloc`/`strdup` ajoutées, nettoyage en cas d'échec. | `src/libcdsm.c`, `src/scanlan.c`, `src/jetons.c` | ✅ P1 |
 | **D-7** | **CORRIGÉ** (voir §2h) — `localtime()` remplacé par `localtime_r()` thread-safe. | `src/logs.c` | ✅ P1 |
 | **D-11** | **CORRIGÉ** (voir §2i) — permissions 0600, `umask(0)` retiré, token hashé dans les noms de fichiers. | `src/logs.c`, `src/libcdsm.c` | ✅ P1 |
-| **S3** | **OUVERT** — le scénario netns S3 (redémarrage rapide, détection par iid) échoue par intermittence : « A n'a pas re-enfile B ». Pré-existant (vérifié par `git stash` : échoue aussi sans les derniers changements) ; des sessions antérieures donnaient 15/0. Cause inconnue, à instruire. | `tests/netns/run_tests.sh` | 🟠 P1 |
 | **D-14** | `shm_size` absent du header : deux nœuds de tailles différentes tronquent silencieusement. `ftruncate` inconditionnel + `memset` à l'init écrasent l'état d'un segment existant — interagit avec l'en-tête D-5. | `src/refresh_shm.c`, `src/libcdsm.c` | 🟡 P2 |
 | **D-12** | Clé et IV dérivés du même hash : `IV = SHA256(nonce‖token)[0..11]` est un préfixe de la clé. Correctif : HKDF avec deux labels. | `src/cdsm_crypto.c:16` | 🟡 P2 |
 | **D-13** | **Le handshake est une oracle de brute-force hors-ligne.** Serveur sans état : l'attaquant choisit son nonce et teste ses dictionnaires à vitesse maximale, sans limite de débit ni facteur de travail. Le README propose « remplacer par HMAC » — **ça n'aide pas**, c'est aussi bruteforcable. Seul un KDF lent (Argon2/PBKDF2) ou mTLS aide. | `src/handshake.c` | 🟡 P2 |
@@ -358,15 +383,14 @@ gcc -g -O1 -fsanitize=address,undefined -DHAVE_CONFIG_H -Ibuild -Iinclude -Isrc 
 ### `tests/netns` — intégration sur netns
 
 ```sh
-cd build/tests/netns && ./run_tests.sh     # 14 PASS / 1 FAIL attendu, ~8 min
+cd build/tests/netns && ./run_tests.sh     # 15 PASS / 0 FAIL attendu, ~8 min
 ```
 
 7 scénarios : convergence (S1), pureté de topologie (S2), redémarrage rapide
 (S3), contrôle scan intermédiaire (S4), lecture déchirée (S6), alias locaux
-(S7), arrêt propre (S5). **Baseline courante : 14 PASS / 1 FAIL** — l'échec
-est S3 (« A n'a pas re-enfile B : la detection par iid ne semble pas avoir
-joue »), **pré-existant et intermittent** (échoue aussi sur des commits sans
-rapport, vérifié par `git stash`) ; des sessions antérieures donnaient 15/0.
+(S7), arrêt propre (S5). **Baseline courante : 15 PASS / 0 FAIL** — l'échec S3
+observé pendant une session était un bug du harnais (grep sur un nom de log
+en clair, cassé par D-11), corrigé en `f25bcfa`, voir §2o.
 S5 **doit rester dernier** : il arrête les nœuds, sinon les scénarios suivants
 tourneraient avec des processus morts et leurs assertions seraient *vacuously*
 vraies.
@@ -427,9 +451,8 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
    tests dans autotools, CI, install headers + statique/dynamique.
 3. ~~**CI cassée, `make check` inerte, UAF réélection, robustesse, hygiène**~~ —
    **faits** (voir §2k–n).
-4. **S3 intermittent** — instruire l'échec « A n'a pas re-enfile B » : le
-   reproduire en boucle, instrumenter la détection iid côté A. L'UAF corrigé
-   (§2k) en est un candidat mais le chemin iid n'est pas le même.
+4. ~~**S3 intermittent**~~ — **fausse piste corrigée** (voir §2o) : c'était le
+   harnais qui grepait un nom de log en clair, cassé par D-11. Baseline 15/0.
 5. **D-14** — `ftruncate`/`memset` inconditionnels à l'init : détruisent l'état
    d'un segment existant (redémarrage sans `cdsm_cleanup`). Interagit avec
    l'en-tête D-5 (`data_size` déjà posé dans le header, jamais vérifié).
