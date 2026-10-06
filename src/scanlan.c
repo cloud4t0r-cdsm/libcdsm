@@ -385,7 +385,6 @@ cdsm_peer_t *generate_peers(const char *net_cidr, int port, int* count) {
     }
 
     Log(LOG_INFO, "Start of lan network scan for cluster members.");
-    int started = 0;
     for (int i = 0; i < nworkers; i++) {
         int rc = pthread_create(&th[i], NULL, scan_worker, &c);
         if (rc != 0) {
@@ -395,7 +394,6 @@ cdsm_peer_t *generate_peers(const char *net_cidr, int port, int* count) {
             th[i] = 0;
             continue;
         }
-        started++;
     }
     for (int i = 0; i < nworkers; i++) {
         if (th[i]) pthread_join(th[i], NULL);

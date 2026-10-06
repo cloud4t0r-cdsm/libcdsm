@@ -3,7 +3,7 @@
 
 AC_PREREQ([2.72])
 AC_INIT([libcdsm], [1.0.0], [superbezo@gmail.com])
-AM_INIT_AUTOMAKE([foreign])
+AM_INIT_AUTOMAKE([foreign -Wall -Werror])
 
 AC_CONFIG_SRCDIR([src/scanlan.c])
 AC_CONFIG_HEADERS([config.h])
@@ -11,7 +11,22 @@ AC_CONFIG_MACRO_DIRS([m4])
 
 # Checks for programs.
 AC_PROG_CC
-#
+AM_PROG_CC_C_O
+AM_PROG_AR
+LT_INIT
+
+# Compiler warnings and hardening
+AX_CHECK_COMPILE_FLAG([-Wall], [CFLAGS="$CFLAGS -Wall"])
+AX_CHECK_COMPILE_FLAG([-Wextra], [CFLAGS="$CFLAGS -Wextra"])
+AX_CHECK_COMPILE_FLAG([-Werror], [CFLAGS="$CFLAGS -Werror"])
+AX_CHECK_COMPILE_FLAG([-fstack-protector-strong], [CFLAGS="$CFLAGS -fstack-protector-strong"])
+AX_CHECK_COMPILE_FLAG([-D_FORTIFY_SOURCE=2], [CFLAGS="$CFLAGS -D_FORTIFY_SOURCE=2"])
+AX_CHECK_COMPILE_FLAG([-fPIE], [CFLAGS="$CFLAGS -fPIE"])
+AX_CHECK_LINK_FLAG([-pie], [LDFLAGS="$LDFLAGS -pie"])
+
+# pkg-config
+PKG_PROG_PKG_CONFIG([0.28])
+
 # Checks for libraries.
 LT_INIT
 
@@ -22,7 +37,7 @@ AC_CHECK_HEADERS([arpa/inet.h netinet/in.h sys/socket.h unistd.h])
 
 # Checks for library functions.
 AC_FUNC_MALLOC
-AC_CHECK_FUNCS([socket])
+AC_CHECK_FUNCS([socket localtime_r])
 
 AC_CHECK_LIB([crypto], [EVP_CIPHER_CTX_new], [have_crypto=yes], [have_crypto=no])
 AC_CHECK_LIB([z], [compress], [have_zlib=yes], [have_zlib=no])
@@ -37,5 +52,7 @@ else
     AC_MSG_ERROR([OpenSSL and/or zlib not found])
 fi
 
-AC_CONFIG_FILES([Makefile src/Makefile])
+# pkg-config file
+AC_CONFIG_FILES([Makefile src/Makefile tests/Makefile tests/unit/Makefile tests/netns/Makefile libcdsm.pc])
+
 AC_OUTPUT

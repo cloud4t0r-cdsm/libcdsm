@@ -1,0 +1,10 @@
+prefix=@prefix@
+exec_prefix=@exec_prefix@
+libdir=@libdir@
+includedir=@includedir@
+
+Name: libcdsm
+Description: Shared memory synchronization library for LAN clusters
+Version: @PACKAGE_VERSION@
+Libs: -L${libdir} -lcdsm -lssl -lcrypto -lz -lpthread
+Cflags: -I${includedir}

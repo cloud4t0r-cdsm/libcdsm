@@ -29,7 +29,7 @@
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-LIBDIR="${CDSM_LAB_LIBDIR:-$(cd "$HERE/../../build/src/.libs" 2>/dev/null && pwd)}"
+LIBDIR="${CDSM_LAB_LIBDIR:-$(cd "$HERE/../../src/.libs" 2>/dev/null && pwd)}"
 WORK="${CDSM_LAB_DIR:-/tmp/cdsm-netns-lab.$$}"
 CIDR="10.99.0.0/30"
 PORT="${CDSM_LAB_PORT:-9700}"
@@ -522,7 +522,7 @@ main() {
     if [ ! -x "$NODE_BIN" ]; then
         info "compilation de l'agent de test..."
         gcc -O1 -g -Wall -Wextra -o "$NODE_BIN" "$HERE/cdsm_lab.c" \
-            -I"$HERE/../../include" -L"$LIBDIR" -lcdsm -lpthread \
+            -I"$HERE/../../../include" -L"$LIBDIR" -lcdsm -lpthread \
             -Wl,-rpath,"$LIBDIR" || { ko "compilation de l'agent"; exit 1; }
     fi
 

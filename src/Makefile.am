@@ -9,12 +9,15 @@ AM_CPPFLAGS = -I../../include
 
 bin_PROGRAMS = sample cdsm_view cdsm_node
 sample_SOURCES = sample.c
+sample_CFLAGS = -fPIE
 sample_LDADD = libcdsm.la
 
 cdsm_view_SOURCES = cdsm_view.c
+cdsm_view_CFLAGS = -fPIE
 cdsm_view_LDADD = libcdsm.la
 
 cdsm_node_SOURCES = cdsm_node.c
+cdsm_node_CFLAGS = -fPIE
 cdsm_node_LDADD = libcdsm.la
 
 noinst_HEADERS = cdsm_test_shared.h

@@ -95,10 +95,11 @@ host_triplet = @host@
 bin_PROGRAMS = sample$(EXEEXT) cdsm_view$(EXEEXT) cdsm_node$(EXEEXT)
 subdir = src
 ACLOCAL_M4 = $(top_srcdir)/aclocal.m4
-am__aclocal_m4_deps = $(top_srcdir)/m4/libtool.m4 \
-	$(top_srcdir)/m4/ltoptions.m4 $(top_srcdir)/m4/ltsugar.m4 \
-	$(top_srcdir)/m4/ltversion.m4 $(top_srcdir)/m4/lt~obsolete.m4 \
-	$(top_srcdir)/configure.ac
+am__aclocal_m4_deps = $(top_srcdir)/m4/ax_check_compile_flag.m4 \
+	$(top_srcdir)/m4/ax_check_link_flag.m4 \
+	$(top_srcdir)/m4/libtool.m4 $(top_srcdir)/m4/ltoptions.m4 \
+	$(top_srcdir)/m4/ltsugar.m4 $(top_srcdir)/m4/ltversion.m4 \
+	$(top_srcdir)/m4/lt~obsolete.m4 $(top_srcdir)/configure.ac
 am__configure_deps = $(am__aclocal_m4_deps) $(CONFIGURE_DEPENDENCIES) \
 	$(ACLOCAL_M4)
 DIST_COMMON = $(srcdir)/Makefile.am $(noinst_HEADERS) \
@@ -149,15 +150,24 @@ am__v_lt_1 =
 libcdsm_la_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
 	$(LIBTOOLFLAGS) --mode=link $(CCLD) $(AM_CFLAGS) $(CFLAGS) \
 	$(libcdsm_la_LDFLAGS) $(LDFLAGS) -o $@
-am_cdsm_node_OBJECTS = cdsm_node.$(OBJEXT)
+am_cdsm_node_OBJECTS = cdsm_node-cdsm_node.$(OBJEXT)
 cdsm_node_OBJECTS = $(am_cdsm_node_OBJECTS)
 cdsm_node_DEPENDENCIES = libcdsm.la
-am_cdsm_view_OBJECTS = cdsm_view.$(OBJEXT)
+cdsm_node_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
+	$(LIBTOOLFLAGS) --mode=link $(CCLD) $(cdsm_node_CFLAGS) \
+	$(CFLAGS) $(AM_LDFLAGS) $(LDFLAGS) -o $@
+am_cdsm_view_OBJECTS = cdsm_view-cdsm_view.$(OBJEXT)
 cdsm_view_OBJECTS = $(am_cdsm_view_OBJECTS)
 cdsm_view_DEPENDENCIES = libcdsm.la
-am_sample_OBJECTS = sample.$(OBJEXT)
+cdsm_view_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
+	$(LIBTOOLFLAGS) --mode=link $(CCLD) $(cdsm_view_CFLAGS) \
+	$(CFLAGS) $(AM_LDFLAGS) $(LDFLAGS) -o $@
+am_sample_OBJECTS = sample-sample.$(OBJEXT)
 sample_OBJECTS = $(am_sample_OBJECTS)
 sample_DEPENDENCIES = libcdsm.la
+sample_LINK = $(LIBTOOL) $(AM_V_lt) --tag=CC $(AM_LIBTOOLFLAGS) \
+	$(LIBTOOLFLAGS) --mode=link $(CCLD) $(sample_CFLAGS) $(CFLAGS) \
+	$(AM_LDFLAGS) $(LDFLAGS) -o $@
 AM_V_P = $(am__v_P_@AM_V@)
 am__v_P_ = $(am__v_P_@AM_DEFAULT_V@)
 am__v_P_0 = false
@@ -174,13 +184,14 @@ DEFAULT_INCLUDES = -I.@am__isrc@ -I$(top_builddir)
 depcomp = $(SHELL) $(top_srcdir)/depcomp
 am__maybe_remake_depfiles = depfiles
 am__depfiles_remade = ./$(DEPDIR)/cdsm_crypto.Plo \
-	./$(DEPDIR)/cdsm_node.Po ./$(DEPDIR)/cdsm_view.Po \
+	./$(DEPDIR)/cdsm_node-cdsm_node.Po \
+	./$(DEPDIR)/cdsm_view-cdsm_view.Po \
 	./$(DEPDIR)/compress_mem.Plo ./$(DEPDIR)/connect.Plo \
 	./$(DEPDIR)/handshake.Plo ./$(DEPDIR)/jetons.Plo \
 	./$(DEPDIR)/libcdsm.Plo ./$(DEPDIR)/logs.Plo \
 	./$(DEPDIR)/peers.Plo ./$(DEPDIR)/protocol.Plo \
 	./$(DEPDIR)/refresh_dsm.Plo ./$(DEPDIR)/refresh_shm.Plo \
-	./$(DEPDIR)/sample.Po ./$(DEPDIR)/scanlan.Plo \
+	./$(DEPDIR)/sample-sample.Po ./$(DEPDIR)/scanlan.Plo \
 	./$(DEPDIR)/uncompress_mem.Plo
 am__mv = mv -f
 COMPILE = $(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) \
@@ -290,6 +301,9 @@ PACKAGE_TARNAME = @PACKAGE_TARNAME@
 PACKAGE_URL = @PACKAGE_URL@
 PACKAGE_VERSION = @PACKAGE_VERSION@
 PATH_SEPARATOR = @PATH_SEPARATOR@
+PKG_CONFIG = @PKG_CONFIG@
+PKG_CONFIG_LIBDIR = @PKG_CONFIG_LIBDIR@
+PKG_CONFIG_PATH = @PKG_CONFIG_PATH@
 RANLIB = @RANLIB@
 SED = @SED@
 SET_MAKE = @SET_MAKE@
@@ -357,10 +371,13 @@ libcdsm_la_LDFLAGS = -version-info 1:0:0
 libcdsm_la_LIBADD = -lssl -lcrypto -lz
 AM_CPPFLAGS = -I../../include
 sample_SOURCES = sample.c
+sample_CFLAGS = -fPIE
 sample_LDADD = libcdsm.la
 cdsm_view_SOURCES = cdsm_view.c
+cdsm_view_CFLAGS = -fPIE
 cdsm_view_LDADD = libcdsm.la
 cdsm_node_SOURCES = cdsm_node.c
+cdsm_node_CFLAGS = -fPIE
 cdsm_node_LDADD = libcdsm.la
 noinst_HEADERS = cdsm_test_shared.h
 all: all-am
@@ -479,15 +496,15 @@ libcdsm.la: $(libcdsm_la_OBJECTS) $(libcdsm_la_DEPENDENCIES) $(EXTRA_libcdsm_la_
 
 cdsm_node$(EXEEXT): $(cdsm_node_OBJECTS) $(cdsm_node_DEPENDENCIES) $(EXTRA_cdsm_node_DEPENDENCIES) 
 	@rm -f cdsm_node$(EXEEXT)
-	$(AM_V_CCLD)$(LINK) $(cdsm_node_OBJECTS) $(cdsm_node_LDADD) $(LIBS)
+	$(AM_V_CCLD)$(cdsm_node_LINK) $(cdsm_node_OBJECTS) $(cdsm_node_LDADD) $(LIBS)
 
 cdsm_view$(EXEEXT): $(cdsm_view_OBJECTS) $(cdsm_view_DEPENDENCIES) $(EXTRA_cdsm_view_DEPENDENCIES) 
 	@rm -f cdsm_view$(EXEEXT)
-	$(AM_V_CCLD)$(LINK) $(cdsm_view_OBJECTS) $(cdsm_view_LDADD) $(LIBS)
+	$(AM_V_CCLD)$(cdsm_view_LINK) $(cdsm_view_OBJECTS) $(cdsm_view_LDADD) $(LIBS)
 
 sample$(EXEEXT): $(sample_OBJECTS) $(sample_DEPENDENCIES) $(EXTRA_sample_DEPENDENCIES) 
 	@rm -f sample$(EXEEXT)
-	$(AM_V_CCLD)$(LINK) $(sample_OBJECTS) $(sample_LDADD) $(LIBS)
+	$(AM_V_CCLD)$(sample_LINK) $(sample_OBJECTS) $(sample_LDADD) $(LIBS)
 
 mostlyclean-compile:
 	-rm -f *.$(OBJEXT)
@@ -496,8 +513,8 @@ distclean-compile:
 	-rm -f *.tab.c
 
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cdsm_crypto.Plo@am__quote@ # am--include-marker
-@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cdsm_node.Po@am__quote@ # am--include-marker
-@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cdsm_view.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cdsm_node-cdsm_node.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/cdsm_view-cdsm_view.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/compress_mem.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/connect.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/handshake.Plo@am__quote@ # am--include-marker
@@ -508,7 +525,7 @@ distclean-compile:
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/protocol.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/refresh_dsm.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/refresh_shm.Plo@am__quote@ # am--include-marker
-@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/sample.Po@am__quote@ # am--include-marker
+@AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/sample-sample.Po@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/scanlan.Plo@am__quote@ # am--include-marker
 @AMDEP_TRUE@@am__include@ @am__quote@./$(DEPDIR)/uncompress_mem.Plo@am__quote@ # am--include-marker
 
@@ -538,6 +555,48 @@ am--depfiles: $(am__depfiles_remade)
 @AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='$<' object='$@' libtool=yes @AMDEPBACKSLASH@
 @AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
 @am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(LTCOMPILE) -c -o $@ $<
+
+cdsm_node-cdsm_node.o: cdsm_node.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(cdsm_node_CFLAGS) $(CFLAGS) -MT cdsm_node-cdsm_node.o -MD -MP -MF $(DEPDIR)/cdsm_node-cdsm_node.Tpo -c -o cdsm_node-cdsm_node.o `test -f 'cdsm_node.c' || echo '$(srcdir)/'`cdsm_node.c
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/cdsm_node-cdsm_node.Tpo $(DEPDIR)/cdsm_node-cdsm_node.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='cdsm_node.c' object='cdsm_node-cdsm_node.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(cdsm_node_CFLAGS) $(CFLAGS) -c -o cdsm_node-cdsm_node.o `test -f 'cdsm_node.c' || echo '$(srcdir)/'`cdsm_node.c
+
+cdsm_node-cdsm_node.obj: cdsm_node.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(cdsm_node_CFLAGS) $(CFLAGS) -MT cdsm_node-cdsm_node.obj -MD -MP -MF $(DEPDIR)/cdsm_node-cdsm_node.Tpo -c -o cdsm_node-cdsm_node.obj `if test -f 'cdsm_node.c'; then $(CYGPATH_W) 'cdsm_node.c'; else $(CYGPATH_W) '$(srcdir)/cdsm_node.c'; fi`
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/cdsm_node-cdsm_node.Tpo $(DEPDIR)/cdsm_node-cdsm_node.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='cdsm_node.c' object='cdsm_node-cdsm_node.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(cdsm_node_CFLAGS) $(CFLAGS) -c -o cdsm_node-cdsm_node.obj `if test -f 'cdsm_node.c'; then $(CYGPATH_W) 'cdsm_node.c'; else $(CYGPATH_W) '$(srcdir)/cdsm_node.c'; fi`
+
+cdsm_view-cdsm_view.o: cdsm_view.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(cdsm_view_CFLAGS) $(CFLAGS) -MT cdsm_view-cdsm_view.o -MD -MP -MF $(DEPDIR)/cdsm_view-cdsm_view.Tpo -c -o cdsm_view-cdsm_view.o `test -f 'cdsm_view.c' || echo '$(srcdir)/'`cdsm_view.c
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/cdsm_view-cdsm_view.Tpo $(DEPDIR)/cdsm_view-cdsm_view.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='cdsm_view.c' object='cdsm_view-cdsm_view.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(cdsm_view_CFLAGS) $(CFLAGS) -c -o cdsm_view-cdsm_view.o `test -f 'cdsm_view.c' || echo '$(srcdir)/'`cdsm_view.c
+
+cdsm_view-cdsm_view.obj: cdsm_view.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(cdsm_view_CFLAGS) $(CFLAGS) -MT cdsm_view-cdsm_view.obj -MD -MP -MF $(DEPDIR)/cdsm_view-cdsm_view.Tpo -c -o cdsm_view-cdsm_view.obj `if test -f 'cdsm_view.c'; then $(CYGPATH_W) 'cdsm_view.c'; else $(CYGPATH_W) '$(srcdir)/cdsm_view.c'; fi`
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/cdsm_view-cdsm_view.Tpo $(DEPDIR)/cdsm_view-cdsm_view.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='cdsm_view.c' object='cdsm_view-cdsm_view.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(cdsm_view_CFLAGS) $(CFLAGS) -c -o cdsm_view-cdsm_view.obj `if test -f 'cdsm_view.c'; then $(CYGPATH_W) 'cdsm_view.c'; else $(CYGPATH_W) '$(srcdir)/cdsm_view.c'; fi`
+
+sample-sample.o: sample.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(sample_CFLAGS) $(CFLAGS) -MT sample-sample.o -MD -MP -MF $(DEPDIR)/sample-sample.Tpo -c -o sample-sample.o `test -f 'sample.c' || echo '$(srcdir)/'`sample.c
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/sample-sample.Tpo $(DEPDIR)/sample-sample.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='sample.c' object='sample-sample.o' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(sample_CFLAGS) $(CFLAGS) -c -o sample-sample.o `test -f 'sample.c' || echo '$(srcdir)/'`sample.c
+
+sample-sample.obj: sample.c
+@am__fastdepCC_TRUE@	$(AM_V_CC)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(sample_CFLAGS) $(CFLAGS) -MT sample-sample.obj -MD -MP -MF $(DEPDIR)/sample-sample.Tpo -c -o sample-sample.obj `if test -f 'sample.c'; then $(CYGPATH_W) 'sample.c'; else $(CYGPATH_W) '$(srcdir)/sample.c'; fi`
+@am__fastdepCC_TRUE@	$(AM_V_at)$(am__mv) $(DEPDIR)/sample-sample.Tpo $(DEPDIR)/sample-sample.Po
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	$(AM_V_CC)source='sample.c' object='sample-sample.obj' libtool=no @AMDEPBACKSLASH@
+@AMDEP_TRUE@@am__fastdepCC_FALSE@	DEPDIR=$(DEPDIR) $(CCDEPMODE) $(depcomp) @AMDEPBACKSLASH@
+@am__fastdepCC_FALSE@	$(AM_V_CC@am__nodep@)$(CC) $(DEFS) $(DEFAULT_INCLUDES) $(INCLUDES) $(AM_CPPFLAGS) $(CPPFLAGS) $(sample_CFLAGS) $(CFLAGS) -c -o sample-sample.obj `if test -f 'sample.c'; then $(CYGPATH_W) 'sample.c'; else $(CYGPATH_W) '$(srcdir)/sample.c'; fi`
 
 mostlyclean-libtool:
 	-rm -f *.lo
@@ -676,8 +735,8 @@ clean-am: clean-binPROGRAMS clean-generic clean-libLTLIBRARIES \
 
 distclean: distclean-am
 	-rm -f ./$(DEPDIR)/cdsm_crypto.Plo
-	-rm -f ./$(DEPDIR)/cdsm_node.Po
-	-rm -f ./$(DEPDIR)/cdsm_view.Po
+	-rm -f ./$(DEPDIR)/cdsm_node-cdsm_node.Po
+	-rm -f ./$(DEPDIR)/cdsm_view-cdsm_view.Po
 	-rm -f ./$(DEPDIR)/compress_mem.Plo
 	-rm -f ./$(DEPDIR)/connect.Plo
 	-rm -f ./$(DEPDIR)/handshake.Plo
@@ -688,7 +747,7 @@ distclean: distclean-am
 	-rm -f ./$(DEPDIR)/protocol.Plo
 	-rm -f ./$(DEPDIR)/refresh_dsm.Plo
 	-rm -f ./$(DEPDIR)/refresh_shm.Plo
-	-rm -f ./$(DEPDIR)/sample.Po
+	-rm -f ./$(DEPDIR)/sample-sample.Po
 	-rm -f ./$(DEPDIR)/scanlan.Plo
 	-rm -f ./$(DEPDIR)/uncompress_mem.Plo
 	-rm -f Makefile
@@ -737,8 +796,8 @@ installcheck-am:
 
 maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/cdsm_crypto.Plo
-	-rm -f ./$(DEPDIR)/cdsm_node.Po
-	-rm -f ./$(DEPDIR)/cdsm_view.Po
+	-rm -f ./$(DEPDIR)/cdsm_node-cdsm_node.Po
+	-rm -f ./$(DEPDIR)/cdsm_view-cdsm_view.Po
 	-rm -f ./$(DEPDIR)/compress_mem.Plo
 	-rm -f ./$(DEPDIR)/connect.Plo
 	-rm -f ./$(DEPDIR)/handshake.Plo
@@ -749,7 +808,7 @@ maintainer-clean: maintainer-clean-am
 	-rm -f ./$(DEPDIR)/protocol.Plo
 	-rm -f ./$(DEPDIR)/refresh_dsm.Plo
 	-rm -f ./$(DEPDIR)/refresh_shm.Plo
-	-rm -f ./$(DEPDIR)/sample.Po
+	-rm -f ./$(DEPDIR)/sample-sample.Po
 	-rm -f ./$(DEPDIR)/scanlan.Plo
 	-rm -f ./$(DEPDIR)/uncompress_mem.Plo
 	-rm -f Makefile
