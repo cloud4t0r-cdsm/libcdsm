@@ -21,3 +21,14 @@ cdsm_node_CFLAGS = -fPIE
 cdsm_node_LDADD = libcdsm.la
 
 noinst_HEADERS = cdsm_test_shared.h
+
+# Headers publics installés dans $(includedir)/cdsm/
+cdsmincludedir = $(includedir)/cdsm
+cdsminclude_HEADERS = \
+	../../include/libcdsm.h \
+	../../include/cdsm_shm.h \
+	../../include/cdsm_crypto.h \
+	../../include/cdsm_peers.h \
+	../../include/cdsm_proto.h \
+	../../include/cdsm_common.h \
+	../../include/cdsm_version.h
