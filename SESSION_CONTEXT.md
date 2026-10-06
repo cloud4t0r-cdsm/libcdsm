@@ -1,21 +1,31 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-10-04 (2e session).** Document de reprise pour une
+**Mis à jour le 2026-10-06 (3e session).** Document de reprise pour une
 session future. État du travail, décisions prises, ce qui est vérifié, ce qui
 reste à faire.
 
-> **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH — FAITS, COMMITÉS, VALIDÉS.**
-> Epoch initiale aléatoire + acceptation epoch inférieure en init.
+> **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
+> INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE — FAITS, COMMITÉS, VALIDÉS.**
+> Baseline courante : `make check` **5 PASS / 0 FAIL** ; netns **14 PASS / 1 FAIL**
+> (S3, échec pré-existant intermittent, voir §3).
 
-Branche `main`, à jour avec `origin/main`. Derniers commits :
-`fix(cluster): detecter un redemarrage par identite d'instance (proto v2)`,
-`fix(shm): copie sous semaphore avant broadcast + MSG_NOSIGNAL (D-3, D-4)`,
-`fix(cluster): handshake limite a l'IP locale, alias exclus du scan (D-1)`
-(=`cc35444`, poussé et validé 15 PASS / 0 FAIL),
-`fix(cluster): robust mutex dans le segment, deadlock D-5 corrigé`
-(=`f5c6882`, poussé et validé 15 PASS / 0 FAIL),
-puis `fix(cluster): epoch initiale aleatoire, acceptation epoch inferieure en init (collision epoch)`.
-(=`cc35444`, poussé et validé 15 PASS / 0 FAIL).
+Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologique) :
+
+| Commit | Contenu |
+|---|---|
+| `cc35444` | D-1 : handshake limité à l'IP locale, alias exclus du scan |
+| `f5c6882` | D-5 : robust mutex dans le segment |
+| `62e7dbb` | Collision d'epoch : epoch initiale aléatoire + acceptation epoch inférieure en init |
+| `9d8a366` | D-8/D-7 : vérifications pthread_create/malloc/strdup + localtime_r |
+| `762a052` | D-11 : permissions 0600, token hors des noms de fichiers (hash SHA256) |
+| `133363a` | Industrialisation : hardening flags, pkg-config, tests dans autotools, CI `test` (le message mentionne « CMake » : aucun CMake ajouté, message imprécis) |
+| `d6dfdbd` | CI netns compatible dnf/apt/apk |
+| `f87ab93` | Cible `make clean-build` (racine) |
+| `b23159c` | `make install` installe les headers dans `$(includedir)/cdsm/` |
+| `56e15be` | CI : jobs de test autonomes + `TESTS` (make check exécute enfin les tests) |
+| `7df0f38` | UAF réélection : copie de l'IP minimale sous verrou + oracle `test_peers_race` |
+| `f6c6263` | Robustesse : timeout listener jeton, CIDR NULL, nettoyage err_init + 3 oracles |
+| `c689a6c` | Hygiène : parasites hors git, macros AX vendorees, install nettoyé |
 
 ---
 
@@ -30,7 +40,9 @@ cdsm_shm_info_t *cdsm_init(const char *token, const char *cidr, int port, size_t
 void cdsm_cleanup(cdsm_shm_info_t *inst);
 ```
 
-L'application écrit directement dans `inst->shm_ptr` sous `inst->shm_sem`.
+L'application écrit directement dans `inst->shm_ptr`, sous `cdsm_shm_lock(inst)`
+/ `cdsm_shm_unlock(inst)` — l'unique voie supportée depuis la v2 (le sémaphore
+nommé `shm_sem` est déprécié et vaut NULL, voir §2f).
 
 Mécanique : scan CIDR → handshake sur `port+1` → élection de l'IP minimale →
 détection de mutation par CRC32 toutes les 100 ms → diffusion compressée (zlib)
@@ -209,6 +221,79 @@ d'acceptation d'epoch, y compris les scénarios de collision.
 
 **Validation** : 15 PASS / 0 FAIL (unit + netns), ASan+UBSan clean. 0 warning `-Wall -Wextra`.
 
+### i) D-11 — permissions et token dans les noms — CORRIGÉ (`762a052`)
+
+`shm_open` 0666 → 0600 ; `umask(0)` retiré (il modifiait l'umask du processus
+appelant) ; fichier de verrou des logs en 0600 ; le token n'apparaît plus en
+clair dans les noms de fichiers de log/verrou — remplacé par un hash SHA256
+déterministe (nonce fixe `"cdsmlog"`), donc `libcdsmlog_<hash>.log`.
+
+### j) Industrialisation — FAITE (`133363a`, `d6dfdbd`, `f87ab93`, `b23159c`)
+
+- `configure.ac` : `-Wall -Wextra -Werror`, `-fstack-protector-strong`,
+  `-D_FORTIFY_SOURCE=2`, `-fPIE/-pie` via `AX_CHECK_COMPILE_FLAG` (macros
+  vendorees dans `m4/`, voir §2n).
+- `libcdsm.pc` (pkg-config) installé dans `$(libdir)/pkgconfig`.
+- `tests/` branché dans autotools : `tests/{unit,netns}/Makefile.am`.
+  `make check` lance `test_protocol` (variable `TESTS`, ajoutée en `56e15be` —
+  sans elle la suite était verte sans rien exécuter). Les tests netns ne sont
+  PAS dans `make check` (exigent les user namespaces) ; `all-local` copie
+  `run_tests.sh`, `cdsm_lab.c`, `conn_probe.c` dans le dossier de build.
+- `make install` : libs **statique + dynamique** (libtool les construit déjà
+  toutes les deux), headers dans `$(includedir)/cdsm/` (`cdsmincludedir`),
+  `cdsm_view`/`cdsm_node` dans `$(bindir)`, `sample` en `noinst` (hygiène).
+- CI GitLab : `build-job` automatique sur main ; `unit-test-job` =
+  `autoregenere.sh` + `make check` ; `netns-test-job` = dépendances (dnf/apt/apk)
+  + build + `run_tests.sh` depuis `build/tests/netns`. Chaque job est autonome
+  (clone frais). **Le pipeline réel n'a pas encore été observé vert** — les
+  séquences ont été rejouées localement.
+- Cibles : `make clean`/`distclean`/`maintainer-clean` depuis `build/`,
+  `make clean-build` depuis la racine (supprime `build/`).
+
+### k) UAF de la réélection — CORRIGÉ (`7df0f38`)
+
+`cdsm_maybe_trigger_reelection()` (jetons.c) lisait `min_ip = cdsm_peers[0].ip`
+sous rdlock puis le relisait **après** le unlock pour le copier. Le thread de
+scan (`cdsm_peers_replace_locked` → `free(cdsm_peers)`) peut libérer la table
+entre les deux. **Reproduit sous ASan** : heap-use-after-free (lecture
+jetons.c vs free peers.c). Correctif : copie dans le bloc rdlock.
+Oracle versionné : `tests/unit/test_peers_race.c` (fatal sous ASan, silencieux
+sinon). **Candidat sérieux** au core dump jamais reproduit et au S3 instable —
+pas prouvé comme étant la cause (le S3 porte sur la détection iid, chemin
+différent).
+
+### l) Robustesse : listener jeton, CIDR NULL, err_init — CORRIGÉ (`f6c6263`)
+
+Trois défauts, chacun avec son oracle dans `tests/unit` :
+
+1. **Listener jeton gelé** (jetons.c) : sans timeout de lecture, une connexion
+   ouverte qui n'envoie rien bloque le `read()` du thread unique → circulation
+   du jeton stoppée pour tout le cluster (DoS trivial). Corrigé : `SO_RCVTIMEO`
+   2 s + reprise `EINTR`. Oracle : `test_token_listener`.
+2. **CIDR NULL → SEGV** (`cdsm_init`) : passait dans `strncpy(dst, NULL)`.
+   Corrigé : refus explicite. Oracle : `test_init_args`.
+3. **`err_init` de `cdsm_init`** : double `close(shm_fd)` ; `pthread_cancel`
+   sur des `pthread_t` non initialisés (SEGV réel, reproduit) → corrigé par
+   `calloc` ; `pthread_mutexattr` jamais détruit (condition inverse) ; test
+   `lock.__data.__owner` (interne glibc) → destroy inconditionnel.
+   Oracle : `test_init_fail_threads` (RLIMIT_NPROC + interposition de `close()`).
+
+### m) CI et `make check` réparés (`56e15be`)
+
+Voir §2j. Le CI pointait une cible `make test` supprimée à la bascule
+autotools, et `make check` ne lançait rien (`TESTS` absent). Les deux sont
+corrigés et vérifiés localement.
+
+### n) Hygiène (`c689a6c`)
+
+Artefacts sortis de git (`install-sh~`, `libcdsmlog_TOKENTEST.err`,
+`src/.deps/*.Po`, `src/Makefile.in` détracké) ; `.gitignore` réécrit
+(`*~`, `*.swp`, `*.err`, `.deps/` ; le motif global `*.m4` supprimé) ;
+macros `m4/ax_check_*.m4` **vendorees** — sans elles un clone dont l'image
+n'a pas autoconf-archive ne peut pas `autoreconf` ; hack `install-data-local:
+install-data-recursive` supprimé (vérifié inutile : il faisait installer les
+sous-répertoires deux fois ; le vrai correctif était `cdsmincludedir`).
+
 ---
 
 ## 3. Défauts encore ouverts
@@ -219,8 +304,9 @@ d'acceptation d'epoch, y compris les scénarios de collision.
 | **D-?** | **Collision d'epoch** — **CORRIGÉ** (voir §2g). Epoch initiale aléatoire + acceptation epoch inférieure pendant init. 15 PASS / 0 FAIL. | `src/libcdsm.c`, `src/refresh_shm.c`, `src/cdsm_crypto.c/h` | ✅ P0 |
 | **D-8** | **CORRIGÉ** (voir §2h) — vérifications `pthread_create`/`malloc`/`strdup` ajoutées, nettoyage en cas d'échec. | `src/libcdsm.c`, `src/scanlan.c`, `src/jetons.c` | ✅ P1 |
 | **D-7** | **CORRIGÉ** (voir §2h) — `localtime()` remplacé par `localtime_r()` thread-safe. | `src/logs.c` | ✅ P1 |
-| **D-11** | `umask(0)` modifie l'umask du processus appelant ; segments et logs créés en `0666`, token en clair dans les noms de fichiers. | `src/logs.c:30` | 🟠 P1 |
-| **D-14** | `shm_size` absent du header : deux nœuds de tailles différentes tronquent silencieusement. Même oubli localement avec `ftruncate` inconditionnel. | `src/refresh_shm.c:169` | 🟡 P2 |
+| **D-11** | **CORRIGÉ** (voir §2i) — permissions 0600, `umask(0)` retiré, token hashé dans les noms de fichiers. | `src/logs.c`, `src/libcdsm.c` | ✅ P1 |
+| **S3** | **OUVERT** — le scénario netns S3 (redémarrage rapide, détection par iid) échoue par intermittence : « A n'a pas re-enfile B ». Pré-existant (vérifié par `git stash` : échoue aussi sans les derniers changements) ; des sessions antérieures donnaient 15/0. Cause inconnue, à instruire. | `tests/netns/run_tests.sh` | 🟠 P1 |
+| **D-14** | `shm_size` absent du header : deux nœuds de tailles différentes tronquent silencieusement. `ftruncate` inconditionnel + `memset` à l'init écrasent l'état d'un segment existant — interagit avec l'en-tête D-5. | `src/refresh_shm.c`, `src/libcdsm.c` | 🟡 P2 |
 | **D-12** | Clé et IV dérivés du même hash : `IV = SHA256(nonce‖token)[0..11]` est un préfixe de la clé. Correctif : HKDF avec deux labels. | `src/cdsm_crypto.c:16` | 🟡 P2 |
 | **D-13** | **Le handshake est une oracle de brute-force hors-ligne.** Serveur sans état : l'attaquant choisit son nonce et teste ses dictionnaires à vitesse maximale, sans limite de débit ni facteur de travail. Le README propose « remplacer par HMAC » — **ça n'aide pas**, c'est aussi bruteforcable. Seul un KDF lent (Argon2/PBKDF2) ou mTLS aide. | `src/handshake.c` | 🟡 P2 |
 
@@ -229,43 +315,58 @@ d'acceptation d'epoch, y compris les scénarios de collision.
 Un `core dump` observé une fois sur un nœud lancé seul. **Jamais reproduit**,
 ni en relançant le même scénario, ni sous ASan sur 150 s. Le mécanisme le plus
 plausible était la désynchronisation `count`/`old_count` (D-2, corrigé depuis),
-mais **c'est une hypothèse, pas un fait**.
+mais **c'est une hypothèse, pas un fait**. Depuis, l'UAF de la réélection
+(§2k) est un **autre candidat sérieux** — corrigé, mais jamais formellement
+relié au core observé.
 
 ### Risque résiduel le plus sérieux : collision d'epoch
 
-Un nœud relancé démarre à `epoch=1`, `shm_initialized=0`. S'il écrit avant tout
-push, il passe à `epoch=2` et `shm_initialized=1`. Si son pair est précisément à
-`epoch=2`, le snapshot est **rejeté** (`incoming_epoch == local && initialized`)
-→ divergence **définitive**, sans blocage ni log d'erreur, les deux nœuds
-tournant avec un état faux. **Non couvert** : garantir l'alignement exact
-demande de l'instrumentation.
+**CORRIGÉ** (voir §2g) : epoch initiale aléatoire 64 bits + acceptation
+d'epoch inférieure pendant l'init. La collision redevient quasi impossible
+(2^-64) et la synchronisation initiale reste possible quel que soit l'ordre
+des epochs.
 
 ---
 
 ## 4. Tests
 
-### `tests/unit/` — tests unitaires
+### `make check` — tests unitaires (depuis le dossier de build)
 
 ```sh
-cd tests/unit && make        # compile et execute
-make asan                    # rejoue sous ASan + UBSan
-make torn-bench              # calibration de la fenetre de dechirure (D-3)
+cd build && make check        # 5 PASS / 0 FAIL attendu
 ```
 
-`test_protocol.c` : 11 assertions (SIGPIPE, aller-retour, rejet magic /
-version / type / payload_len aberrant / CRC corrompu).
-`torn_bench.c` : banc d'essai de la fenêtre de lecture déchirée, ~86 % de
-lectures non verrouillées qui voient un motif mélangé.
+Cinq programmes dans `check_PROGRAMS`, quatre dans `TESTS` (exécutés par
+`make check`) ; `torn_bench` reste un benchmark non lancé par check :
 
-### `tests/netns/` — intégration sur netns
+| Test | Ce qu'il couvre |
+|---|---|
+| `test_protocol` | 11 assertions protocole (SIGPIPE, aller-retour, rejets header/CRC) |
+| `test_peers_race` | course table des pairs / réélection — **fatal sous ASan** si l'UAF revient, silencieux sinon |
+| `test_init_args` | refus propres de token NULL/vide/trop long et CIDR NULL/vide |
+| `test_token_listener` | un client silencieux ne gèle plus la circulation du jeton |
+| `test_init_fail_threads` | échec `pthread_create` (RLIMIT_NPROC) nettoyé sans double close ni cancel garbage |
+
+`test_peers_race` ne devient un oracle fort que sous ASan :
 
 ```sh
-cd tests/netns && ./run_tests.sh          # 13 PASS / 0 FAIL, ~7 min
+gcc -g -O1 -fsanitize=address,undefined -DHAVE_CONFIG_H -Ibuild -Iinclude -Isrc \
+    -o /tmp/test_peers_race tests/unit/test_peers_race.c $(ls src/*.c | grep -vE "sample|cdsm_view|cdsm_node") \
+    -lssl -lcrypto -lz -lpthread && /tmp/test_peers_race
+```
+
+### `tests/netns` — intégration sur netns
+
+```sh
+cd build/tests/netns && ./run_tests.sh     # 14 PASS / 1 FAIL attendu, ~8 min
 ```
 
 7 scénarios : convergence (S1), pureté de topologie (S2), redémarrage rapide
 (S3), contrôle scan intermédiaire (S4), lecture déchirée (S6), alias locaux
-(S7), arrêt propre (S5). **15 PASS / 0 FAIL**, ~8 min.
+(S7), arrêt propre (S5). **Baseline courante : 14 PASS / 1 FAIL** — l'échec
+est S3 (« A n'a pas re-enfile B : la detection par iid ne semble pas avoir
+joue »), **pré-existant et intermittent** (échoue aussi sur des commits sans
+rapport, vérifié par `git stash`) ; des sessions antérieures donnaient 15/0.
 S5 **doit rester dernier** : il arrête les nœuds, sinon les scénarios suivants
 tourneraient avec des processus morts et leurs assertions seraient *vacuously*
 vraies.
@@ -279,6 +380,7 @@ cassé).
 
 `CDSM_LAB_LIBDIR` pointe la suite vers une autre compilation de la bibliothèque —
 c'est ainsi qu'on démontre qu'un test détecte réellement son défaut.
+`CDSM_LAB_BIN` pointe vers un binaire de lab alternatif (ex. compilé sous ASan).
 
 ### Contre-preuves : chaque test échoue sans son correctif
 
@@ -320,68 +422,66 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 
 ## 6. Suite — par ordre de priorité
 
-1. ~~**D-1**~~ — **fait et commité** (`cc35444`, poussé).
-2. ~~**D-5**~~ — **fait** (voir §2f). 15 PASS / 0 FAIL, ASan+UBSan clean.
-3. ~~**Collision d'epoch**~~ — **fait** (voir §2g). Epoch initiale aléatoire + acceptation epoch inférieure pendant init. 15 PASS / 0 FAIL, ASan+UBSan clean.
-4. ~~**D-8, D-7**~~ — **fait** (voir §2h). Vérifications `pthread_create`/`malloc`/`strdup` + `localtime_r`. 15 PASS / 0 FAIL.
-5. **D-11** — permissions `0600` sur segments et logs, répertoire dédié, ne plus
-   mettre le token en clair dans les noms de fichiers.
-6. **Industrialisation** : `-Wall -Wextra -Werror` dans `configure.ac`,
-   durcissement (`-fstack-protector-strong`, `-D_FORTIFY_SOURCE=2`, `-fPIE`),
-   `pkg-config`, CMake, brancher `tests/` dans le build autotools (pas encore de
-   cible `TESTS`), CI. La CI (`.gitlab-ci.yml`) n'a qu'un job de compilation et
-   son stage `test` est commenté.
-
-   Le préalable `cmp_ip_ptr()` (fonction `static` inutilisée depuis le
-   remplacement des tableaux parallèles, qui faisait échouer `-Werror`) est
-   fait. `src/scanlan.c` et `src/handshake.c` compilent maintenant en
-   `-Wall -Wextra -Werror` ; le reste du dépôt n'a pas été vérifié.
+1. ~~**D-1, D-5, collision d'epoch, D-8/D-7, D-11**~~ — **faits** (voir §2e–h, §2i).
+2. ~~**Industrialisation**~~ — **faite** (voir §2j) : hardening, pkg-config,
+   tests dans autotools, CI, install headers + statique/dynamique.
+3. ~~**CI cassée, `make check` inerte, UAF réélection, robustesse, hygiène**~~ —
+   **faits** (voir §2k–n).
+4. **S3 intermittent** — instruire l'échec « A n'a pas re-enfile B » : le
+   reproduire en boucle, instrumenter la détection iid côté A. L'UAF corrigé
+   (§2k) en est un candidat mais le chemin iid n'est pas le même.
+5. **D-14** — `ftruncate`/`memset` inconditionnels à l'init : détruisent l'état
+   d'un segment existant (redémarrage sans `cdsm_cleanup`). Interagit avec
+   l'en-tête D-5 (`data_size` déjà posé dans le header, jamais vérifié).
+   Le `memset` de réinitialisation a une justification reconnue (§5) : le
+   correctif viserait le cas « segment laissé par un processus VIVANT », pas
+   celui du `kill -9`.
+6. **D-12** — clé et IV dérivés du même hash (`IV = préfixe de la clé`) :
+   passer à HKDF avec deux labels.
+7. **D-13** — le handshake est une oracle de brute-force hors-ligne (nonce
+   choisi par l'attaquant, aucune limite de débit). KDF lent (Argon2/PBKDF2)
+   ou mTLS ; remplacer par HMAC **n'aide pas**.
+8. **Observer le pipeline GitLab réel** — les séquences de jobs ont été
+   rejouées localement mais aucun pipeline n'a encore été vu vert.
+9. Option : job CI sous ASan (`test_peers_race` y deviendrait un oracle fort).
 
 ---
 
 ## 7. Comment reprendre
 
-> **L'arbre est dans un état D-5 NON VALIDÉ.** Ne pas relancer cette suite
-> en croyant valider un travail fini : elle sert à vérifier le correctif D-5.
-> Les attentes ci-dessous sont celles d'**avant** D-5 (état `cc35444`).
-> Après D-5, `tests/netns` doit toujours donner 15 PASS / 0 FAIL : les
-> compteurs d'assertion sont inchangés, seul le mécanisme de verrou change.
+Le flux de build est **out-of-tree** (le flux in-tree de la 1re session casse
+avec « source directory already configured ») :
 
 ```sh
 cd /home/brunets/BUILD/CDSM/libcdsm
-./autoregenere.sh && cd build && make      # 0 warning attendu
-cd ../tests/unit && make                  # 11 PASS attendu
-cd ../tests/netns && ./run_tests.sh       # 15 PASS / 0 FAIL attendu
+make clean-build 2>/dev/null      # repartir de zéro si build/ existe
+./autoregenere.sh                 # autoreconf + configure + make dans build/
+cd build && make check            # 5 PASS / 0 FAIL attendu
+cd tests/netns && ./run_tests.sh  # 14 PASS / 1 FAIL attendu (S3 connu)
 ```
 
-Pour reprendre D-5 (voir §2f pour le détail) :
+Si `configure` râle (« source directory already configured »), c'est qu'un
+`config.status` traîne à la racine : `make distclean` à la racine, puis relancer.
 
-```sh
-cd /tmp/opencode/d5 && ./repro.sh          # D-5 doit finir sur "D-5 CORRIGE"
-```
-
-⚠️ Cet oracle conclut aujourd'hui « NON CORRIGE » à tort : son assertion porte
-sur `EOWNERDEAD` (mécanisme) au lieu du résultat (P2 démarre). C'est le
-`inner.sh` qu'il faut corriger, pas le code.
-
-Sous sanitizer :
+Sous sanitizer (lab netns complet) :
 
 ```sh
 S=/home/brunets/BUILD/CDSM/libcdsm
+LIBSRC=$(ls $S/src/*.c | grep -vE "sample|cdsm_view|cdsm_node")
 gcc -g -O1 -fsanitize=address,undefined -DHAVE_CONFIG_H -I$S/build \
     -I$S/include -I$S/src -o /tmp/cdsm_lab_asan \
-    $S/src/{scanlan,logs,compress_mem,uncompress_mem,connect,jetons,\
-refresh_dsm,refresh_shm,protocol,libcdsm,handshake,cdsm_crypto,peers}.c \
-    $S/tests/netns/cdsm_lab.c -lcrypto -lz -lpthread
-cd $S/tests/netns && CDSM_LAB_BIN=/tmp/cdsm_lab_asan ./run_tests.sh  # 15 PASS
+    $S/tests/netns/cdsm_lab.c $LIBSRC -lssl -lcrypto -lz -lpthread
+cd $S/build/tests/netns && CDSM_LAB_BIN=/tmp/cdsm_lab_asan ./run_tests.sh
 ```
+
+(Compiler `cdsm_lab.c` et `conn_probe.c` séparément : les deux définissent `main`.)
 
 Pour prouver qu'un test détecte son défaut :
 
 ```sh
 cp -r src /tmp/avant/src        # revoquer le correctif dans la copie
 gcc -O2 -fPIC -shared -o /tmp/avant/lib/libcdsm.so.1.0.0 ... -lcrypto -lz -lpthread
-cd tests/netns && CDSM_LAB_LIBDIR=/tmp/avant/lib ./run_tests.sh
+cd build/tests/netns && CDSM_LAB_LIBDIR=/tmp/avant/lib ./run_tests.sh
 ```
 
 **Docs périmées du dépôt** : `ANALYSE_LIBCDSM.md` et `AUDIT_LIBCDSM.md` contiennent
@@ -395,18 +495,11 @@ une comparaison `version=40` traitée comme un entier, un `grep -c || echo 0`
 qui produisait `"0\n0"`, un scénario qui passait sur des processus morts).
 
 **Oracles de test hors dépôt (D-5, à `/tmp/opencode/d5/`)** — non versionnés,
-à rejouer avant de commiter :
-
-- `feasabilite.c` — prouve qu'un robust mutex dans un segment `MAP_SHARED`
-  donne bien `EOWNERDEAD` après `kill -9`. C'est le socle du choix A.
-- `hold_lock.c` + `inner.sh` + `repro.sh <LIBDIR>` — scénario D-5 complet.
-  `repro.sh` accepte le chemin d'une lib : c'est ainsi qu'on fait la
-  contre-preuve (`repro.sh /tmp/avant/build/src/.libs` doit bloquer).
-- `semval.c` — lit la valeur d'un sémaphore POSIX nommé sans le décrémenter.
-- `probe2.c` — montre la valeur du verrou juste après `cdsm_init`.
-
-Lancement : `cd /tmp/opencode/d5 && ./repro.sh`. Le script gère l'`unshare`,
-le `/dev/shm` privé et un token unique par run.
+perdus lors d'un redémarrage de poste puis recréés. `feasabilite.c` (robust
+mutex → `EOWNERDEAD` après `kill -9`), `hold_lock.c` + `inner.sh` +
+`repro.sh <LIBDIR>` (scénario D-5 complet, contre-preuve par lib alternative),
+`semval.c`, `probe2.c`. ⚠️ L'assertion de `repro.sh` portait sur `EOWNERDEAD`
+(mécanisme) au lieu du résultat (P2 démarre) — à corriger avant d'y croire.
 
 ⚠️ **Piège d'hygiène rencontré sur ce scénario** : `sem_open` et les
 segments sont **globaux à la machine**. Nettoyer `/dev/shm` *avant* l'`unshare`
