@@ -198,6 +198,14 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
+    /* Validation du CIDR : NULL ou vide refuse l'initialisation. Sans ce
+       garde-fou, le NULL partait dans find_local_ip_in_network_cidr ->
+       strncpy(dst, NULL) -> SEGV. Oracle : tests/unit/test_init_args. */
+    if (!cl_network || cl_network[0] == '\0') {
+        Log(LOG_ERR, "[libcdsm.c][cdsm_init] CIDR NULL ou vide — initialisation refusée.");
+        return NULL;
+    }
+
     snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] libcdsm %s (protocole v%d) — démarrage (cidr=%s, port=%d, shm_size=%zu).\n", cdsm_version(), CDSM_PROTO_VERSION, cl_network ? cl_network : "(null)", cl_port, size);
     Log(LOG_INFO, buff);
 
@@ -216,7 +224,12 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s_%d",token,cl_port);
     snprintf(sem_name,sizeof(sem_name),"/cdsm_sem_%s_%d",token,cl_port);
 
-    cdsm_shm_info_t* shm_info = malloc(sizeof(cdsm_shm_info_t));
+    /* calloc et non malloc : les champs pthread_t des threads non encore
+       crees doivent valoir 0, sinon le label err_init appelle
+       pthread_cancel sur des valeurs non initialisees (reproduit : SEGV,
+       oracle tests/unit/test_init_fail_threads). Zero aussi shm_sem,
+       contractuellement NULL depuis v2. */
+    cdsm_shm_info_t* shm_info = calloc(1, sizeof(cdsm_shm_info_t));
     if (!shm_info) {
         perror("malloc");
         return NULL;
@@ -266,8 +279,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     memset(hdr, 0, CDSM_SHM_HEADER_SIZE);
 
     pthread_mutexattr_t mattr;
-    int attr_rc = pthread_mutexattr_init(&mattr);
-    if (attr_rc == 0) attr_rc = pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED);
+    int attr_init_ok = (pthread_mutexattr_init(&mattr) == 0);
+    int attr_rc = attr_init_ok ? pthread_mutexattr_setpshared(&mattr, PTHREAD_PROCESS_SHARED) : ENOMEM;
     if (attr_rc == 0) attr_rc = pthread_mutexattr_setrobust(&mattr, PTHREAD_MUTEX_ROBUST);
     if (attr_rc == 0) attr_rc = pthread_mutex_init(&hdr->shm_mtx, &mattr);
     /* Le robust mutex conditionne toute la garantie D-5 : s'il est
@@ -275,7 +288,10 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
        l'appelant croire que ses écritures sont protégées. */
     if (attr_rc != 0) {
         Log(LOG_ERR, "[libcdsm.c][cdsm_init] Impossible d initialiser le robust mutex du segment — initialisation refusee.");
-        if (attr_rc == 0) pthread_mutexattr_destroy(&mattr);
+        /* L'attribut ne se detruit que s'il a ete cree avec succes :
+           l'ancienne condition `attr_rc == 0` dans cette branche d'erreur
+           etait toujours fausse (fuite de mattr). */
+        if (attr_init_ok) pthread_mutexattr_destroy(&mattr);
         munmap(shm_info->shm_ptr, total);
         shm_unlink(shm_name);
         close(shm_fd);
@@ -305,6 +321,10 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
 
     // Fermeture du descripteur de fichier
     close(shm_fd);
+    shm_fd = -1;  /* deja ferme : les chemins d'erreur posterieurs (epoch,
+                     threads, err_init) ne doivent surtout pas le refermer —
+                     un second close pourrait fermer un fd reellement
+                     reutilise entre temps (socket d'un thread). */
 
     // Initialisation des champs
     shm_info->shm_size = size;
@@ -325,7 +345,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         Log(LOG_ERR,buff);
         munmap((unsigned char *)shm_info->shm_ptr - CDSM_SHM_HEADER_SIZE, total);
         shm_unlink(shm_name);
-        close(shm_fd);
+        if (shm_fd >= 0) close(shm_fd);
         free(shm_info);
         return NULL;
     }
@@ -468,17 +488,23 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     return shm_info;
 
 err_init:
-    /* Nettoyage en cas d'échec d'initialisation après création de threads */
+    /* Nettoyage en cas d'échec d'initialisation après création de threads.
+       Les champs pthread_t non crees valent 0 (calloc) : les gards ci-dessous
+       les sautent au lieu d'annuler une valeur garbage (SEGV reproduit). */
     if (shm_info->token_thread) pthread_cancel(shm_info->token_thread);
     if (shm_info->handshake_thread) pthread_cancel(shm_info->handshake_thread);
     if (shm_info->shm_thread) pthread_cancel(shm_info->shm_thread);
     if (shm_info->shm_thread2) pthread_cancel(shm_info->shm_thread2);
     if (shm_info->shm_thread3) pthread_cancel(shm_info->shm_thread3);
     if (shm_info->shm_mtx) pthread_mutex_destroy(shm_info->shm_mtx);
-    if (shm_info->lock.__data.__owner) pthread_mutex_destroy(&shm_info->lock);
+    /* err_init n'est atteignable qu'apres la reussite de
+       pthread_mutex_init(&lock) : le detruire inconditionnellement est
+       correct. L'ancien test `lock.__data.__owner` accedait aux champs
+       internes de glibc et ne prouvait rien. */
+    pthread_mutex_destroy(&shm_info->lock);
     munmap((unsigned char *)shm_info->shm_ptr - CDSM_SHM_HEADER_SIZE, total);
     shm_unlink(shm_name);
-    close(shm_fd);
+    if (shm_fd >= 0) close(shm_fd);
     free(shm_info);
     return NULL;
 }

@@ -271,11 +271,19 @@ void* token_listener_thread(void *arg) {
         struct sockaddr_in caddr; socklen_t clen=sizeof(caddr);
         int cfd = accept(sockfd, (struct sockaddr*)&caddr, &clen);
         if (cfd < 0) { if (errno==EINTR) continue; perror("[jeton-listener] accept"); continue; }
+        /* Timeout de lecture borne : ce listener est un thread UNIQUE. Une
+           connexion qui se connecte puis se tait immobiliserait le read()
+           pour toujours et gelerait la circulation du jeton dans tout le
+           cluster (mesure identique a celle du listener de handshake).
+           Oracle : tests/unit/test_token_listener. */
+        struct timeval rtv; rtv.tv_sec = 2; rtv.tv_usec = 0;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
         char buffer[1 + CDSM_NONCE_WIRE_SIZE + CDSM_TOKEN_TAG_SIZE];
         ssize_t rd_total = 0;
         while (rd_total < (ssize_t) sizeof(buffer)) {
             ssize_t r = read(cfd, buffer + rd_total, sizeof(buffer) - (size_t) rd_total);
-            if (r <= 0) { rd_total = -1; break; }
+            if (r < 0 && errno == EINTR) continue;
+            if (r <= 0) { rd_total = -1; break; }   /* timeout (EAGAIN)/EOF/erreur */
             rd_total += r;
         }
         if (rd_total == (ssize_t) sizeof(buffer) && buffer[0] == '1') {
