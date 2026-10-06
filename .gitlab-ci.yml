@@ -29,15 +29,16 @@ build-job:       # This job runs in the build stage, which runs first.
     - docker
   rules:
     - if: $CI_COMMIT_BRANCH == "main"
-      when: manual
-      allow_failure: false
 
 unit-test-job:   # This job runs in the test stage.
   stage: test    # It only starts when the job in the build stage completes successfully.
   script:
     - echo "Running unit tests..."
-    - cd tests/unit
-    - make test
+    # Chaque job de test est autonome : clone frais => build complet d'abord.
+    # (Le vieux 'cd tests/unit && make test' visait une cible 'test' qui
+    # n'existe plus depuis la bascule autotools, et sans Makefile configure.)
+    - ./autoregenere.sh
+    - cd build && make check
   tags:
     - docker
 
@@ -56,8 +57,10 @@ netns-test-job:  # This job runs in the test stage (requires user namespaces).
         echo "No supported package manager found"
         exit 1
       fi
-    - cd tests/netns
-    - ./run_tests.sh
+    # run_tests.sh a besoin de la bibliotheque deja construite (src/.libs) :
+    # sans cette etape, LIBDIR est vide et le harnais echoue sur un clone frais.
+    - ./autoregenere.sh
+    - cd build/tests/netns && ./run_tests.sh
   tags:
     - docker
   rules:
