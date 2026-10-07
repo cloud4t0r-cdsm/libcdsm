@@ -27,19 +27,53 @@ int cdsm_generate_random_u64(uint64_t *out) {
     return 0;
 }
 
+/* D-12 : derivation HKDF-SHA256 (RFC 5869), bloc d'Expand unique (sorties
+   <= 32 octets). L'ancienne derivation etait key = SHA256(nonce||token) et
+   iv = key[0..12] : l'IV etait LITTERALEMENT un prefixe de la cle. Ici le
+   Extract melange le nonce (sel) et le token (IKM), et deux labels distincts
+   produisent une cle et un IV cryptographiquement independants.
+   Rupture de compat fil assumee : CDSM_PROTO_VERSION passe a 3, un cluster
+   mixé se rejette au handshake avec log explicite (montee coordonnee,
+   meme mecanisme qu'en v2). */
+static int cdsm_hkdf_label(const unsigned char *nonce, size_t nonce_len,
+                           const char *tok, const char *label,
+                           unsigned char *out, size_t out_len) {
+    unsigned char prk[32], t1[32];
+    unsigned int l = 0;
+    if (!nonce || !tok || !label || !out || nonce_len == 0 || out_len > 32)
+        return -1;
+    /* Extract : PRK = HMAC-SHA256(key=nonce, msg=token) */
+    if (HMAC(EVP_sha256(), nonce, (int) nonce_len,
+             (const unsigned char *) tok, (int) strlen(tok), prk, &l) == NULL || l != 32)
+        return -1;
+    /* Expand (1 bloc) : T(1) = HMAC-SHA256(PRK, label || 0x01) */
+    unsigned char block[64];
+    size_t llen = strlen(label);
+    if (llen + 1 > sizeof(block)) { memset(prk, 0, sizeof(prk)); return -1; }
+    memcpy(block, label, llen);
+    block[llen] = 0x01;
+    l = 0;
+    if (HMAC(EVP_sha256(), prk, 32, block, llen + 1, t1, &l) == NULL || l != 32) {
+        memset(prk, 0, sizeof(prk));
+        return -1;
+    }
+    memcpy(out, t1, out_len);
+    memset(prk, 0, sizeof(prk));
+    memset(t1, 0, sizeof(t1));
+    memset(block, 0, sizeof(block));
+    return 0;
+}
+
 int cdsm_derive_key(const unsigned char *nonce, size_t nonce_len, unsigned char key[32]) {
     if (!nonce || !key) return -1;
     const char *tok = token ? token : "cdsm-default-token";
-    return cdsm_sha256_nonce_token(nonce, nonce_len, tok, key);
+    return cdsm_hkdf_label(nonce, nonce_len, tok, "cdsm-key-v3", key, 32);
 }
 
 int cdsm_derive_iv(const unsigned char *nonce, size_t nonce_len, unsigned char iv[CDSM_AES_GCM_IV_SIZE]) {
     if (!nonce || !iv) return -1;
     const char *tok = token ? token : "cdsm-default-token";
-    unsigned char full[32];
-    if (cdsm_sha256_nonce_token(nonce, nonce_len, tok, full) != 0) return -1;
-    memcpy(iv, full, CDSM_AES_GCM_IV_SIZE);
-    return 0;
+    return cdsm_hkdf_label(nonce, nonce_len, tok, "cdsm-iv-v3", iv, CDSM_AES_GCM_IV_SIZE);
 }
 
 int cdsm_sha256_nonce_token(const unsigned char *nonce, size_t nonce_len, const char *token, unsigned char out[32]) {

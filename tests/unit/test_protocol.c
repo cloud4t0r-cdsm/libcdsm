@@ -18,6 +18,8 @@
 #include <sys/socket.h>
 #include <arpa/inet.h>
 #include "cdsm_proto.h"
+#include "cdsm_crypto.h"
+#include "cdsm_common.h"
 
 static int pass = 0, fail = 0, verbose = 0;
 
@@ -225,6 +227,59 @@ static void test_crc_corrompu(void) {
     close(sv[0]); close(sv2[0]); close(sv2[1]);
 }
 
+/* ------------------------------------------------------------------ */
+/* D-12 : derivation cle/IV — HKDF deux labels. Avant le correctif     */
+/* l'IV etait LITTERALEMENT les 12 premiers octets de la cle.          */
+/* ------------------------------------------------------------------ */
+extern const char *token;   /* globale de libcdsm.c, lue par cdsm_crypto.c */
+
+static void test_derivation_d12(void) {
+    const char *saved = token;
+    token = "CDSMTESTTOKEN";
+
+    unsigned char nonce[CDSM_NONCE_WIRE_SIZE];
+    for (int i = 0; i < CDSM_NONCE_WIRE_SIZE; i++) nonce[i] = (unsigned char) i;
+
+    unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE];
+    check(cdsm_derive_key(nonce, sizeof(nonce), key) == 0, "derive_key OK", NULL);
+    check(cdsm_derive_iv(nonce, sizeof(nonce), iv) == 0, "derive_iv OK", NULL);
+
+    /* Oracle de propriete : l'IV ne doit pas etre un prefixe de la cle.
+       Echoue avec l'ancienne derivation SHA256(nonce||token). */
+    check(memcmp(iv, key, CDSM_AES_GCM_IV_SIZE) != 0,
+          "D-12 : IV distinct du prefixe de la cle", NULL);
+
+    /* Vecteur a reponse connue (HKDF-SHA256, sel=nonce, IKM=token, labels
+       cdsm-key-v3 / cdsm-iv-v3) — fige le KDF exact, toute derive qui
+       bougerait silencieusement casse le cluster. */
+    static const unsigned char want_key[32] = {
+        0x27,0x3f,0xbf,0x2d,0xde,0xd2,0xc8,0xb5,0x6b,0x7a,0xb7,0x3a,
+        0xbb,0xaf,0xdf,0x39,0xfd,0x41,0x57,0x45,0xba,0x82,0x39,0x46,
+        0x24,0x01,0x6d,0xbd,0x44,0x2d,0x50,0x2d
+    };
+    static const unsigned char want_iv[CDSM_AES_GCM_IV_SIZE] = {
+        0xd0,0x81,0x06,0xda,0xd0,0xb5,0xc3,0x5d,0xe9,0xce,0x00,0x13
+    };
+    check(memcmp(key, want_key, sizeof(want_key)) == 0, "D-12 : cle = vecteur HKDF connu", NULL);
+    check(memcmp(iv, want_iv, sizeof(want_iv)) == 0, "D-12 : IV = vecteur HKDF connu", NULL);
+
+    /* Aller-retour GCM complet avec les material derives. */
+    unsigned char plain[256];
+    for (size_t i = 0; i < sizeof(plain); i++) plain[i] = (unsigned char)(i * 3 + 1);
+    size_t cipher_len = 0, plain_len = 0;
+    unsigned char *cipher = cdsm_compress_encrypt(plain, sizeof(plain), &cipher_len, key, iv);
+    check(cipher != NULL, "D-12 : chiffrement avec materials derives", NULL);
+    if (cipher) {
+        unsigned char *back = cdsm_decrypt_uncompress(cipher, cipher_len, &plain_len,
+                                                      key, iv, sizeof(plain));
+        check(back && plain_len == sizeof(plain) && memcmp(back, plain, sizeof(plain)) == 0,
+              "D-12 : dechiffrement fidele", NULL);
+        free(back);
+        free(cipher);
+    }
+    token = saved;
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "verbose") == 0) verbose = 1;
 
@@ -233,6 +288,7 @@ int main(int argc, char **argv) {
     test_roundtrip();
     test_header_rejete();
     test_crc_corrompu();
+    test_derivation_d12();
 
     printf("  ---- %d PASS / %d FAIL ----\n", pass, fail);
     return fail == 0 ? 0 : 1;

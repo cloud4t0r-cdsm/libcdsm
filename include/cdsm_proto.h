@@ -11,8 +11,12 @@
  *     < intervalle de scan) est invisible : le pair redémarré n'est jamais
  *     ré-enfilé dans pending_init et reste bloqué dans cdsm_init() indéfiniment.
  *     Deux noeuds de versions différentes se rejettent (repli planned et
- *     documenté : monter tous les noeuds du cluster d'un coup). */
-#define CDSM_PROTO_VERSION 2
+ *     documenté : monter tous les noeuds du cluster d'un coup).
+ * 3 : dérivation clé/IV passée à HKDF-SHA256 à deux labels (D-12) : l'ancien
+ *     schéma faisait IV = préfixe de la clé. Le fil changeant de bout en bout,
+ *     un cluster mixé v2/v3 ne peut plus se déchiffrer — le rejet se fait au
+ *     handshake (log explicite), pas silencieusement. Montée coordonnée. */
+#define CDSM_PROTO_VERSION 3
 
 /* 'CDSM' */
 #define CDSM_PROTO_MAGIC 0x4344534d

@@ -20,10 +20,13 @@ int cdsm_generate_nonce(unsigned char nonce[CDSM_NONCE_WIRE_SIZE]);
    Retourne 0 si OK, -1 sinon. */
 int cdsm_generate_random_u64(uint64_t *out);
 
-/* Dérive la clé AES-256 (32 octets) : SHA256(nonce || token). */
+/* Dérive la clé AES-256 (32 octets) : HKDF-SHA256, sel=nonce, IKM=token,
+   label "cdsm-key-v3" (D-12 — plus de SHA256(nonce||token) nu). */
 int cdsm_derive_key(const unsigned char *nonce, size_t nonce_len, unsigned char key[32]);
 
-/* Dérive l'IV GCM (12 octets) : premiers 12 octets de SHA256(nonce || token). */
+/* Dérive l'IV GCM (12 octets) : HKDF-SHA256, sel=nonce, IKM=token,
+   label "cdsm-iv-v3" — indépendant de la clé (D-12 : l'IV n'est plus un
+   préfixe de la clé). */
 int cdsm_derive_iv(const unsigned char *nonce, size_t nonce_len, unsigned char iv[CDSM_AES_GCM_IV_SIZE]);
 
 #define CDSM_TOKEN_TAG_SIZE 16
