@@ -60,11 +60,16 @@ static int write_exact(int fd, const void *buf, size_t len) {
 
 /* Thread listener du handshake de decouverte (port+1).
  *
- * Protocole v2 :
+ * Protocole v4 :
  *   client -> serveur : [u32 version][16 nonce][16 iid_client]
- *   serveur -> client : [32 SHA256(nonce||token)][16 iid_serveur]
+ *   serveur -> client : [32 SHA256(nonce‖secret_étiré)][16 iid_serveur]
  *
- * Le token ne transite jamais en clair ; seule sa dérivation est observée.
+ * Le token ne transite jamais en clair — et depuis D-13, sa dérivation brute
+ * non plus : la preuve porte sur le secret étiré PBKDF2 (32 o). Répondre à
+ * n'importe quel nonce avec un hash rapide du token brut faisait du handshake
+ * une oracle de brute-force hors-ligne ; avec le secret, l'oracle en ligne ne
+ * vérifie plus qu'un matériau de 256 bits et l'attaque dictionnaire doit
+ * refaire le PBKDF2 par candidat.
  * L'iid permet à un pair de détecter qu'un pair connu a redémarré (voir
  * cdsm_peers_replace_locked).
  *
@@ -211,9 +216,13 @@ void* cdsm_handshake_listener_thread(void *arg) {
             valid = 0;
         }
 
-        if (valid && token) {
+        if (valid) {
             unsigned char hash[32];
-            if (cdsm_sha256_nonce_token(nonce, sizeof(nonce), token, hash) == 0) {
+            /* D-13 : la preuve d'appartenance porte sur le secret etire, plus
+               sur le token brut. L'oracle hors-ligne (repondre a n'importe quel
+               nonce) ne verifie plus un secret humain mais 32 octets etires :
+               le brute-force dictionnaire doit refaire le PBKDF2 par candidat. */
+            if (cdsm_hash_nonce_secret(nonce, sizeof(nonce), cdsm_secret, CDSM_SECRET_SIZE, hash) == 0) {
                 unsigned char rsp[CDSM_HS_SERVER_SEND_SIZE];
                 memcpy(rsp, hash, sizeof(hash));
                 memcpy(rsp + sizeof(hash), cdsm_local_iid, CDSM_IID_SIZE);

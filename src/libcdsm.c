@@ -17,6 +17,7 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <string.h>
+#include <openssl/crypto.h>   /* OPENSSL_cleanse (effacement du secret au cleanup) */
 
 extern void Log(unsigned short int mode,char *message);
 
@@ -27,6 +28,10 @@ volatile int cdsm_global_stop = 0;
 int has_jeton = 0;
 const char *token = NULL;
 const char *cidr = NULL;
+
+/* D-13 : secret etire (voir cdsm_common.h). Zero tant que cdsm_init n'a
+   pas ete appele — les fichiers qui l'utilisent ont un repli explicite. */
+unsigned char cdsm_secret[CDSM_SECRET_SIZE] = {0};
 int port = 0;
 cdsm_shm_info_t* cdsm_current_instance = NULL;
 
@@ -204,6 +209,28 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     if (!cl_network || cl_network[0] == '\0') {
         Log(LOG_ERR, "[libcdsm.c][cdsm_init] CIDR NULL ou vide — initialisation refusée.");
         return NULL;
+    }
+
+    /* D-13/A : étirement du token en secret de cluster (PBKDF2-HMAC-SHA256,
+       sel = CIDR normalisé + port). Placé ici : après les validations (le sel
+       doit être valide) et AVANT le premier Log de la voie normale (le nom des
+       fichiers de log est dérivé du secret — plus du token brut) et avant tout
+       thread. Coût unique ~0,4 s au démarrage ; zéro par handshake, car le
+       scan sonde chaque IP du CIDR et un KDF lent par handshake casserait la
+       découverte.
+       L'oracle de brute-force hors-ligne (échantillon handshake/frame/jeton
+       capturé, vérification en un SHA-256 par candidat) devient : refaire le
+       PBKDF2 par candidat — des milliards de fois plus cher. */
+    if (cdsm_stretch_secret(cl_token, cl_network, cl_port, cdsm_secret) != 0) {
+        snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] Etirement du token impossible (CIDR invalide ou PBKDF2 en echec) — initialisation refusee.\n");
+        Log(LOG_ERR, buff);
+        return NULL;
+    }
+
+    /* D-13/E : le PBKDF2 ralentit le brute-force, il ne rend pas un token
+       faible sûr. Avertir quand le profil ressemble à un mot de passe humain. */
+    if (cdsm_token_is_weak(cl_token)) {
+        Log(LOG_WARN, "[libcdsm.c][cdsm_init] Token faible (court ou peu de classes de caracteres) : l'etirement PBKDF2 ralentit le brute-force mais ne le rend pas impossible — generer un token aleatoire (ex. `openssl rand -hex 32`) fortement recommande.\n");
     }
 
     snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] libcdsm %s (protocole v%d) — démarrage (cidr=%s, port=%d, shm_size=%zu).\n", cdsm_version(), CDSM_PROTO_VERSION, cl_network ? cl_network : "(null)", cl_port, size);
@@ -579,6 +606,9 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
         }
         free(shm_info); // Libérer le tableau des ips du cluster
         }
+    /* D-13 : effacer le secret étiré quand le cluster se ferme (le token
+       brut est la propriété de l'appelant, on n'y touche pas). */
+    OPENSSL_cleanse(cdsm_secret, sizeof(cdsm_secret));
     pthread_rwlock_destroy(&cdsm_globals_rwlock);
 }
 

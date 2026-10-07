@@ -230,12 +230,14 @@ static void test_crc_corrompu(void) {
 /* ------------------------------------------------------------------ */
 /* D-12 : derivation cle/IV — HKDF deux labels. Avant le correctif     */
 /* l'IV etait LITTERALEMENT les 12 premiers octets de la cle.          */
+/* D-13 : l'IKM du HKDF est le secret etire (PBKDF2), plus le token.   */
 /* ------------------------------------------------------------------ */
-extern const char *token;   /* globale de libcdsm.c, lue par cdsm_crypto.c */
 
 static void test_derivation_d12(void) {
-    const char *saved = token;
-    token = "CDSMTESTTOKEN";
+    /* Secret etire deterministe pour le KAT (le vecteur epingle aussi le
+       sel normalise et le nombre d'iterations). */
+    check(cdsm_stretch_secret("CDSMTESTTOKEN", "10.0.0.0/24", 38000, cdsm_secret) == 0,
+          "stretch_secret OK", NULL);
 
     unsigned char nonce[CDSM_NONCE_WIRE_SIZE];
     for (int i = 0; i < CDSM_NONCE_WIRE_SIZE; i++) nonce[i] = (unsigned char) i;
@@ -249,16 +251,16 @@ static void test_derivation_d12(void) {
     check(memcmp(iv, key, CDSM_AES_GCM_IV_SIZE) != 0,
           "D-12 : IV distinct du prefixe de la cle", NULL);
 
-    /* Vecteur a reponse connue (HKDF-SHA256, sel=nonce, IKM=token, labels
-       cdsm-key-v3 / cdsm-iv-v3) — fige le KDF exact, toute derive qui
-       bougerait silencieusement casse le cluster. */
+    /* Vecteurs a reponse connue : PBKDF2(token, sel="...:10.0.0.0/24:38000",
+       600000) puis HKDF(sel=nonce, IKM=secret, labels cdsm-key-v3/cdsm-iv-v3).
+       Fige toute la chaine — KDF, sel, iterations, labels. */
     static const unsigned char want_key[32] = {
-        0x27,0x3f,0xbf,0x2d,0xde,0xd2,0xc8,0xb5,0x6b,0x7a,0xb7,0x3a,
-        0xbb,0xaf,0xdf,0x39,0xfd,0x41,0x57,0x45,0xba,0x82,0x39,0x46,
-        0x24,0x01,0x6d,0xbd,0x44,0x2d,0x50,0x2d
+        0x02,0x1f,0xeb,0x0d,0xf5,0xbe,0xcd,0x58,0x2c,0x47,0x41,0x4f,
+        0x4e,0x25,0x15,0xf4,0xb3,0x52,0x79,0xbd,0x3b,0x77,0xf9,0x89,
+        0x8a,0xff,0xaa,0x87,0x25,0xbf,0x01,0x25
     };
     static const unsigned char want_iv[CDSM_AES_GCM_IV_SIZE] = {
-        0xd0,0x81,0x06,0xda,0xd0,0xb5,0xc3,0x5d,0xe9,0xce,0x00,0x13
+        0xed,0x3e,0xad,0xf7,0x8d,0x28,0xba,0xe3,0x27,0xe3,0xa7,0xa2
     };
     check(memcmp(key, want_key, sizeof(want_key)) == 0, "D-12 : cle = vecteur HKDF connu", NULL);
     check(memcmp(iv, want_iv, sizeof(want_iv)) == 0, "D-12 : IV = vecteur HKDF connu", NULL);
@@ -277,7 +279,57 @@ static void test_derivation_d12(void) {
         free(back);
         free(cipher);
     }
-    token = saved;
+}
+
+/* ------------------------------------------------------------------ */
+/* D-13 : etirement du token — PBKDF2 + sel normalise + heuristique.   */
+/* Avant le correctif, le token brut etait verifie tel quel partout    */
+/* (handshake, cle/IV, HMAC jeton, noms de logs) : un echantillon      */
+/* capture = oracle de brute-force a un SHA-256 par candidat.          */
+/* ------------------------------------------------------------------ */
+static void test_derivation_d13(void) {
+    /* KAT du secret etire : epingle PBKDF2-HMAC-SHA256, 600000 iterations,
+       sel "cdsm-kdf-salt:v1:10.0.0.0/24:38000". */
+    unsigned char sec[CDSM_SECRET_SIZE];
+    check(cdsm_stretch_secret("CDSMTESTTOKEN", "10.0.0.0/24", 38000, sec) == 0,
+          "D-13 : stretch_secret OK", NULL);
+    static const unsigned char want_sec[CDSM_SECRET_SIZE] = {
+        0x6e,0x85,0x03,0x02,0x63,0x2d,0x69,0x29,0xfa,0x6c,0xb7,0x98,
+        0x8f,0xe7,0x1e,0x3f,0x4f,0xaf,0xf0,0x89,0xaa,0xd4,0x76,0x9d,
+        0x80,0x32,0x40,0x5c,0x8c,0x92,0x88,0x47
+    };
+    check(memcmp(sec, want_sec, sizeof(want_sec)) == 0, "D-13 : secret = vecteur PBKDF2 connu", NULL);
+
+    /* Robustesse du sel : l'ecriture du CIDR ne doit pas changer le sel
+       (bits hote masques) — sinon deux noeuds bien configures ne se
+       verraient pas. */
+    unsigned char sec2[CDSM_SECRET_SIZE];
+    check(cdsm_stretch_secret("CDSMTESTTOKEN", "10.0.0.1/24", 38000, sec2) == 0 &&
+          memcmp(sec, sec2, sizeof(sec)) == 0,
+          "D-13 : CIDR 10.0.0.1/24 == 10.0.0.0/24 (bits hote masques)", NULL);
+
+    /* ... mais un vrai changement de cluster (reseau ou port) change le sel. */
+    check(cdsm_stretch_secret("CDSMTESTTOKEN", "10.0.1.0/24", 38000, sec2) == 0 &&
+          memcmp(sec, sec2, sizeof(sec)) != 0,
+          "D-13 : reseau different -> secret different", NULL);
+    check(cdsm_stretch_secret("CDSMTESTTOKEN", "10.0.0.0/24", 38001, sec2) == 0 &&
+          memcmp(sec, sec2, sizeof(sec)) != 0,
+          "D-13 : port different -> secret different", NULL);
+    check(cdsm_stretch_secret("CDSMTESTTOKEN2", "10.0.0.0/24", 38000, sec2) == 0 &&
+          memcmp(sec, sec2, sizeof(sec)) != 0,
+          "D-13 : token different -> secret different", NULL);
+
+    /* CIDR invalide = echec franc (pas de sel silencieusement different). */
+    check(cdsm_stretch_secret("CDSMTESTTOKEN", "pas-un-cidr", 38000, sec2) == -1,
+          "D-13 : CIDR invalide refuse", NULL);
+
+    /* D-13/E : heuristique d'entropie. */
+    check(cdsm_token_is_weak("CDSMTOKEN42") == 1, "D-13/E : 'CDSMTOKEN42' juge faible", NULL);
+    check(cdsm_token_is_weak("azerty") == 1, "D-13/E : 'azerty' juge faible", NULL);
+    check(cdsm_token_is_weak("correct horse battery staple") == 0,
+          "D-13/E : phrase longue jugee correcte", NULL);
+    check(cdsm_token_is_weak("a3F9xQ7Lm2Zr8Wq1Ty5Bu0Cv6Dn4Ek9Js") == 0,
+          "D-13/E : token aleatoire juge correct", NULL);
 }
 
 int main(int argc, char **argv) {
@@ -289,6 +341,7 @@ int main(int argc, char **argv) {
     test_header_rejete();
     test_crc_corrompu();
     test_derivation_d12();
+    test_derivation_d13();
 
     printf("  ---- %d PASS / %d FAIL ----\n", pass, fail);
     return fail == 0 ? 0 : 1;

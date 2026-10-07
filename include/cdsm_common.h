@@ -77,6 +77,13 @@ extern const char *token;
 extern const char *cidr;
 extern int port;
 
+/* D-13 : secret de cluster etire (PBKDF2 du token, sel = CIDR normalise +
+   port). Calcule UNE fois au cdsm_init, avant threads et logs. Materiau
+   unique de tout ce qui prouve ou derive le token (handshake, cle/IV,
+   HMAC jeton, noms de logs). Immuable apres init — pas protege par le
+   rwlock. */
+extern unsigned char cdsm_secret[CDSM_SECRET_SIZE];
+
 /* Identité d'instance de CE processus (16 octets aléatoires, générés au
    cdsm_init). Échangée lors du handshake : c'est ce qui permet à un pair de
    détecter un redémarrage, même si son IP n'a jamais quitté la table. */

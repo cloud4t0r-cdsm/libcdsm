@@ -27,9 +27,14 @@ void Log(unsigned short int mode, char *message)
   unsigned char token_hash[32];
   char token_hash_hex[65];
 
-  /* Hash du token pour les noms de fichiers (ne pas mettre le token en clair) */
+  /* Hash du secret etire pour les noms de fichiers (D-11 : pas le token en
+     clair ; D-13 : pas de hash du token brut non plus — le nom de log etait
+     un echantillon verifiable hors-ligne du token). Repli "unknown" tant que
+     cdsm_init n'a pas etire le secret (logs d'erreur de validation). */
   unsigned char fixed_nonce[8] = "cdsmlog";  /* nonce fixe pour hash déterministe */
-  if (token && cdsm_sha256_nonce_token((unsigned char*)fixed_nonce, 8, token, token_hash) == 0) {
+  int secret_set = 0;
+  for (int i = 0; i < CDSM_SECRET_SIZE; i++) if (cdsm_secret[i]) { secret_set = 1; break; }
+  if (secret_set && cdsm_hash_nonce_secret((unsigned char*)fixed_nonce, 8, cdsm_secret, CDSM_SECRET_SIZE, token_hash) == 0) {
       for (int i = 0; i < 32; i++) snprintf(token_hash_hex + i*2, 3, "%02x", token_hash[i]);
   } else {
       snprintf(token_hash_hex, sizeof(token_hash_hex), "unknown");

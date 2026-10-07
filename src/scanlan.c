@@ -297,7 +297,8 @@ static int probe_ip(const char *ip, int port, int timeout_ms,
     close(sock);
 
     unsigned char lhash[32];
-    if (cdsm_sha256_nonce_token(nonce, sizeof(nonce), token, lhash) != 0) return 0;
+    /* D-13 : preuve sur le secret etire (voir handshake.c). */
+    if (cdsm_hash_nonce_secret(nonce, sizeof(nonce), cdsm_secret, CDSM_SECRET_SIZE, lhash) != 0) return 0;
     if (memcmp(lhash, rsp, 32) != 0) return 0;
 
     if (out_iid) memcpy(out_iid, rsp + 32, CDSM_IID_SIZE);

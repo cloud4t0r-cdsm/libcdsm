@@ -75,7 +75,9 @@ int main(void) {
     if (c2 >= 0) {
         unsigned char nonce[CDSM_NONCE_WIRE_SIZE], tag[CDSM_TOKEN_TAG_SIZE];
         cdsm_generate_nonce(nonce);
-        cdsm_hmac_tag(nonce, sizeof(nonce), token, tag);
+        /* D-13 : le listener verifie avec le secret etire. Sans cdsm_init,
+           le secret est a zero — on signe avec le meme materiau. */
+        cdsm_hmac_tag(nonce, sizeof(nonce), cdsm_secret, CDSM_SECRET_SIZE, tag);
         char frame[1 + CDSM_NONCE_WIRE_SIZE + CDSM_TOKEN_TAG_SIZE];
         frame[0] = '1';
         memcpy(frame + 1, nonce, CDSM_NONCE_WIRE_SIZE);

@@ -15,8 +15,14 @@
  * 3 : dérivation clé/IV passée à HKDF-SHA256 à deux labels (D-12) : l'ancien
  *     schéma faisait IV = préfixe de la clé. Le fil changeant de bout en bout,
  *     un cluster mixé v2/v3 ne peut plus se déchiffrer — le rejet se fait au
- *     handshake (log explicite), pas silencieusement. Montée coordonnée. */
-#define CDSM_PROTO_VERSION 3
+ *     handshake (log explicite), pas silencieusement. Montée coordonnée.
+ * 4 : le token n'est plus jamais utilisé comme matériau de vérification :
+ *     tout (preuve handshake, clé/IV, HMAC jeton, noms de logs) derive d'un
+ *     secret etire PBKDF2-HMAC-SHA256(token, sel=CIDR normalise+port) calcule
+ *     une fois au cdsm_init (D-13). Le handshake repondait a n'importe quel
+ *     nonce par SHA256(nonce||token) : oracle de brute-force hors-ligne pour
+ *     un mot de passe humain. Cluster mixe v3/v4 : rejet handshake. */
+#define CDSM_PROTO_VERSION 4
 
 /* 'CDSM' */
 #define CDSM_PROTO_MAGIC 0x4344534d

@@ -289,9 +289,9 @@ void* token_listener_thread(void *arg) {
         if (rd_total == (ssize_t) sizeof(buffer) && buffer[0] == '1') {
             unsigned char tag_recv[CDSM_TOKEN_TAG_SIZE];
             memcpy(tag_recv, buffer + 1 + CDSM_NONCE_WIRE_SIZE, CDSM_TOKEN_TAG_SIZE);
-            const char *tok = token ? token : "cdsm-default-token";
+            const unsigned char *sec = cdsm_secret;
             unsigned char tag_calc[CDSM_TOKEN_TAG_SIZE];
-            if (cdsm_hmac_tag((const unsigned char *) buffer + 1, CDSM_NONCE_WIRE_SIZE, tok, tag_calc) != 0 ||
+            if (cdsm_hmac_tag((const unsigned char *) buffer + 1, CDSM_NONCE_WIRE_SIZE, sec, CDSM_SECRET_SIZE, tag_calc) != 0 ||
                 CRYPTO_memcmp(tag_recv, tag_calc, CDSM_TOKEN_TAG_SIZE) != 0) {
                 memset(tag_recv, 0, sizeof(tag_recv));
                 memset(tag_calc, 0, sizeof(tag_calc));
@@ -372,14 +372,13 @@ void release_jeton() {
             cdsm_peers_record_token_failure(next_ip);
             close(sockfd); attempts++; continue;
         }
-        /* Protocole v2 : '1' || nonce[16] || HMAC-SHA256(token, nonce) tronqué sur 16 octets */
+        /* Protocole v4 : '1' || nonce[16] || HMAC-SHA256(secret_etire, nonce) tronque sur 16 octets */
         unsigned char nonce[CDSM_NONCE_WIRE_SIZE];
         if (cdsm_generate_nonce(nonce) != 0) {
             close(sockfd); attempts++; continue;
         }
         unsigned char tag[CDSM_TOKEN_TAG_SIZE];
-        const char *tok = token ? token : "cdsm-default-token";
-        if (cdsm_hmac_tag(nonce, sizeof(nonce), tok, tag) != 0) {
+        if (cdsm_hmac_tag(nonce, sizeof(nonce), cdsm_secret, CDSM_SECRET_SIZE, tag) != 0) {
             close(sockfd); attempts++; continue;
         }
         char buffer[1 + CDSM_NONCE_WIRE_SIZE + CDSM_TOKEN_TAG_SIZE];
