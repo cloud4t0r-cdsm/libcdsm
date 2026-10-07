@@ -1,17 +1,19 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-10-06 (fin de 3e session).** Document de reprise pour une
+**Mis à jour le 2026-10-07 (4e session).** Document de reprise pour une
 session future. État du travail, décisions prises, ce qui est vérifié, ce qui
 reste à faire.
 
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
-> INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14 — FAITS, COMMITÉS, VALIDÉS.**
+> INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12 — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : `make check` **5 PASS / 0 FAIL** ; netns **18 PASS / 0 FAIL**.
+> ⚠️ **Proto passé à v3 (D-12)** : la montée doit être coordonnée sur tout le
+> cluster — un nœud v2 et un nœud v3 se rejettent au handshake (log explicite).
 >
-> **Reprise convenue (lendemain) : §6 item 6 — D-12 (HKDF) d'abord, puis item 7
-> (D-13), puis les trois restes de review items 8a–8c. Vérifier au passage si
-> le pipeline GitLab a tourné vert (nombreux pushes du 2026-10-06, aucun
-> pipeline observé à ce jour).**
+> **Reprise convenue : §6 item 7 — D-13 (oracle de brute-force du handshake,
+> à concevoir avant de coder), puis les trois restes de review items 8a–8c.
+> Vérifier au passage si le pipeline GitLab a tourné vert (nombreux pushes,
+> aucun pipeline observé à ce jour).**
 >
 > **Cap projet fixé le 2026-10-06 : intégration dans un clone de bash à
 > variables cluster (§8, F-1). Ça reclasse D-13 en priorité de sécurité
@@ -36,6 +38,7 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `c689a6c` | Hygiène : parasites hors git, macros AX vendorees, install nettoyé |
 | `f25bcfa` | S3 : le harnais greppait un nom de log en clair (cassé par D-11) — baseline 15/0 restaurée |
 | `63687f7` | D-14 : rejet des snapshots de taille SHM différente + scénario S8 — baseline 18/0 |
+| `9406455` | D-12 : dérivation HKDF-SHA256 deux labels, proto bumpé à v3 |
 
 ---
 
@@ -364,6 +367,43 @@ appliqué à A — la troncature silencieuse est démontrée, pas supposée.
 **Validation** : S1+S8 7/0 avec correctif, 5/2 sans ; suite complète
 **18 PASS / 0 FAIL** ; `make check` 5/0 ; lab ASan+UBSan sans erreur.
 
+### q) D-12 — clé et IV indépendants via HKDF-SHA256, proto v3 (`9406455`)
+
+**Le défaut** : `cdsm_derive_iv` renvoyait `SHA256(nonce‖token)[0..11]` —
+l'IV GCM était **littéralement le préfixe de la clé AES**. Deux matériaux
+tirés du même hash ne sont pas indépendants ; c'est une faute de design
+cryptographique classique (KDF en un seul bloc pour deux usages).
+
+**Correctif** : HKDF-SHA256 (RFC 5869) en implémentation minimale sur la
+primitive `HMAC()` one-shot d'OpenSSL (déjà utilisée, compatible 1.1 et 3,
+aucune dépendance nouvelle) :
+
+- Extract : `PRK = HMAC-SHA256(sel=nonce, IKM=token)`
+- Expand  : `cle = HMAC(PRK, "cdsm-key-v3" ‖ 0x01)` (32 o)
+- Expand  : `IV  = HMAC(PRK, "cdsm-iv-v3"  ‖ 0x01)` (12 o)
+
+**Rupture de compat assumée** : `CDSM_PROTO_VERSION` 2 → 3. Un cluster mixé
+v2/v3 se rejette **au handshake** (log explicite, mécanisme posé en v2) — pas
+de déchiffrement raté silencieux. Montée à coordonner sur tous les nœuds.
+Le handshake et le nom des logs (`cdsm_sha256_nonce_token`) ne changent pas :
+D-12 est strictement limité aux matériaux GCM. Le HMAC des messages jeton
+utilise le token brut, inchangé.
+
+**Oracle** : `test_protocol` — propriété « IV ≠ préfixe(cle) », **vecteurs à
+réponse connue** HKDF (cle et IV) qui figent le KDF exact, aller-retour GCM
+avec les matériaux dérivés.
+
+**Contre-épreuve** : sans le correctif crypto, 3 FAIL dont « IV distinct du
+préfixe de la clé » — le défaut est démontré.
+
+**Validation** : `make check` 5/0 (test_protocol 18 assertions) ; netns
+18/0 (fil bout en bout en v3 + HKDF) ; lab ASan+UBSan propre ; build 0 warning.
+
+**Leçon d'outillage** : `make | grep | head -N` peut **tuer make en plein build
+par SIGPIPE** (head ferme le pipe) et laisser une lib périmée silencieusement —
+les tests tournent alors contre l'ancien code. Filtrer avec `grep` seul, ou
+vérifier le `rc` de make.
+
 ---
 
 ## 3. Défauts encore ouverts
@@ -376,7 +416,7 @@ appliqué à A — la troncature silencieuse est démontrée, pas supposée.
 | **D-7** | **CORRIGÉ** (voir §2h) — `localtime()` remplacé par `localtime_r()` thread-safe. | `src/logs.c` | ✅ P1 |
 | **D-11** | **CORRIGÉ** (voir §2i) — permissions 0600, `umask(0)` retiré, token hashé dans les noms de fichiers. | `src/logs.c`, `src/libcdsm.c` | ✅ P1 |
 | **D-14** | **CORRIGÉ** (voir §2p) — rejet journalisé des snapshots de taille différente (avant epoch/déchiffrement) ; `ftruncate` conditionnel + tracé ; `data_size` enfin vérifié. Oracle : scénario S8. | `src/refresh_shm.c`, `src/libcdsm.c` | ✅ P2 |
-| **D-12** | Clé et IV dérivés du même hash : `IV = SHA256(nonce‖token)[0..11]` est un préfixe de la clé. Correctif : HKDF avec deux labels. | `src/cdsm_crypto.c:16` | 🟡 P2 |
+| **D-12** | **CORRIGÉ** (voir §2q) — HKDF-SHA256 deux labels, IV indépendant de la clé ; proto bumpé à v3 (montée coordonnée, rejet handshake sinon). | `src/cdsm_crypto.c` | ✅ P2 |
 | **D-13** | **Le handshake est une oracle de brute-force hors-ligne.** Serveur sans état : l'attaquant choisit son nonce et teste ses dictionnaires à vitesse maximale, sans limite de débit ni facteur de travail. Le README propose « remplacer par HMAC » — **ça n'aide pas**, c'est aussi bruteforcable. Seul un KDF lent (Argon2/PBKDF2) ou mTLS aide. | `src/handshake.c` | 🟡 P2 |
 
 ### Non résolu : le core dump non reproduit
@@ -459,6 +499,7 @@ c'est ainsi qu'on démontre qu'un test détecte réellement son défaut.
 | S6 (lecture déchirée) | 0 déchirure / 159 réceptions | **52 déchirures / ~110** — `pat=36363636363535` |
 | S7 (alias, D-1) | 2 PASS (1 hôte, 1 adresse à l'écoute) | **2 FAIL** — 2 hôtes, le listener répond sur `.1` **et** `.7` |
 | S8 (tailles SHM, D-14) | 3 PASS (rejet tracé, rien d'appliqué) | **2 FAIL** — l'état de B est appliqué à A : troncature silencieuse |
+| D-12 (HKDF, `test_protocol`) | 5 PASS (IV ≠ préfixe, KAT, round-trip) | **3 FAIL** — IV == préfixe de la clé, KAT hors vecteurs |
 | D-5 (hors dépôt) | P2 démarre et travaille (`rc=0`) | **BLOCK** — `timeout 25 s`, sémaphore resté à 0. Contre-preuve **pas encore rejouée** |
 | `test_protocol` | 11 PASS | **FAIL** — « SIGPIPE a ete delivre au handler » |
 
@@ -502,10 +543,8 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 5. ~~**D-14**~~ — **fait** (voir §2p) : rejet journalisé des snapshots de taille
    différente, `ftruncate` conditionnel, `data_size` vérifié, scénario S8.
    Baseline 18/0.
-6. **D-12** — clé et IV dérivés du même hash (`IV = préfixe de la clé`) :
-   passer à HKDF avec deux labels. **Attention : rupture de compatibilité
-   fil** (les deux nœuds doivent dériver pareil) — comme proto v2, montée à
-   coordonner sur tout le cluster, ou cohabitation transitoire versionnée.
+6. ~~**D-12**~~ — **fait** (voir §2q) : HKDF-SHA256 deux labels, proto v3.
+   ⚠️ Monter tous les nœuds du cluster en v3 d'un coup (rejet handshake sinon).
 7. **D-13** — le handshake est une oracle de brute-force hors-ligne (nonce
    choisi par l'attaquant, aucune limite de débit). KDF lent (Argon2/PBKDF2)
    ou mTLS ; remplacer par HMAC **n'aide pas**. Le plus ouvert
