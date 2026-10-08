@@ -45,10 +45,17 @@ typedef struct {
 /* --- Handshake de découverte (port+1) --------------------------------------
  *
  * client -> serveur : [u32 proto_version][16 nonce][16 iid_client]   (36 o)
- * serveur -> client : [32 SHA256(nonce||token)][16 iid_serveur]      (48 o)
+ * serveur -> client : [32 SHA256(nonce‖secret)][16 iid_serveur]      (48 o)
+ *
+ * Depuis v4 (D-13), le matériau de la réponse est le secret de cluster etire :
+ *   secret = PBKDF2-HMAC-SHA256(token, sel, CDSM_KDF_ITERATIONS)
+ *   sel    = "cdsm-kdf-salt:v1:" + CIDR normalise + ":" + port
+ * (voir cdsm_crypto.h). Le token brut ne transite jamais et n'est jamais lui-
+ * meme verifie : un echantillon capture ne se teste plus qu'au prix d'un
+ * PBKDF2 par candidat.
  *
  * Le client compare le hash reçu à sa propre dérivation : égalité =>
- * même token => même cluster. Il retient en plus l'iid du pair, qui sert
+ * même secret => même cluster. Il retient en plus l'iid du pair, qui sert
  * à détecter les redémarrages. */
 #define CDSM_HS_CLIENT_SEND_SIZE (4 + CDSM_NONCE_WIRE_SIZE + CDSM_IID_SIZE)
 #define CDSM_HS_SERVER_SEND_SIZE (32 + CDSM_IID_SIZE)

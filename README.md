@@ -4,7 +4,7 @@ Bibliothèque C pour la synchronisation et le partage de mémoire distribuée su
 
 ## Description
 
-libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluster via la mémoire partagée POSIX, des sémaphores, des threads et des communications réseau TCP. Elle intègre la découverte automatique des membres du cluster, la gestion d’un jeton de coordination, la compression/chiffrement des données échangées, et un système de logs avancé.
+libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluster via la mémoire partagée POSIX, un mutex robust placé dans le segment, des threads et des communications réseau TCP. Elle intègre la découverte automatique des membres du cluster, la gestion d’un jeton de coordination, la compression/chiffrement des données échangées, et un système de logs avancé.
 
 ## Table des matières
 
@@ -59,27 +59,46 @@ make
 
 ## Quick start
 
-Lancer rapidement deux noeuds de test sur un /24 local (ex: 192.168.1.0/24) avec un token fort.
+Lancer deux nœuds de test sur un /24 local (ex : `192.168.1.0/24`).
+
+**À savoir avant de commencer** :
+
+- Les exécutables de démonstration **ne prennent pas de token en paramètre** :
+  `sample` en a un en dur (`"AEXYZ345678B"`), `cdsm_view` et `cdsm_node` prennent
+  `CDSM_TEST_TOKEN` défini dans `src/cdsm_test_shared.h`. Aucune variable
+  d'environnement n'est lue. Pour tester avec ton propre token, écris ton propre
+  `cdsm_init(token, cidr, port, taille)`.
+- **Deux nœuds du même cluster ne peuvent pas tourner sur la même machine** :
+  `cdsm_init` vérifie au pré-vol que `port`, `port+1` et `port+2` sont libres et
+  retourne `NULL` sinon. Lancer `sample` deux fois de suite sur le même port échoue
+  donc volontairement au second lancement.
+- Pour voir deux nœuds se synchroniser **sur une seule machine**, utilise le lab
+  netns (namespaces réseau) :
 
 ```sh
-export CDSM_TOKEN="MySuperSecretToken123!"
-./sample 192.168.1.0/24 9000 &
-./sample 192.168.1.0/24 9000 &
+cd build/tests/netns && ./run_tests.sh      # 8 scénarios, 18 assertions
 ```
 
-Verifier dans les logs que le second recoit un snapshot (epoch identique ou superieur) et que le handshake valide le token (absence d'IP etrangere).
-
-Ecrire dans la SHM (adapter selon sample):
+Sur deux machines réelles, même token / même réseau / même port :
 
 ```sh
-echo "(voir code sample pour mecanisme d'ecriture)"
+# machine A et machine B
+./build/src/sample 192.168.1.0/24 9000
 ```
 
-Arreter proprement:
+Vérifier dans les logs (`libcdsmlog_<hash>.log`, `libcdsmlog_<hash>.err` dans le
+répertoire courant) que le second nœud reçoit un snapshot et que le handshake
+n'a retenu aucune IP étrangère.
 
-```sh
-kill %1 %2
-```
+Écrire dans la SHM : `sample` attend un `Entrée` au clavier puis incrémente son
+compteur — voir `src/sample.c` pour le mécanisme d'écriture.
+
+Arrêt : `sample` appelle `cdsm_cleanup` quand il sort normalement (après 10
+incrémentations). **`kill` (SIGTERM) ne déclenche pas le nettoyage** — aucun
+gestionnaire de signal n'est installé dans les démos : le nom du segment reste
+dans `/dev/shm`. Le prochain `cdsm_init` sur le même couple (token, port) le
+remettra à zéro, ce qui est le comportement voulu, mais un `kill -9` pendant une
+prise de verrou laisse le mutex robust en `EOWNERDEAD` (géré et journalisé).
 
 ## Utilisation
 
@@ -89,14 +108,42 @@ Exemple d’utilisation :
 ./sample <cidr> <port>
 ```
 
-Dans votre code :
+Dans votre code :
 
 ```c
-#include "libcdsm.h"
-cdsm_shm_info_t* shm_info = cdsm_init(token, cidr, port, sizeof(int));
-// Utilisez shm_info->shm_ptr pour accéder à la mémoire partagée
-cdsm_cleanup(shm_info);
+#include <libcdsm.h>
+
+cdsm_shm_info_t *shm_info = cdsm_init(token, cidr, port, sizeof(my_struct));
+if (!shm_info) return EXIT_FAILURE;   // token/CIDR invalides, IP absente du CIDR, ports pris
+
+my_struct *data = (my_struct *) shm_info->shm_ptr;
+
+/* Toute lecture/écriture concurrente avec les threads de la bibliothèque passe
+   par le verrou. `shm_sem` est déprécié et vaut NULL : un `if (shm_info->shm_sem)
+   sem_wait(...)` ne verrouillerait rien du tout. */
+if (cdsm_shm_lock(shm_info) == 0) {
+    data->count++;
+    cdsm_shm_unlock(shm_info);
+}
+
+cdsm_cleanup(shm_info);   // uniquement au arrêt du processus
 ```
+
+Compilation après `make install` (les en-têtes sont posés dans
+`$(includedir)/cdsm/`) :
+
+```sh
+gcc -I/usr/local/include/cdsm mon_programme.c -o mon_programme -lcdsm -lssl -lcrypto -lz -lpthread
+```
+
+> `pkg-config --cflags libcdsm` ne rend que `-I$(includedir)`, et `libcdsm.h`
+> inclut ses voisins en `<cdsm_shm.h>` (chevrons) : avec ce seul chemin,
+> `#include <cdsm/libcdsm.h>` **ne résout pas** ses dépendances (vérifié à la
+> compilation). Ajouter `-I$(includedir)/cdsm`, comme ci-dessus, jusqu'à ce que
+> `libcdsm.pc` liste les deux chemins.
+
+`cdsm_init` prend ~0,4 s (étirement PBKDF2 du token) et retourne `NULL` en
+laissant le motif dans le fichier `.err`.
 
 ## Architecture
 
@@ -108,28 +155,34 @@ cdsm_cleanup(shm_info);
 La bibliothèque gère désormais automatiquement les nœuds qui deviennent
 injoignables. Le mécanisme fonctionne en trois étapes :
 
-1. **Suivi des échecs de connexion** – À chaque diffusion (`broadcast_shm_to_cluster`)
-   si `establish_connection()` échoue, un compteur `fail_cnt` est incrémenté.
-2. **Seuil de purge** – Quand le compteur dépasse un seuil (actuellement 3
-   tentatives consécutives), l’IP est retirée de la liste `open_ips` et de
-   `ip_infos`. Le nœud ne sera plus contacté.
-3. **Purge lors du scan** – Après chaque appel à `update_ips()` (scan
-   réseau), les IP absentes de la nouvelle liste sont immédiatement
-   supprimées. Cela évite d’archiver des nœuds qui ne sont plus
-   présents sur le réseau.
+1. **Suivi des échecs de connexion** – À chaque diffusion (`broadcast_shm_to_cluster`),
+   si `establish_connection()` échoue, le champ `fail_count` du pair est incrémenté
+   (`cdsm_peers_record_failure`) ; un succès le remet à zéro.
+2. **Seuil de purge** – Quand `fail_count` atteint `CDSM_IP_PURGE_THRESHOLD`
+   (3 tentatives consécutives), l'IP est retirée de la table des pairs
+   (`cdsm_peers_purge_locked`). Le nœud n'est plus contacté. Il réapparaît au scan
+   suivant s'il est de nouveau joignable.
+3. **Purge lors du scan** – Après chaque `update_ips()` (scan réseau), les pairs
+   absents de la nouvelle liste sont retirés (`cdsm_peers_prune_absent`). Cela évite
+   de conserver des nœuds qui ne sont plus présents sur le réseau.
 
-Ces changements sont décrits dans le code source : `refresh_dsm.c` (gestion
-des échecs de connexion) et `refresh_shm.c` (mise à jour dynamique de
-`open_ips`).
+Ces mécanismes vivent dans `peers.c` : la table `cdsm_peers` a remplacé un trio de
+tableaux parallèles (`open_ips` / `ip_infos` / `cdsm_token_fail_counts`) qui
+pouvaient se désynchroniser — un index calculé sur l'un appliqué à l'autre
+incriminait le mauvais nœud. Les compteurs sont désormais portés par l'entrée de
+pair elle-même. Appel : `refresh_dsm.c` (échecs de diffusion), `scanlan.c` (purge
+après scan).
 
 ## Programmes de test
 
 Trois exécutables de démonstration sont fournis dans `src/` et compilés avec la lib (`build/src/`). Ils utilisent tous le **même token, CIDR, port et la même structure partagée** (`cdsm_test_shared.h`), donc lance-les avec des paramètres cohérents sur tous les nœuds.
 
-> Contrainte de co-location : un cluster est identifié par le couple **(token, port de base)**. Le token nomme le segment SHM/sémaphore et les fichiers de log ; le port détermine `port`, `port+1` (handshake) et `port+2` (jeton). Deux processus cdsm peuvent donc tourner sur la **même machine** s'ils visent des **clusters distincts** : token différent **et** port de base différent (espacé d'au moins 3). Avec le même token (SHM partagée) ou des ports qui se chevauchent → collision.
+> Contrainte de co-location : sur une même machine, un cluster est identifié par le couple **(token, port de base)** — c'est ce que nomme le segment SHM (`/cdsm_shm_<token>_<port>`) ; le port détermine `port`, `port+1` (handshake) et `port+2` (jeton). Deux processus cdsm peuvent donc tourner sur la **même machine** s'ils visent des **clusters distincts** : token différent **et** port de base différent (espacé d'au moins 3). Avec le même token (SHM partagée) ou des ports qui se chevauchent → collision.
+>
+> À ne pas confondre avec l'identité **réseau** du cluster : depuis le protocole v4, le secret de cluster dérive du triplet **(token, réseau, port)**. Deux nœuds doivent avoir les trois valeurs alignées pour se reconnaître ; les fichiers de log sont nommés d'après un hash du secret, jamais d'après le token.
 >
 > Deux limites à connaître :
-> - Un **même processus ne pilote qu'un seul cluster** : la lib utilise des variables globales (`token`, `port`, `open_ips`, `cdsm_current_instance`…), donc un seul `cdsm_init` actif par processus.
+> - Un **même processus ne pilote qu'un seul cluster** : la lib utilise des variables globales (`token`, `port`, `cdsm_peers`, `cdsm_current_instance`…), donc un seul `cdsm_init` actif par processus.
 > - Les **programmes de test** ci-dessous figent le token (`CDSM_TEST_TOKEN`) : même sur des ports différents, deux d'entre eux sur une même machine partageraient le même segment SHM. Pour les tests tels quels, on lance donc un seul de ces programmes par machine.
 >
 > En cas de conflit de port (autre processus cdsm déjà sur ce port) ou d'absence d'IP locale dans le CIDR, `cdsm_init` **échoue rapidement** en retournant `NULL`, avec un message explicite dans le fichier de log `.err`.
@@ -204,23 +257,42 @@ Parametres principaux a l'initialisation (`cdsm_init(token, cidr, port, shm_size
 
 | Parametre | Description | Exemple |
 |-----------|-------------|---------|
-| token | Identifiant/secret logique du cluster. Sert a nommer SHM/sem + derivation cle/IV + handshake. Non vide, **200 caractères max** (sinon `cdsm_init` retourne `NULL`). | `MyClusterSecret42!` |
-| cidr | Plage reseau scannee pour decouvrir les pairs. | `192.168.1.0/24` |
-| port | Port principal des snapshots SHM. Le handshake ecoute sur `port+1`. | `9000` |
+| token | Secret logique du cluster. **N'est jamais lui-même un matériau de vérification** : il est étiré au `cdsm_init` en un secret de 32 octets (`PBKDF2-HMAC-SHA256`, 600 000 itérations) dont dérivent handshake, clé/IV et HMAC du jeton. Sert aussi à nommer la SHM. Non vide, **200 caractères max** (sinon `cdsm_init` retourne `NULL`). | `MyClusterSecret42!` |
+| cidr | Plage reseau scannee pour decouvrir les pairs. **Entre dans le sel du KDF** (réseau normalisé, masque inclus) : le `cidr` doit désigner le même réseau sur tous les nœuds, sinon les secrets diffèrent et le handshake rejette. | `192.168.1.0/24` |
+| port | Port principal des snapshots SHM. Le handshake ecoute sur `port+1`, le jeton sur `port+2`. **Entre aussi dans le sel du KDF** : même token mais port différent = clusters distincts. | `9000` |
 | shm_size | Taille du segment partage (octets). | `sizeof(struct memvars)` |
 
 Ports utilises:
 
 - `port`        : listener snapshots (SHM updates)
-- `port+1`      : handshake (nonce + SHA256) pour filtrage token
+- `port+1`      : handshake (nonce + SHA256 sur le secret) pour filtrage cluster
 - `port+2`      : passage du jeton logique
+
+Derivation du secret de cluster (au `cdsm_init`, une seule fois) :
+
+```
+secret = PBKDF2-HMAC-SHA256(token, sel, 600000)      # 32 octets
+sel    = "cdsm-kdf-salt:v1:" + CIDR normalise + ":" + port
+```
+
+Le sel est **public et déterministe** (identique sur tous les nœuds, propre à
+chaque cluster) : il sépare les clusters, il ne protège rien. L'étirement est
+fait au démarrage et **jamais par handshake** — le scan sonde chaque IP du CIDR,
+un KDF lent par handshake casserait la découverte. Coût : ~0,4 s au démarrage.
+Si le token ressemble à un mot de passe humain (moins de 16 caractères, ou
+moins de 24 avec moins de 3 classes de caractères), `cdsm_init` journalise un
+`LOG_WARN` — l'étirement ralentit le brute-force, il ne rend pas un token faible
+sûr.
 
 Chiffrement des données (AES-256-GCM):
 
 - A chaque transfert, un nonce aleatoire de 16 octets est genere (RAND_bytes)
-- sha = SHA256(nonce || token)
-- cle AES-256  = sha[0..31]
-- IV GCM (12 octets) = sha[0..11]
+- Les materiaux cle et IV sont derives du nonce recu par **HKDF-SHA256** (RFC 5869),
+  sel = nonce, IKM = `secret`, un label distinct par sortie :
+  - `cle AES-256 (32 o) = HKDF(secret, nonce, "cdsm-key-v3")`
+  - `IV GCM (12 o)      = HKDF(secret, nonce, "cdsm-iv-v3")`
+- Les deux materiaux sont ainsi **independants** (l'ancien schema faisait
+  `IV = cle[0..11]`, ce qui est une faute de conception — corrigé en protocole v3)
 - Le nonce est transmis dans le header du bloc (`epoch(8) | orig_size(4) | cipher_size(4) | nonce(16) | cipher+tag`)
 - L'authenticite est assuree par le tag GCM (16 octets, inclus dans cipher_size)
 
@@ -246,9 +318,16 @@ Variables d'environnement (futures possibles, non encore implementees):
 
 Bonnes pratiques:
 
-- Choisir un token long (>=16 chars entropiques) pour ralentir brute force.
+- Choisir un token **aleatoire** : `openssl rand -hex 32`. En dessous de 16
+  caracteres (ou de 24 avec moins de 3 classes de caracteres), `cdsm_init`
+  emet un `LOG_WARN` : l'etirement PBKDF2 ralentit le brute-force hors-ligne,
+  il ne rend pas un mot de passe humain sur.
 - Longueur du token bornée à 200 caractères (au-delà, `cdsm_init` refuse l'initialisation).
-- Eviter de partager le meme token entre environnements (prod vs test).
+- Eviter de partager le meme token entre environnements (prod vs test) — le sel
+  du KDF ne distingue **que** le réseau et le port, pas l'environnement.
+- Changer le token (ou le masque du CIDR, ou le port) impose de **redemarrer
+  tous les nœuds du cluster** : le secret de cluster en dérive, un nœud qui
+  garde l'ancien réglage est rejeté au handshake.
 - Maintenir `cidr` le plus restreint possible (limite surface scan) : la plage est de toute facon bornee par `CDSM_SCAN_MAX_HOSTS`.
 
 
@@ -260,11 +339,11 @@ Lorsqu'un nouveau nœud rejoint le cluster, il doit recevoir l'état courant de 
 
 1. Scan initial synchronise (NOUVEAU)
    - Exécuté une seule fois dans `cdsm_init` juste après le lancement des threads.
-   - Remplit immédiatement `open_ips` / `count` et marque `first_scan_done=1`.
-   - Permet d'éviter d'attendre jusqu'à 20s (intervalle du scan périodique) avant de savoir si l'on est seul.
+   - Remplit immédiatement `cdsm_peers` / `cdsm_peer_count` et marque `first_scan_done=1`.
+   - Permet d'éviter d'attendre un cycle complet du scan périodique (~10 s) avant de savoir si l'on est seul.
 2. Scan reseau periodique (`update_ips`)
-   - Continue ensuite son cycle (ex: toutes les 20s) pour détecter arrivées / départs.
-   - Construit / maintient la liste triée d'IP (`open_ips`).
+   - Continue ensuite son cycle (10 s) pour détecter arrivées / départs.
+   - Construit / maintient la liste triée d'IP (`cdsm_peers`).
    - Nouvelles IP: désormais ENFILEES SYSTEMATIQUEMENT dans `pending_init` (même si la SHM locale est encore vide) pour déclencher l'envoi d'un snapshot vide.
    - Sur un nœud entrant : il n'enfile pas les autres (il attend d'être initialisé).
 3. File d'attente (`pending_init`)
@@ -276,7 +355,7 @@ Lorsqu'un nouveau nœud rejoint le cluster, il doit recevoir l'état courant de 
    - Tant qu'aucune mutation « significative » n'a eu lieu (SHM entière zéro), un snapshot INITIAL VIDE est envoyé à chaque nouveau nœud ajouté.
    - Dès qu'au moins un octet change, les prochains flush contiennent la SHM réelle.
 5. Snapshot securise
-   - La SHM est copiée sous sémaphore, puis envoyée en TCP aux nouveaux nœuds.
+   - La SHM est copiée sous verrou (`cdsm_shm_lock`, mutex robust du segment), puis envoyée en TCP aux nouveaux nœuds.
    - Chaque diffusion réussie retire l'IP de la file; en cas d'échec, l'IP reste pour une tentative future.
 6. Circulation continue du jeton
    - Même en absence de changements locaux, le jeton circule régulièrement pour permettre à d'autres nœuds de flusher leur file.
@@ -300,7 +379,7 @@ Le nœud entrant n'essaie jamais d'initialiser les autres : il attend passivemen
 ### Resume visuel (mis a jour)
 
 ```text
-SCAN INITIAL (cdsm_init) -> première liste open_ips
+SCAN INITIAL (cdsm_init) -> première liste cdsm_peers
    |
    v
 Scan périodique -> (nouvelle IP ?) -> enqueue pending_init (toujours, même SHM vide)
@@ -383,7 +462,7 @@ restauration applicative.
 
 - Élection initiale : l'IP minimale (ordre lexicographique actuel) obtient le jeton si plusieurs pairs sont présents.
 - Rotation : envoi point-à-point sur le port `port+2` TCP.
-- Authentification : le passage du jeton est signé. Le détenteur envoie `nonce[16] + HMAC-SHA256(clé = token, msg = nonce)` tronqué à 16 octets (33 octets au total avec l'octet de type `'1'`). Le receveur recalcule le HMAC et compare en temps constant (`CRYPTO_memcmp`) ; un jeton mal signé est rejeté sans être acquis.
+- Authentification : le passage du jeton est signé. Le détenteur envoie `nonce[16] + HMAC-SHA256(clé = secret de cluster, msg = nonce)` tronqué à 16 octets (33 octets au total avec l'octet de type `'1'`). Le receveur recalcule le HMAC et compare en temps constant (`CRYPTO_memcmp`) ; un jeton mal signé est rejeté sans être acquis. La clé est le secret étiré (32 o), **jamais le token brut** : le HMAC capturé ne se teste plus qu'au prix d'un PBKDF2 par candidat.
 - Utilisation : sérialise les flushs et diffusions.
 - Amélioration potentielle : comparer les IP en format numérique pour un ordre plus intuitif.
 - Saut IP morte (NOUVEAU) : lors de l'envoi, si la connexion échoue, on essaie l'IP suivante jusqu'à un tour complet.
@@ -392,7 +471,7 @@ restauration applicative.
 
 ## Handshake de decouverte et filtrage token
 
-Afin d'empêcher qu'un nœud lancé avec un token différent apparaisse dans la topologie (`open_ips`), un handshake léger d'authentification symétrique a été ajouté.
+Afin d'empêcher qu'un nœud lancé avec un token différent apparaisse dans la topologie (`cdsm_peers`), un handshake léger d'authentification symétrique a été ajouté.
 
 Principe (port découverte sécurisé = `port+1`):
 
@@ -401,29 +480,63 @@ Principe (port découverte sécurisé = `port+1`):
    contrainte que le listener de snapshots. Voir [Auto-enregistrement sur
    alias](#auto-enregistrement-sur-alias-locaux).
 2. Le nœud scanne en se connectant sur `(port+1)` (au lieu de l'ancien simple connect sur `port`).
-3. Le client envoie un nonce aléatoire de 16 octets.
-4. Le serveur lit ce nonce et répond avec `H = SHA256( nonce || token )` (32 octets bruts).
+3. Le client envoie `[u32 version protocole][nonce 16 o][iid client 16 o]` (36 o).
+   La version est vérifiée d'abord : un nœud de protocole différent est rejeté
+   ici, explicitement, et non pas silencieusement côté déchiffrement.
+4. Le serveur lit ce nonce et répond avec `H = SHA256( nonce ‖ secret )` (32 o
+   bruts) suivi de son `iid` (16 o), soit 48 o. `secret` = le secret de cluster
+   étiré (voir [Configuration](#configuration)), **pas le token**.
 5. Le client recalcule localement le même hash et compare.
-6. Si égalité → l'IP est retenue; sinon l'IP est ignorée (pas ajoutée à `open_ips`).
+6. Si égalité → l'IP est retenue; sinon l'IP est ignorée (pas ajoutée à `cdsm_peers`).
+   L'`iid` du pair est retenue en plus : c'est elle qui rend visible un
+   redémarrage survenant entre deux scans (le pair garde son IP, change d'`iid`).
 
 Avantages:
 
-- Le token ne transite plus en clair (seul un digest non réutilisable est observé).
-- Résistant à la simple écoute passive (le hash ne permet pas de retrouver le token sans brute force).
+- Le token ne transite jamais, en clair ni en digest directement testable : ce qui
+  circule est un hash du secret étiré.
+- Un échantillon capturé (handshake, frame, HMAC du jeton, nom de fichier de log)
+  ne se vérifie plus en un SHA-256 par candidat : **un PBKDF2 de 600 000 tours par
+  candidat**. Un dictionnaire qui tombait en quelques secondes sur GPU est devenu
+  impraticable sur un token correct.
 
 Limitations / Securite:
 
-- Hash sans sel secret distinct: une attaque par dictionnaire reste possible si le token est faible.
-- Pas de protection anti-rejeu active (un attaquant pourrait rejouer hash si le même nonce était répété; probabilités faibles car nonce aléatoire 128 bits).
-- Pas de canal chiffré (TLS) — un MITM pourrait forcer des nonces contrôlés pour collecte d'équations (toujours nécessité brute force du token si assez entropique).
+- Le serveur reste **sans état** : il répond à n'importe quel nonce, sans limite
+  de débit conçue. La boucle `accept` est séquentielle (timeout de lecture 2 s),
+  ce qui borne de fait la cadence des tentatives en ligne — défense accidentelle,
+  pas un mécanisme.
+- **Pas de secret transitoire** : clé et IV dérivent du secret statique avec nonce
+  inline, sans ratchet. Pas de forward secrecy : un secret compromis rétroagit sur
+  tout le trafic capturé.
+- Un **seul secret sert à quatre usages** (preuve handshake, clé/IV, HMAC jeton,
+  nom de log). La séparation de domaine repose sur un label HKDF pour clé/IV ;
+  la preuve handshake et le nom de log partagent la même primitive
+  `SHA256(nonce ‖ secret)`, distingués seulement par la taille du nonce.
+- Le sel du KDF est **public** (réseau + port observables) : il sépare les
+  clusters, il n'ajoute aucun secret.
+- Pas de protection anti-rejeu active (un attaquant pourrait rejouer le hash si le
+  même nonce était répété; probabilités faibles car nonce aléatoire 128 bits).
+- Pas de canal chiffré (TLS) — un MITM peut forcer des nonces contrôlés pour
+  collecter des équations.
 
 Recommandations:
 
-- Utiliser un token long et aleatoire (>= 16 caracteres mixtes) pour rendre la brute force impraticable.
-- Evolution future: remplacer par HMAC(nonce, K) avec K = derivation SHA256(token) pour renforcer la resistance aux collisions structurees, voire passer en TLS mutuel.
+- Token **aléatoire** (`openssl rand -hex 32`). L'étirement ralentit le
+  brute-force, il ne répare pas un token faible.
+- Evolution future : KDF à mémoire dure (Argon2id) et/ou TLS mutuel pour fermer
+  réellement le chapitre, plus un ratchet de clé pour la forward secrecy.
+  (L'ancienne idée « remplacer SHA256 par HMAC(nonce, K) » **n'aurait rien
+  apporté** : un HMAC reste une primitive rapide, donc bruteforcable à vitesse
+  maximale. C'est l'étirement lent du token qui ferme l'oracle, pas le choix du
+  MAC.)
 
 Compatibilite:
 
+- `CDSM_PROTO_VERSION` vaut **4**. Deux nœuds de versions différentes se rejettent
+  au handshake avec un log explicite : **la montée est à coordonner sur tout le
+  cluster** (v1 → v2 : iid au handshake ; v2 → v3 : HKDF clé/IV ; v3 → v4 : secret
+  étiré).
 - Versions anterieures (sans listener handshake) ne seront plus decouvertes.
 - Le scan continue d'utiliser le port cluster original pour le trafic SHM; seul le filtrage passe par `(port+1)`.
 
@@ -479,7 +592,7 @@ Configuration: voir le tableau des variables d'environnement dans la section [Co
 Tri et sélection de l'IP minimale pour déterminer le détenteur initial du jeton.
 
 ```text
-Input: open_ips non triée (issue du premier scan)
+Input: cdsm_peers non triée (issue du premier scan)
 Processus:
    1. Collecte des IP détectées (y compris locale)
    2. Filtre doublons
@@ -513,10 +626,10 @@ Offset  Taille   Champ           Description
 
 Total header fixe: 32 octets.
 
-Derivation par transfert:
-   sha = SHA256(nonce(16) || token)
-   cle AES-256  = sha[0..31]
-   IV GCM(12B)  = sha[0..11]
+Derivation par transfert (HKDF-SHA256, RFC 5869; IKM = secret de cluster):
+   cle AES-256(32B) = HKDF(sel=nonce, IKM=secret, label="cdsm-key-v3")
+   IV GCM(12B)      = HKDF(sel=nonce, IKM=secret, label="cdsm-iv-v3")
+   (cle et IV independants ; l'ancien schema faisait IV = cle[0..11])
 
 Pipeline emission:
    SHM -> copie -> compress(zlib) -> nonce=RAND(16) -> derive(key,iv)
@@ -538,16 +651,23 @@ Exemple hex (valeurs fictives):
 
 Pseudo-code parsing:
    read(32) -> hdr
-   epoch = le64(hdr[0:8])
+   epoch     = le64(hdr[0:8])
+   orig_size = le32(hdr[8:12])      # taille SHM de l'emetteur
    if (remaining != cipher_size || cipher_size < 16) reject
+   if (orig_size != shm_size_locale) reject + LOG_ERR "taille SHM incompatible"
+       # verifie AVANT l'epoch et le dechiffrement : desaccord de taille =
+       # erreur de deploiement, elle doit se voir, pas se resoudre en
+       # troncature silencieuse (D-14)
    if (epoch > local_epoch) accept
    else if (epoch == local_epoch && !initialized) accept
-   else ignore
+   else if (epoch < local_epoch && !initialized) accept   # epoch locale alignee
+   else ignore                      # epoch obsolete : protection anti-retour
    si accept: nonce -> derive(key,iv) -> decrypt GCM (echec si tag invalide)
 
 Token:
-   Jamais envoye. Sert uniquement a la derivation locale de cle/IV
-   et au HMAC du jeton.
+   Jamais envoye. Jamais non plus materiau de verification : handshake,
+   cle/IV et HMAC du jeton utilisent le secret de cluster etire (PBKDF2)
+   calcule localement au cdsm_init.
 ```
 
 ## Schema cycle du jeton
@@ -624,6 +744,12 @@ R: Une fonction utilitaire pourrait être ajoutée (ex: `cdsm_force_flush_pendin
 Q: Pourquoi accepter un epoch égal ?
 R: Uniquement pour lever le blocage initial d'un nœud encore non initialisé (`shm_initialized == 0`). Après initialisation, les epochs égales sont ignorées (protection contre relecture tardive ou duplication).
 
+Q: Pourquoi accepter aussi un epoch **inférieure** quand on n'est pas initialisé ?
+R: L'epoch initiale est tirée **aléatoirement sur 64 bits** à chaque `cdsm_init` (au lieu de l'ancienne valeur fixe `1`), pour qu'un nœud relancé ne revienne pas écraser l'état en place. Contrepartie : un nœud qui a tiré un grand epoch peut voir arriver un pair dont l'epoch est plus petite. Tant que `shm_initialized == 0`, on accepte donc aussi l'epoch inférieure (et on aligne l'epoch locale dessus) — sinon la synchronisation initiale dépendrait de l'ordre des tirages. Une fois initialisé, la règle redevient stricte.
+
+Q: Deux nœuds peuvent-ils tirer le même epoch aléatoire ?
+R: Probabilité 2^-64 par comparaison. C'est ce qui remplace l'ancien `epoch=1` fixe, dont la collision provoquait une divergence définitive et silencieuse.
+
 Q: Pourquoi incrémenter l'epoch même quand on est seul ?
 R: Pour garantir qu'un pair rejoignant plus tard avec une SHM vide ne supplantera pas un état déjà produit localement (monotonie stricte de l'epoch).
 
@@ -644,13 +770,15 @@ PHASE 1 : Démarrage
 ----------------------------------------------
 Process A:
    cdsm_init()
+      validations (token, CIDR) -> PBKDF2 du token -> secret de cluster (~0,4 s)
+      pré-vol (IP locale dans le CIDR, ports base/+1/+2 libres)
       mmap + memset 0 SHM
-      start threads (token, update_dsm, update_shm, update_ips)
-      (Scan initial synchronisé) -> open_ips=[A] count=1 first_scan_done=1
+      start threads (handshake, update_dsm, update_shm, update_ips, token_listener)
+      (Scan initial synchronisé) -> cdsm_peers=[A] peer_count=1 first_scan_done=1
       Bloque en attente: pas snapshot, pas mutation, seul mais pas encore muté -> reste shm_initialized=0
 
 Process B (plus tard):
-   cdsm_init() -> scan initial -> open_ips=[A,B] (sur B) count=2
+   cdsm_init() -> scan initial -> cdsm_peers=[A,B] (sur B) peer_count=2
    B n'est pas IP minimale -> B attend snapshot (shm_initialized=0)
 
 PHASE 2 : Découverte côté A (scan périodique)
@@ -679,7 +807,7 @@ Réception epoch=1 > local(0) -> accepte, remplace SHM, shm_epoch=1
 
 PHASE 6 : Arrivée d'un Process C tardif
 ----------------------------------------------
-C scan initial -> open_ips=[A,B,C] ; C attend (non IP min) shm_initialized=0
+C scan initial -> cdsm_peers=[A,B,C] ; C attend (non IP min) shm_initialized=0
 Prochain jeton coté A ou B -> pending_init inclut C -> flush snapshot (epoch courant, ex 1)
 C reçoit epoch=1 > 0 -> adopte directement l'état.
 
@@ -688,7 +816,7 @@ Cas mutation solo anticipé:
       epoch serait passé de 0 -> 1 ; B rejoignant plus tard ne pourrait pas "écraser" A avec epoch=0.
 
 Résumé flux concurrent:
-   update_ips : peuple open_ips et alimente {Q}
+   update_ips : peuple cdsm_peers et alimente {Q}
    update_dsm : détecte deltas, incrémente epoch, flush (après jeton)
    update_shm : reçoit snapshots, applique si epoch supérieur ou égal (condition init)
    token      : séquence les flushs
@@ -703,23 +831,27 @@ Diagramme du pipeline d'émission / réception d'un snapshot (compression + chif
 ----------------------                               -------------------------
 Application écrit -> update_dsm détecte ->           Socket listener accepte connexion
    lock: shm_epoch++                                  recv() toutes les octets
-   copie SHM protégée (sem_wait)                      Extraire header minimal
+   copie SHM protégée (lock)                          Extraire header minimal
    |                                                  |-- epoch (8 octets LE)
     |--> Buffer clair (plain)                          |-- orig_size (4 LE)
            compress(zlib) -> cbuf                        |-- cipher_size (4 LE)
            nonce = RAND(16)                               |-- nonce (16 octets)
-           sha = SHA256(nonce||token)                      |-- payload EGT (body+tag 16B)
-           key = sha[0:32], iv = sha[0:12]                Vérifier taille attendue
+           cle = HKDF(secret,nonce,"cdsm-key-v3")         |-- payload EGT (body+tag 16B)
+           iv  = HKDF(secret,nonce,"cdsm-iv-v3")          Vérifier taille attendue
            encrypt (AES-256-GCM) -> EGT                   Décision epoch
            Construire frame:                              Si ACCEPT: derive(key,iv) depuis le nonce
               [epoch|orig|cipher|nonce|EGT]                    decrypt GCM (vérifie le tag)
            send(frame)                                                 decompress -> plain
-                                                                                sem_wait -> memcpy SHM -> zero tail
+                                                                                    lock -> memcpy SHM -> zero tail
                                                                                 shm_initialized=1 si nouveau
 
 Cas erreurs:
     - tag GCM invalide      => log rejet (intégrité/authentification)
     - size mismatch         => log paquet corrompu
+                               (cipher_size != octets restants)
+    - orig_size != shm_size locale => REJET journalisé « taille SHM incompatible »
+                               (vérifié avant l'epoch et le déchiffrement : une
+                               troncature silencieuse divergerait les layouts)
     - taille header < min   => log paquet trop court
     - epoch obsolète        => log ignoré
 
@@ -750,7 +882,9 @@ Termes clés utilisés dans la bibliothèque.
 - tag GCM: Suffixe de 16 octets au bloc chiffré, authentifie le contenu (intégrité+auth) lors du déchiffrement.
 - CRC32: Contrôle de redondance cyclique utilisé en local pour détecter une mutation de la SHM.
 - Compression: Étape zlib appliquée avant chiffrement pour réduire la taille (et améliorer diffusion).
-- Chiffrement: AES-256-GCM, clé = SHA256(nonce||token), IV = 12 premiers octets de ce hash, nonce 16 octets aléatoire transmis dans le header.
+- Chiffrement: AES-256-GCM, clé (32 o) et IV (12 o) dérivés du nonce de transfert par HKDF-SHA256 à deux labels depuis le secret de cluster — matériaux indépendants. Nonce 16 octets aléatoire transmis dans le header.
+- Secret de cluster: 32 octets dérivés du token par `PBKDF2-HMAC-SHA256(token, sel = CIDR normalisé + port, 600 000)`, calculés une fois au `cdsm_init`. C'est lui, et jamais le token, qui prouve l'appartenance au cluster et alimente les dérivations.
+- iid (identité d'instance): 16 octets aléatoires tirés à chaque `cdsm_init` et échangés au handshake. Permet de détecter le redémarrage d'un pair qui a conservé son IP.
 - Late joiner: Nœud qui arrive après que des mutations ont déjà eu lieu.
 - Snapshot vide: Paquet d'initialisation dont le payload décompressé est entièrement nul (cas avant première mutation).
 - Anneau logique: Ordre déterministe (tri lexical d'IP) utilisé pour circulation du jeton.
@@ -765,14 +899,20 @@ Cas fréquents et résolutions.
 Symptôme: cdsm_init retourne NULL immédiatement
 Cause possible:
    - Token NULL/vide ou > 200 caractères
+   - CIDR NULL/vide, ou non parsable en `a.b.c.d/0-32`
    - Un port du cluster (port, port+1 ou port+2) est déjà utilisé sur la machine
      (autre processus cdsm sur le même port)
    - Aucune IP locale ne correspond au CIDR fourni
 Action:
-   - Lire le fichier de log .err : message [cdsm_init] "Token ...",
-     "Port N déjà utilisé..." ou "Aucune IP locale dans le CIDR ..."
-   - Corriger le token / changer de port / arrêter le processus concurrent
+   - Lire le fichier de log .err : message [cdsm_init] "Token ...", "CIDR NULL ou
+     vide", "Etirement du token impossible (CIDR invalide...)", "Port N déjà
+     utilisé..." ou "Aucune IP locale dans le CIDR ..."
+     (les refus antérieurs à l'étirement du secret sont dans
+     `libcdsmlog_unknown.log`, les autres dans `libcdsmlog_<hash-du-secret>.log`)
+   - Corriger le token / le CIDR / changer de port / arrêter le processus concurrent
    - Vérifier l'interface/sous-réseau vs le CIDR passé à cdsm_init
+   - Noter que `cdsm_init` prend ~0,4 s (étirement PBKDF2 du token) : ce délai est
+     normal, ce n'est pas un blocage
 
 Symptôme: cdsm_init semble bloqué indéfiniment
 Cause possible:
@@ -789,13 +929,28 @@ Action:
    - Écrire un octet != 0
    - Vérifier update_dsm actif
 
-Symptôme: CRC invalide récurrent
+Symptôme: « Echec déchiffrement/décompression » au réception
 Causes:
-   - Corruption réseau
-   - Mauvaise clé (token différent sur un nœud)
+   - Tag GCM invalide = clé différente sur l'émetteur et le receveur. Depuis v4 la
+     clé dérive du triplet (token, réseau, port) : un **masque CIDR différent**
+     (`/24` vs `/25`) ou un port différent suffit, même avec le même token.
+   - Corruption réseau (plus rare : le tag rejette aussi, mais au hasard)
 Action:
-   - Vérifier que tous les nœuds utilisent le même token
-   - Activer traces supplémentaires sur émission/réception
+   - Vérifier que tous les nœuds ont le même token, le **même réseau/masque** et le
+     même port de base
+   - Noter que le CRC32 du header n'est **pas** vérifié à la réception (il est
+     journalisé) : l'authentification vient du seul tag GCM
+Symptôme: Deux nœuds ne se voient jamais
+Causes / logs à chercher:
+   - « Protocole incompatible (recu vN, attendu vM) » : montée non coordonnée, un
+     des deux nœuds n'a pas été mis à jour
+   - « taille SHM incompatible » : `shm_size` différente selon les nœuds (rejet
+     volontaire, voir D-14)
+   - Secret différent (token, réseau ou port divergents) : le handshake ne renvoie
+     tout simplement pas l'IP, sans message d'erreur côté demandeur
+Action:
+   - Aligner token / CIDR (masque inclus) / port / shm_size sur tous les nœuds
+   - Vérifier que `port+1` (handshake) n'est pas filtré par le pare-feu
 
 Symptôme: Nœud tardif reste avec SHM vide
 Cause:
@@ -839,39 +994,67 @@ Action:
 - Pré-vol de `cdsm_init` : avant toute allocation, vérifie qu'une IP locale existe dans le CIDR et que les ports `port`/`port+1`/`port+2` sont libres sur la machine. En cas d'échec → log explicite (ex. « Port 9090 déjà utilisé… ») et `cdsm_init` retourne `NULL` au lieu d'un démarrage « fantôme » (threads qui échouaient au bind en silence, init bloquée). Best-effort (fenêtre TOCTOU minime avant le bind réel des threads).
 - Validation du token dans `cdsm_init` : rejet (retour `NULL` + log) si le token est NULL/vide ou dépasse `CDSM_TOKEN_MAXLEN` (200 caractères). Évite toute troncature des noms dérivés (SHM, sémaphore, logs, verrou).
 - Versionnement de la bibliothèque : nouvel en-tête public `cdsm_version.h` (`CDSM_VERSION_MAJOR/MINOR/PATCH`, `CDSM_VERSION_STRING`, `CDSM_VERSION_NUMBER`) + fonction `cdsm_version()`, démarrage à **1.0.0**. La version est loggée par `cdsm_init`. `configure.ac` renommé `scanlan` → `libcdsm` (version 1.0.0). Distinction documentée entre version bibliothèque, version protocole (`CDSM_PROTO_VERSION`) et version ABI libtool.
+- **Protocole v2** : identité d'instance (`iid`, 16 o aléatoires) échangée au handshake. Un pair qui redémarre entre deux scans est détecté (il garde son IP, change d'`iid`) au lieu de rester bloqué dans `cdsm_init`. Le nœud répond aussi sur l'IP locale du cluster et non plus `INADDR_ANY` (ferme l'auto-enregistrement sur alias locaux).
+- **Protocole v3** : dérivation passée à HKDF-SHA256 à deux labels. L'ancien schéma faisait `IV = cle[0..11]` — l'IV GCM était littéralement un préfixe de la clé.
+- **Protocole v4** : le token n'est plus jamais le matériau de vérification. Un secret de cluster `PBKDF2-HMAC-SHA256(token, sel = CIDR normalisé + port, 600 000)` est calculé une fois au `cdsm_init` et alimente handshake, clé/IV, HMAC du jeton et noms de log. L'oracle de brute-force hors-ligne (un SHA-256 par candidat) devient un PBKDF2 par candidat. `cdsm_init` avertit (`LOG_WARN`) sur un token qui ressemble à un mot de passe humain.
+- Verrou de la SHM : le sémaphore POSIX nommé est remplacé par un **mutex robust dans le segment** (`cdsm_shm_lock()` / `cdsm_shm_unlock()`). Un `kill -9` du détenteur ne gèle plus le cluster (`EOWNERDEAD` géré). `shm_sem` devient `void*` à `NULL` : les anciens `if (h->shm_sem) sem_wait(...)` deviennent des no-op **silencieux** — migration obligatoire vers `cdsm_shm_lock()`.
+- Tailles SHM différentes entre nœuds : le snapshot est **rejeté avec log** (`taille SHM incompatible`) au lieu d'être appliqué par troncature silencieuse. Le `ftruncate` n'est plus conditionné qu'à un vrai changement de taille, et le champ `data_size` de l'en-tête de segment est enfin vérifié.
+- Durcissement : `pthread_create`/`malloc`/`strdup` vérifiés avec nettoyage, `localtime()` → `localtime_r()`, `MSG_NOSIGNAL` sur tous les send, permissions 0600 (`umask(0)` retiré), token absent des noms de fichiers de log, timeout de lecture sur les listeners (une connexion silencieuse ne gèle plus la circulation du jeton), `cdsm_init` refuse un CIDR NULL/vide/invalide.
+- Industrialisation : drapeaux de durcissement à la compilation, fichier `libcdsm.pc` (pkg-config), tests unitaires branchés dans `make check`, intégration nette (netns) sous `tests/netns`, CI, `make install` des en-têtes dans `$(includedir)/cdsm/` et des bibliothèques statique + dynamique.
 
 
 ## Modele de securite
 
 Composants actuels:
 
-- Chiffrement: AES-256-GCM (cle = SHA256(nonce||token), IV = 12 premiers octets, nonce 16 octets aleatoire par transfert)
+- Secret de cluster : `PBKDF2-HMAC-SHA256(token, sel=CIDR normalise+port, 600000)`,
+  32 octets, calcule une fois au `cdsm_init`. **Le token brut n'est le matériau de
+  vérification d'aucun canal.**
+- Chiffrement: AES-256-GCM. Cle et IV derives du nonce de transfert par
+  **HKDF-SHA256 à deux labels** (IKM = secret) — matériaux indépendants.
+  Nonce 16 octets aleatoire par transfert, transmis inline.
 - Compression: zlib avant chiffrement
-- Integrite + authenticite: tag GCM (16 octets) + verification du jeton via HMAC-SHA256(token, nonce)
-- Filtrage cluster: Handshake nonce + SHA256(nonce||token) sur port+1
-- Isolation logique: noms SHM / semaphores derives du token
+- Integrite + authenticite: tag GCM (16 octets) + verification du jeton via
+  `HMAC-SHA256(secret, nonce)` tronque a 16 octets
+- Filtrage cluster: handshake `SHA256(nonce ‖ secret)` sur `port+1`, version de
+  protocole verifiee en premier (rejet explicite si incompatible)
+- Isolation logique: noms SHM derives du token et du port
+  (`/cdsm_shm_<token>_<port>`) ; noms de fichiers de log derives d'un hash du
+  **secret** (le token n'y apparaît pas)
+- Protection de la SHM : mutex **robust** `PTHREAD_PROCESS_SHARED` pose dans le
+  segment (plus de sémaphore POSIX nommé) ; `cdsm_shm_lock()`/`cdsm_shm_unlock()`
+  sont l'unique voie supportée
 
 Forces:
 
-- Mise en place legere, faible overhead
-- Token jamais envoye en clair
-- Zeroisation SHM au demarrage (evite etat fantome)
+- Mise en place legere, faible overhead (l'étirement ne coûte qu'au démarrage)
+- Token jamais envoye en clair, jamais verifie directement
+- Un échantillon capturé ne se teste plus qu'au prix d'un PBKDF2 par candidat
+- Zeroisation SHM au demarrage (evite etat fantome) ; desaccord de taille SHM
+  entre nœuds = rejet journalisé, plus de troncature silencieuse
+- Verrou robust : un `kill -9` du détenteur ne gèle plus le cluster
 
 Limites:
 
-- Authentication forte par tag GCM + HMAC sur le jeton
+- Pas de secret transitoire : pas de forward secrecy (secret statique, sans ratchet)
+- Handshake sans état ni limite de débit conçue ; non protege contre MITM actif
+- Un seul secret pour quatre usages ; séparation de domaine faible entre la preuve
+  handshake et le nom de log
 - Pas de protection anti-rejeu dediee
-- Handshake non protege contre MITM actif
-- Token faible => brute force possible
+- Token faible => brute force seulement **ralenti**, pas rendu impossible
+- `HMAC` du jeton tronque a 16 octets (suffisant pour authentifier, non pour une
+  intégrité forte)
 
 Recommandations:
 
-- Token long aleatoire (>=16 chars entropiques)
+- Token aleatoire : `openssl rand -hex 32`
 - CIDR minimal
-- Surveiller logs CRC / decrypt
-- Rotations periodiques du token si sensible
+- Surveiller logs CRC / decrypt / « taille SHM incompatible » / protocole incompatible
+- Rotation du token : prévoir un redémarrage **coordonné** de tous les nœuds
+  (le secret en dérive ; un nœud qui garde l'ancien réglage est rejeté)
 
-Roadmap securite (voir section Roadmap): AES-GCM, IV aleatoire par frame, HMAC handshake, re-election jeton robuste.
+Roadmap securite (voir section Roadmap) : KDF à mémoire dure (Argon2id), TLS
+mutuel, ratchet de clé, limite de débit au handshake.
 
 ## API Reference
 
@@ -886,10 +1069,18 @@ Demarre l'infrastructure (threads, scan initial) et retourne une instance ou NUL
 Retourne `NULL` (sans rien démarrer) si :
 
 - `token` est NULL/vide ou dépasse `CDSM_TOKEN_MAXLEN` (200 caractères) ;
+- `cidr` est NULL/vide, ou n'est pas un CIDR IPv4 valide (`a.b.c.d/0-32`) — le
+  sel du KDF en dépend, un CIDR invalide est refusé à l'initialisation ;
 - aucune IP locale ne correspond au `cidr` ;
 - un des ports `port` / `port+1` / `port+2` est déjà utilisé sur la machine.
 
-Dans tous ces cas, un message explicite est écrit dans le fichier de log `.err`.
+Dans tous ces cas, un message explicite est écrit dans le fichier de log `.err`
+(les refus antérieurs à l'étirement du secret atterrissent dans
+`libcdsmlog_unknown.log`, les autres dans `libcdsmlog_<hash-du-secret>.log`).
+
+Coût : `cdsm_init` étire le token en un secret de cluster (PBKDF2, 600 000
+tours), soit **~0,4 s au démarrage**. Un `LOG_WARN` est émis si le token
+ressemble à un mot de passe humain.
 
 ### cdsm_cleanup
 ```c
@@ -907,12 +1098,17 @@ Retourne la version de la bibliothèque sous forme `"MAJOR.MINOR.PATCH"` (ex. `"
 
 ### Champs clefs (cdsm_shm_info_t)
 
-- shm_ptr / shm_size: segment partage
-- shm_sem: semaphore protection
+- shm_ptr / shm_size: segment partage (donnees seules ; l'en-tete interne pose par
+  la bibliotheque en tete de segment n'est jamais visible de l'application)
+- shm_sem: **@deprecated, vaut toujours `NULL`** (v2). Le verrou n'est plus un
+  semaphore POSIX nomme mais un **mutex robust dans le segment**. Un appelant qui
+  fait `if (h->shm_sem) sem_wait(...)` croit verrouiller alors qu'il ne verrouille
+  **rien du tout** : passer par `cdsm_shm_lock(inst)` / `cdsm_shm_unlock(inst)`.
+- shm_mtx: pointeur vers le mutex robust du segment (interne, ne pas y toucher)
 - shm_epoch: version logique
 - shm_initialized: etat init
 - first_scan_done: scan initial fait
-- pending_init[]: IPs a initialiser
+- pending_init / pending_init_count: file des IPs a initialiser
 - listener_fd: socket snapshots
 - token_listener_fd: socket jeton (port+2)
 - handshake_listener_fd: socket handshake (port+1)
@@ -932,7 +1128,7 @@ Trois versionnements indépendants coexistent ; ne pas les confondre.
 | Versionnement | Où | Valeur actuelle | Rôle |
 |---------------|-----|-----------------|------|
 | Version bibliothèque | `include/cdsm_version.h` (`CDSM_VERSION_*`) + `configure.ac` (`AC_INIT`) | **1.0.0** | Version « produit » de libcdsm, exposée par `cdsm_version()` et loggée au démarrage. |
-| Version protocole réseau | `include/cdsm_proto.h` (`CDSM_PROTO_VERSION`) | **1** | Transportée dans le header de frame, vérifiée à la réception (rejet si incompatible). |
+| Version protocole réseau | `include/cdsm_proto.h` (`CDSM_PROTO_VERSION`) | **4** | Transportée dans le header de frame **et en tête du handshake**, vérifiée à la réception (rejet si incompatible). Historique : v2 = iid au handshake, v3 = HKDF clé/IV, v4 = secret étiré. |
 | Version ABI (libtool) | `src/Makefile.am` (`-version-info current:revision:age`) | **1:0:0** → `libcdsm.so.1` | Compatibilité binaire du `.so`. |
 
 Politique de bump suggérée :
@@ -950,15 +1146,19 @@ Politique de bump suggérée :
 
 Technique:
 
-- AES-256-GCM (authenticite + integrite)
-- IV aleatoire par frame + stockage dans header
-- HMAC handshake (remplacer SHA256 simple)
+- AES-256-GCM (authenticite + integrite) — **fait**
+- IV aleatoire par frame + stockage dans header — **fait**
+- Dérivation clé/IV indépendante (HKDF deux labels) — **fait** (v3)
+- Étirement du token (PBKDF2) pour fermer l'oracle de brute-force — **fait** (v4)
+- KDF à mémoire dure (Argon2id) et/ou TLS mutuel ; ratchet de clé pour la
+  forward secrecy ; limite de débit au handshake. (Remplacer SHA256 par HMAC
+  **ne sert à rien** : un HMAC reste une primitive rapide.)
 - Diffs incrementaux (delta sync) + fragmentation
 - Tri IP numerique
 - Compression adaptative / seuil
 - Anti-rejeu (fenetre epochs) (PARTIEL: la monotonie de l'epoch couvre les cas simples; pas encore de fenetre d'epochs dediee)
 - Re-election jeton (timeouts) (PARTIEL: ré-attribution basique déjà implémentée, raffiner stratégie quorum / backoff)
-- Multi-cluster par processus : supprimer l'état global (`token`, `port`, `cidr`, `open_ips`, `count`, `has_jeton`, `cdsm_current_instance`) au profit d'un contexte porté par `cdsm_shm_info_t`, afin qu'un même processus puisse rejoindre plusieurs clusters. LIMITATION ASSUMÉE actuellement : un seul cluster par processus.
+- Multi-cluster par processus : supprimer l'état global (`token`, `cidr`, `port`, `cdsm_peers`, `cdsm_peer_count`, `cdsm_secret`, `cdsm_local_iid`, `has_jeton`, `cdsm_current_instance`) au profit d'un contexte porté par `cdsm_shm_info_t`, afin qu'un même processus puisse rejoindre plusieurs clusters. LIMITATION ASSUMÉE actuellement : un seul cluster par processus.
 
 Observabilite:
 
@@ -974,10 +1174,16 @@ Resilience:
 
 Resume rapide — details dans "Modele de securite".
 
-- Chiffrement: AES-256-GCM (nonce aleatoire par transfert) + Compression zlib
-- Handshake: nonce + SHA256(nonce||token)
-- Jeton authentifie: HMAC-SHA256(token, nonce) tronque a 16 octets
-- Limitations: HMAC du jeton tronque a 16 octets (sufficient pour authentification, non pour integrite forte)
+- Secret de cluster : `PBKDF2-HMAC-SHA256(token, sel=CIDR+port, 600000)`, calculé
+  une fois au `cdsm_init`. Le token brut n'est le matériau de vérification d'aucun
+  canal. Protocole **v4**.
+- Chiffrement: AES-256-GCM, clé et IV dérivés par HKDF-SHA256 à deux labels
+  (nonce aleatoire par transfert, transmis inline) + Compression zlib
+- Handshake: nonce + `SHA256(nonce ‖ secret)`
+- Jeton authentifie: `HMAC-SHA256(secret, nonce)` tronque a 16 octets
+- Limitations: pas de forward secrecy (secret statique), handshake sans limite de
+  débit conçue, HMAC du jeton tronque a 16 octets (sufficient pour authentification,
+  non pour integrite forte)
 
 ## Contribuer
 
