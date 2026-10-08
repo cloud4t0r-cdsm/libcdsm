@@ -1,19 +1,28 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-10-07 (4e session).** Document de reprise pour une
+**Mis à jour le 2026-10-08 (5e session).** Document de reprise pour une
 session future. État du travail, décisions prises, ce qui est vérifié, ce qui
 reste à faire.
 
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
-> INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12 — FAITS, COMMITÉS, VALIDÉS.**
+> INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12,
+> D-13 A+E — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : `make check` **5 PASS / 0 FAIL** ; netns **18 PASS / 0 FAIL**.
-> ⚠️ **Proto passé à v3 (D-12)** : la montée doit être coordonnée sur tout le
-> cluster — un nœud v2 et un nœud v3 se rejettent au handshake (log explicite).
+> (Rejouée le 2026-10-08 sur `3187e9a` : build 0 warning, `test_protocol`
+> 30 PASS / 0 FAIL, netns 18/0 — les deux compteurs sont d'exécution, pas de mémoire.)
+> ⚠️ **Proto à v4 (D-12 en v3, D-13 en v4)** : la montée doit être coordonnée
+> sur tout le cluster — un nœud v3 et un nœud v4 se rejettent au handshake
+> (log explicite). Un cluster encore en v2 est sur **deux** crans de retard.
 >
-> **Reprise convenue : §6 item 7 — D-13 (oracle de brute-force du handshake,
-> à concevoir avant de coder), puis les trois restes de review items 8a–8c.
+> **Reprise convenue : les trois restes de review §6 items 8a–8c (petits,
+> reproductibles, aucun ne demande de conception), puis le volet **restant** de
+> D-13 (§3 : débit du handshake, absence de secret transitoire, séparation de
+> domaine des 4 usages du secret) — celui-là est à concevoir avant de coder.
 > Vérifier au passage si le pipeline GitLab a tourné vert (nombreux pushes,
 > aucun pipeline observé à ce jour).**
+>
+> **Fil ouvert non élucidé : un heap-UAF ASan intermittent dans S3.1, observé
+> une fois sur trois au run de la session D-13 (§3, « core dump non reproduit »).**
 >
 > **Cap projet fixé le 2026-10-06 : intégration dans un clone de bash à
 > variables cluster (§8, F-1). Ça reclasse D-13 en priorité de sécurité
@@ -39,6 +48,7 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `f25bcfa` | S3 : le harnais greppait un nom de log en clair (cassé par D-11) — baseline 15/0 restaurée |
 | `63687f7` | D-14 : rejet des snapshots de taille SHM différente + scénario S8 — baseline 18/0 |
 | `9406455` | D-12 : dérivation HKDF-SHA256 deux labels, proto bumpé à v3 |
+| `3187e9a` | D-13 A+E : PBKDF2 au démarrage, le token n'est plus jamais le matériau de vérification, proto v4 |
 
 ---
 
@@ -82,6 +92,12 @@ handshake :
 client -> serveur : [u32 version][16 nonce][16 iid_client]   36 o
 serveur -> client : [32 SHA256(nonce||token)][16 iid_serveur] 48 o
 ```
+
+> **Depuis v4 (D-13, §2r)** : le matériau de la réponse n'est plus le token
+> mais le **secret étiré** — `SHA256(nonce‖secret)`. La trame ne change pas.
+> Le commentaire de `include/cdsm_proto.h` (bloc « Handshake de découverte »)
+> décrit encore `SHA256(nonce||token)` : **commentaire périmé, à corriger**, le
+> code (`cdsm_hash_nonce_secret`) est bon.
 
 Un pair qui redémarre garde son IP mais présente une nouvelle iid → ré-enfilé
 dans `pending_init` **même si aucun scan n'a observé son absence**, cas d'un
@@ -241,6 +257,13 @@ appelant) ; fichier de verrou des logs en 0600 ; le token n'apparaît plus en
 clair dans les noms de fichiers de log/verrou — remplacé par un hash SHA256
 déterministe (nonce fixe `"cdsmlog"`), donc `libcdsmlog_<hash>.log`.
 
+> **Depuis v4 (D-13)** : ce hash porte sur le **secret étiré**, plus sur le
+> token brut — le nom de log était un échantillon vérifiable hors-ligne du
+> token. Le hash valant `"unknown"` tant que `cdsm_init` n'a pas étiré le
+> secret, les logs d'erreur de validation (`token` NULL/vide/trop long, CIDR
+> NULL/vide, CIDR invalide) atterrissent dans `libcdsmlog_unknown.log` : c'est
+> voulu, et le glob `libcdsmlog_*.log` du harnais le couvre (§2o).
+
 ### j) Industrialisation — FAITE (`133363a`, `d6dfdbd`, `f87ab93`, `b23159c`)
 
 - `configure.ac` : `-Wall -Wextra -Werror`, `-fstack-protector-strong`,
@@ -385,9 +408,17 @@ aucune dépendance nouvelle) :
 **Rupture de compat assumée** : `CDSM_PROTO_VERSION` 2 → 3. Un cluster mixé
 v2/v3 se rejette **au handshake** (log explicite, mécanisme posé en v2) — pas
 de déchiffrement raté silencieux. Montée à coordonner sur tous les nœuds.
-Le handshake et le nom des logs (`cdsm_sha256_nonce_token`) ne changent pas :
-D-12 est strictement limité aux matériaux GCM. Le HMAC des messages jeton
+Le handshake et le nom des logs (`cdsm_hash_nonce_secret`, nommée
+`cdsm_sha256_nonce_token` à l'époque de D-12) ne changent pas : D-12 est
+strictement limité aux matériaux GCM. Le HMAC des messages jeton
 utilise le token brut, inchangé.
+
+> **Deux phrases de ce paragraphe sont caduques depuis v4 (D-13, §2r)** : le
+> handshake **et** le HMAC des jetons ont changé de matériau (le secret étiré),
+> seul le **format** des trames est resté. Les **labels HKDF sont restés
+> `cdsm-key-v3` / `cdsm-iv-v3`** en v4 — ce qui a bougé, c'est l'IKM (le secret
+> au lieu du token). Les vecteurs à réponse connue D-12 ont donc été **rebasés
+> sur l'IKM secret**, pas sur de nouveaux labels.
 
 **Oracle** : `test_protocol` — propriété « IV ≠ préfixe(cle) », **vecteurs à
 réponse connue** HKDF (cle et IV) qui figent le KDF exact, aller-retour GCM
@@ -404,6 +435,90 @@ par SIGPIPE** (head ferme le pipe) et laisser une lib périmée silencieusement 
 les tests tournent alors contre l'ancien code. Filtrer avec `grep` seul, ou
 vérifier le `rc` de make.
 
+### r) D-13 A+E — le token n'est plus jamais le matériau de vérification (`3187e9a`)
+
+**Le défaut** : le token (souvent un mot de passe humain) était **vérifié** par
+des primitives rapides sur quatre canaux — la réponse `SHA256(nonce‖token)` du
+handshake à n'importe quel nonce, le tag GCM des frames de données, le HMAC des
+jetons, et le hash du nom de fichier de log. Un seul échantillon capturé
+(passivement, ou en se connectant au `port+1`) donnait une oracle de
+brute-force **hors-ligne** à un SHA-256 par candidat : un dictionnaire tombait
+en quelques secondes sur un GPU. Le README proposait « remplacer par HMAC » —
+ça n'aide pas, c'est aussi bruteforcable.
+
+**A — étirement au démarrage** : `cdsm_init` calcule **une fois**
+
+```
+secret = PBKDF2-HMAC-SHA256(token, sel, 600000)      # 32 o
+sel    = "cdsm-kdf-salt:v1:" + CIDR normalise + ":" + port
+```
+
+`sel` est identique sur tous les nœuds (bits hôte masqués par
+`cdsm_normalize_cidr` : `10.0.0.1/24` et `10.0.0.0/24` donnent le même sel),
+propre à chaque cluster. Tout ce qui prouve ou dérive le token passe désormais
+par ce secret : handshake (`cdsm_hash_nonce_secret`), clé/IV HKDF (l'IKM), HMAC
+des jetons, noms de logs. L'oracle en ligne ne vérifie plus qu'un matériau de
+256 bits ; l'attaque dictionnaire doit refaire le PBKDF2 **par candidat**.
+
+**Placement au `cdsm_init`, obligatoire** : le scan sonde chaque IP du CIDR, un
+KDF lent *par handshake* casserait la découverte. Coût ~0,4 s au démarrage
+(commentaire `libcdsm.c:214`), zéro par handshake. Le placement est aussi une
+contrainte d'ordre : `cdsm_secret` est une globale lue par tous les threads,
+donc étirée **après** les validations (le sel doit être valide) et **avant** le
+premier `Log()` de la voie normale (le nom du fichier en dérive) et avant toute
+création de thread. `cdsm_cleanup` le purge (`OPENSSL_cleanse`).
+
+**E — `cdsm_token_is_weak`** : warning `LOG_WARN` au init quand le token
+ressemble à un mot de passe humain (`longueur < 16`, ou `< 24` avec moins de 3
+classes de caractères). Le PBKDF2 ralentit, il ne rend pas « faible » sûr —
+le log recommande `openssl rand -hex 32`.
+
+**Rupture assumée** : `CDSM_PROTO_VERSION` 3 → 4. Cluster mixé = rejet au
+handshake (log explicite).
+
+**Effet de bord à connaître (vérifié dans le code, pas encore documenté
+ailleurs)** : le sel lie cryptographiquement le **triple** (token, réseau,
+port). Deux nœuds de même token mais de **masque différent** (`/24` vs `/25`)
+tirent des secrets différents et se rejettent au handshake. L'adresse hôte est
+neutralisée par la normalisation, le masque non. À ne pas confondre avec
+l'identité de **co-location**, inchangée : le nom du segment reste
+`/cdsm_shm_<token>_<port>` et le pré-vol porte sur le couple (token, port).
+Autrement dit la SHM locale se partage toujours sur le couple, mais
+l'appartenance au cluster réseau se vérifie sur le triple.
+
+**Oracle** : 12 assertions D-13 dans `test_protocol` (KAT du secret — épingle
+PBKDF2, itérations et sel —, normalisation `10.0.0.1/24 == 10.0.0.0/24`, sel
+sensible au réseau/port/token, rejet des CIDR invalides, heuristique
+d'entropie). Les vecteurs D-12 ont été rebasés sur l'IKM secret.
+`test_protocol` passe de 18 à **30 assertions**.
+
+**Contre-épreuves** (consignées au message de commit, **pas rejouées** depuis) :
+itérations 600000 → 1 = 3 FAIL (KAT secret + clé + IV) ; sel calculé sur le CIDR
+brut = 2 FAIL (normalisation + rejet CIDR invalide).
+
+**Validation** : rejouée le 2026-10-08 sur `3187e9a` — `make check` **5/0**
+(`test_protocol : protocole v4`, 30 PASS / 0 FAIL), netns **18/0**, build
+`-Werror` 0 warning. Le message de commit ajoute : lab ASan+UBSan 18/0 ×3, et
+**un crash ASan intermittent (heap-UAF, S3.1) observé une fois sur trois** —
+voir §3.
+
+**Ce que ça ne ferme pas** (lu dans le code, à arbitrer avant de coder) :
+
+- le serveur handshake reste **sans état et sans limite de débit conçue** : il
+  répond à tout nonce. La boucle `accept` est séquentielle (timeout 2 s), ce
+  qui borne de fait la cadence des tentatives en ligne — défense accidentelle,
+  pas un mécanisme.
+- **aucun secret transitoire** : clé et IV dérivent d'un secret statique avec
+  nonce inline, sans ratchet → pas de forward secrecy. Un secret compromis
+  rétroagit sur tout le trafic capturé.
+- **un seul secret pour quatre usages.** La séparation de domaine ne repose sur
+  un label HKDF que pour clé/IV. La preuve handshake et le nom de log partagent
+  la **même primitive** `SHA256(nonce‖secret)`, distingués seulement par la
+  taille du nonce (16 vs 8 octets) — séparation de domaine faible.
+- `sel` est **public** : quiconque observe le réseau et le port le recalcule.
+  Il sépare les clusters, il ne protège rien.
+- reste : KDF à mémoire dure (Argon2id) et/ou mTLS pour une vraie fermeture.
+
 ---
 
 ## 3. Défauts encore ouverts
@@ -417,7 +532,7 @@ vérifier le `rc` de make.
 | **D-11** | **CORRIGÉ** (voir §2i) — permissions 0600, `umask(0)` retiré, token hashé dans les noms de fichiers. | `src/logs.c`, `src/libcdsm.c` | ✅ P1 |
 | **D-14** | **CORRIGÉ** (voir §2p) — rejet journalisé des snapshots de taille différente (avant epoch/déchiffrement) ; `ftruncate` conditionnel + tracé ; `data_size` enfin vérifié. Oracle : scénario S8. | `src/refresh_shm.c`, `src/libcdsm.c` | ✅ P2 |
 | **D-12** | **CORRIGÉ** (voir §2q) — HKDF-SHA256 deux labels, IV indépendant de la clé ; proto bumpé à v3 (montée coordonnée, rejet handshake sinon). | `src/cdsm_crypto.c` | ✅ P2 |
-| **D-13** | **Le handshake est une oracle de brute-force hors-ligne.** Serveur sans état : l'attaquant choisit son nonce et teste ses dictionnaires à vitesse maximale, sans limite de débit ni facteur de travail. Le README propose « remplacer par HMAC » — **ça n'aide pas**, c'est aussi bruteforcable. Seul un KDF lent (Argon2/PBKDF2) ou mTLS aide. | `src/handshake.c` | 🟡 P2 |
+| **D-13** | **PARTIELLEMENT CORRIGÉ — A+E faits** (voir §2r) : PBKDF2-HMAC-SHA256(600 000) au `cdsm_init`, le token n'est plus le matériau de vérification sur les 4 canaux, proto v4. **Reste ouvert** : le handshake reste sans état et sans limite de débit conçue ; aucun secret transitoire (pas de forward secrecy) ; un seul secret pour 4 usages, sans label HKDF pour la preuve handshake et le nom de log. KDF à mémoire dure (Argon2id) et/ou mTLS pour fermer. | `src/handshake.c`, `src/cdsm_crypto.c` | 🟡 P2 |
 
 ### Non résolu : le core dump non reproduit
 
@@ -427,6 +542,21 @@ plausible était la désynchronisation `count`/`old_count` (D-2, corrigé depuis
 mais **c'est une hypothèse, pas un fait**. Depuis, l'UAF de la réélection
 (§2k) est un **autre candidat sérieux** — corrigé, mais jamais formellement
 relié au core observé.
+
+**Nouvelle observation (session D-13, 2026-10-07, consignée au message de
+`3187e9a`)** : un **crash ASan intermittent — heap-use-after-free dans S3.1** —
+observé **une fois sur trois** au run du lab ASan+UBSan, jugé sans lien avec le
+correctif D-13. C'est à ce jour la **meilleure piste documentée** du core
+jamais reproduit : même famille de défaut (UAF tas), même scénario que le S3
+« instable », et un taux de reproduction non nul.
+
+**Ce qui manque pour en faire un oracle** : le détail du rapport ASan (adresse,
+pile de la libération vs pile de la lecture) n'a **pas été conservé**. Sans
+lui, on ne sait pas si c'est le chemin `peers`/réélection de §2k (déjà corrigé)
+ou un autre. Première action concrète : rejouer le lab sous ASan en boucle
+(`for i in $(seq 1 10)`, `CDSM_LAB_BIN=/tmp/cdsm_lab_asan`) avec `abort_on_error=1`
+et le log **gardé sur disque**, jusqu'à capter une pile complète — puis
+seulement alors chercher dans le code. **État : non tenté.**
 
 ### Risque résiduel le plus sérieux : collision d'epoch
 
@@ -450,7 +580,7 @@ Cinq programmes dans `check_PROGRAMS`, quatre dans `TESTS` (exécutés par
 
 | Test | Ce qu'il couvre |
 |---|---|
-| `test_protocol` | 11 assertions protocole (SIGPIPE, aller-retour, rejets header/CRC) |
+| `test_protocol` | **30 assertions** : protocole (SIGPIPE, aller-retour, rejets header/CRC), matériaux GCM D-12 (IV ≠ préfixe de la clé, KAT HKDF), étirement D-13 (KAT du secret, normalisation du sel, heuristique d'entropie) |
 | `test_peers_race` | course table des pairs / réélection — **fatal sous ASan** si l'UAF revient, silencieux sinon |
 | `test_init_args` | refus propres de token NULL/vide/trop long et CIDR NULL/vide |
 | `test_token_listener` | un client silencieux ne gèle plus la circulation du jeton |
@@ -467,7 +597,7 @@ gcc -g -O1 -fsanitize=address,undefined -DHAVE_CONFIG_H -Ibuild -Iinclude -Isrc 
 ### `tests/netns` — intégration sur netns
 
 ```sh
-cd build/tests/netns && ./run_tests.sh     # 18 PASS / 0 FAIL attendu, ~9 min
+cd build/tests/netns && ./run_tests.sh     # 18 PASS / 0 FAIL attendu, ~2 min
 ```
 
 8 scénarios : convergence (S1), pureté de topologie (S2), redémarrage rapide
@@ -500,8 +630,9 @@ c'est ainsi qu'on démontre qu'un test détecte réellement son défaut.
 | S7 (alias, D-1) | 2 PASS (1 hôte, 1 adresse à l'écoute) | **2 FAIL** — 2 hôtes, le listener répond sur `.1` **et** `.7` |
 | S8 (tailles SHM, D-14) | 3 PASS (rejet tracé, rien d'appliqué) | **2 FAIL** — l'état de B est appliqué à A : troncature silencieuse |
 | D-12 (HKDF, `test_protocol`) | 5 PASS (IV ≠ préfixe, KAT, round-trip) | **3 FAIL** — IV == préfixe de la clé, KAT hors vecteurs |
+| D-13 (PBKDF2, `test_protocol`) | 12 PASS (KAT secret, normalisation, sel, entropie) | **3 FAIL** avec itérations 600000→1 (KAT secret + clé + IV) ; **2 FAIL** avec le sel sur CIDR non normalisé. Contre-épreuves **consignées au commit, non rejouées** |
 | D-5 (hors dépôt) | P2 démarre et travaille (`rc=0`) | **BLOCK** — `timeout 25 s`, sémaphore resté à 0. Contre-preuve **pas encore rejouée** |
-| `test_protocol` | 11 PASS | **FAIL** — « SIGPIPE a ete delivre au handler » |
+| `test_protocol` | 30 PASS | **FAIL** — « SIGPIPE a ete delivre au handler » |
 
 S6 a demandé trois itérations avant de pouvoir échouer : `pad` de 1 Mio
 pseudo-aléatoire (zlib met ~15 ms à parcourir le segment), `pattern` placé **en
@@ -543,12 +674,14 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 5. ~~**D-14**~~ — **fait** (voir §2p) : rejet journalisé des snapshots de taille
    différente, `ftruncate` conditionnel, `data_size` vérifié, scénario S8.
    Baseline 18/0.
-6. ~~**D-12**~~ — **fait** (voir §2q) : HKDF-SHA256 deux labels, proto v3.
-   ⚠️ Monter tous les nœuds du cluster en v3 d'un coup (rejet handshake sinon).
-7. **D-13** — le handshake est une oracle de brute-force hors-ligne (nonce
-   choisi par l'attaquant, aucune limite de débit). KDF lent (Argon2/PBKDF2)
-   ou mTLS ; remplacer par HMAC **n'aide pas**. Le plus ouvert
-   architecturalement — concevoir avant coder.
+6. ~~**D-12**~~ — **fait** (voir §2q) : HKDF-SHA256 deux labels, proto v3
+   (remonté à **v4** par D-13, item 7 ci-dessous — c'est v4 qu'il faut monter).
+7. ~~**D-13 A+E**~~ — **faits** (voir §2r) : PBKDF2-HMAC-SHA256(600 000) au
+   `cdsm_init`, le token ne vérifie plus rien directement, proto **v4**.
+   ⚠️ Monter tous les nœuds du cluster en v4 d'un coup (v3 → rejet handshake).
+   **Reste de D-13** à arbitrer (limite de débit, secret transitoire,
+   séparation de domaine des 4 usages) : listé §2r, « ce que ça ne ferme
+   pas ». Le plus ouvert architecturalement — concevoir avant coder.
 8. **Restes de la review (relecture de septembre) non traités** — petits
    correctifs ciblés, chacun reproductible :
    - **8a.** `cdsm_shm_lock()` : retour ignoré aux 4 points d'appel
@@ -563,14 +696,20 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
      `token_listener_thread`) — incohérent avec D-1 où les autres listeners
      bindent l'IP locale du cluster. L'HMAC protège le contenu, mais sur un
      CIDR loopback le port+2 répond sur toutes les alias.
-9. **Observer le pipeline GitLab réel** — les séquences de jobs ont été
-   rejouées localement mais aucun pipeline n'a encore été vu vert.
-10. Option : job CI sous ASan (`test_peers_race` y deviendrait un oracle fort).
-11. **F-1 — projet bash à variables cluster** (voir §8) : objectif à moyen
+9. **Faire devenir le heap-UAF de S3.1 un oracle** (voir §3) : le lab ASan
+   crache un heap-use-after-free **une fois sur trois** depuis la session
+   D-13, sans log conservé. Le faire tourner en boucle jusqu'à capter une pile
+   complète, puis seulement alors chercher la cause. Meilleure piste du core
+   dump jamais reproduit.
+10. **Observer le pipeline GitLab réel** — les séquences de jobs ont été
+    rejouées localement mais aucun pipeline n'a encore été vu vert.
+11. Option : job CI sous ASan (`test_peers_race` y deviendrait un oracle fort,
+    et c'est aussi le véhicule naturel de l'item 9).
+12. **F-1 — projet bash à variables cluster** (voir §8) : objectif à moyen
     terme. Les trois gaps architecturaux (mono-processus par machine,
     last-writer-wins sur le blob, taille fixe) se traitent après le catalogue
-    de sécurité — D-13 d'abord, parce que de vrais shells sur de vrais tokens
-    rendent l'oracle de brute-force bien réelle.
+    de sécurité — le reste de D-13 (item 7) d'abord, parce que de vrais shells
+    sur de vrais tokens rendent l'oracle de brute-force bien réelle.
 
 ---
 
@@ -614,6 +753,34 @@ cd build/tests/netns && CDSM_LAB_LIBDIR=/tmp/avant/lib ./run_tests.sh
 **Docs périmées du dépôt** : `ANALYSE_LIBCDSM.md` et `AUDIT_LIBCDSM.md` contiennent
 des affirmations fausses sur le code actuel (AES-CBC alors que c'est GCM,
 `LICENSE` manquant alors qu'il existe). Ne pas s'y fier sans relecture.
+**Corrigé le 2026-10-08** : le bloc « Handshake de découverte » de
+`include/cdsm_proto.h` décrivait encore `SHA256(nonce||token)` ; il porte
+désormais sur le secret étiré (§2a).
+
+**`README.md` : aligné sur v4 le 2026-10-08** (il était en retard de deux
+crans : `SHA256(nonce||token)` sur trois lignes, `HMAC(clé = token)`,
+`CDSM_PROTO_VERSION` annoncé à **1**, `shm_sem` présenté comme le verrou,
+`open_ips` comme la table des pairs, « remplacer par HMAC » en évolution future,
+quick start lançant deux nœuds du même cluster sur la même machine — refusé par
+le pré-vol). Tout cela est corrigé. **Ce qui reste vrai et vérifié depuis :**
+les sections `ANALYSE_LIBCDSM.md` / `AUDIT_LIBCDSM.md` décrivent l'architecture
+d'avant (AES-CBC, trio de tableaux) — ne pas s'y fier.
+
+**Gap d'installation constaté en vérifiant le README (non corrigé)** :
+`libcdsm.h` inclut ses voisins en `<cdsm_shm.h>` (chevrons) alors que
+`libcdsm.pc` ne publie que `-I$(includedir)` et que les en-têtes sont posés dans
+`$(includedir)/cdsm/`. Résultat, `#include <cdsm/libcdsm.h>` avec les seuls
+drapeaux pkg-config **ne compile pas** (vérifié : `fatal error: cdsm_shm.h :
+Aucun fichier ou dossier de ce nom`) ; `-I$(includedir)/cdsm` +
+`#include <libcdsm.h>` fonctionne. Correctif une ligne dans `libcdsm.pc.in`
+(`Cflags: -I${includedir} -I${includedir}/cdsm`), à valider par un `make install`
+dans un prefix temporaire. Le README documente le contournement.
+
+**Leçon de process (session 5)** : `3187e9a` (D-13 A+E, proto v4) a été commité
+**sans** mise à jour du présent document, qui annonçait encore v3 et D-13 à
+faire. Un correctif qui change le protocole laisse le doc de reprise **faux**
+pour la session suivante : la règle est `§2x + table des commits + §3 + §6`
+dans le **même** commit que le correctif.
 
 Rappel d'hygiène : distinguer dans les rapports ce qui est **vérifié par
 exécution** de ce qui est **lu dans le code**. Plusieurs assertions de ces
@@ -693,6 +860,9 @@ qui reclasse les priorités du catalogue.
 
 - **D-13** (handshake = oracle de brute-force hors-ligne) devient une
   sécurité sérieuse, plus une curiosité : de vrais shells manipuleront de
-  vrais tokens sur de vrais LAN. À traiter avant tout déploiement public.
+  vrais tokens sur de vrais LAN. **A+E faits** (§2r) : le dictionnaire hors-ligne
+  coûte désormais un PBKDF2 par candidat. Ce qui reste (limite de débit, secret
+  transitoire, séparation de domaine) doit être fermé **avant tout déploiement
+  public**.
 - **F-1** (multi-processus / agent) est la prochaine grande fonctionnalité
   de la lib, à ouvrir une fois le catalogue de sécurité fermé.
