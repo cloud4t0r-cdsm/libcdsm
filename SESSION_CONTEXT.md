@@ -705,7 +705,13 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
     rejouées localement mais aucun pipeline n'a encore été vu vert.
 11. Option : job CI sous ASan (`test_peers_race` y deviendrait un oracle fort,
     et c'est aussi le véhicule naturel de l'item 9).
-12. **F-1 — projet bash à variables cluster** (voir §8) : objectif à moyen
+12. **Exercer `make install` quelque part** (CI ou `make check`) : c'est comme ça
+    que le `Cflags` incomplet de `libcdsm.pc` a pu survivre depuis l'industrialisation
+    (§2j) sans être vu. Un job qui fait `make install DESTDIR=… prefix=/usr/local`,
+    puis compile un programme minimal avec `$(pkg-config --cflags --libs libcdsm)`
+    dans les deux formes d'inclusion, couvre d'un coup le `.pc`, l'emplacement des
+    en-têtes et la liste des bibliothèques à lier.
+13. **F-1 — projet bash à variables cluster** (voir §8) : objectif à moyen
     terme. Les trois gaps architecturaux (mono-processus par machine,
     last-writer-wins sur le blob, taille fixe) se traitent après le catalogue
     de sécurité — le reste de D-13 (item 7) d'abord, parce que de vrais shells
@@ -766,15 +772,18 @@ le pré-vol). Tout cela est corrigé. **Ce qui reste vrai et vérifié depuis :*
 les sections `ANALYSE_LIBCDSM.md` / `AUDIT_LIBCDSM.md` décrivent l'architecture
 d'avant (AES-CBC, trio de tableaux) — ne pas s'y fier.
 
-**Gap d'installation constaté en vérifiant le README (non corrigé)** :
-`libcdsm.h` inclut ses voisins en `<cdsm_shm.h>` (chevrons) alors que
-`libcdsm.pc` ne publie que `-I$(includedir)` et que les en-têtes sont posés dans
-`$(includedir)/cdsm/`. Résultat, `#include <cdsm/libcdsm.h>` avec les seuls
-drapeaux pkg-config **ne compile pas** (vérifié : `fatal error: cdsm_shm.h :
-Aucun fichier ou dossier de ce nom`) ; `-I$(includedir)/cdsm` +
-`#include <libcdsm.h>` fonctionne. Correctif une ligne dans `libcdsm.pc.in`
-(`Cflags: -I${includedir} -I${includedir}/cdsm`), à valider par un `make install`
-dans un prefix temporaire. Le README documente le contournement.
+**Gap d'installation corrigé le 2026-10-08** : `libcdsm.h` inclut ses voisins en
+`<cdsm_shm.h>` (chevrons) alors que les en-têtes sont posés dans
+`$(includedir)/cdsm/` — `libcdsm.pc` ne publiait que `-I$(includedir)`, si bien
+qu'**aucune** forme d'inclusion ne se résolvait avec les seuls drapeaux
+pkg-config (vérifié à la compilation : `fatal error: cdsm_shm.h : Aucun fichier
+ou dossier de ce nom`). `Cflags` publie maintenant les deux chemins
+(`-I${includedir} -I${includedir}/cdsm`). Vérifié par `make install` dans un
+prefix temporaire, `pkg-config --validate`, puis compilation **et édition de
+lien** des deux formes (`<libcdsm.h>` et `<cdsm/libcdsm.h>`). Le point était
+resté ouvert depuis la bascule autotools de l'industrialisation (§2j) sans
+qu'aucun test ne le couvre : **`make install` n'est exercé par personne**, ni
+dans `make check` ni dans la CI — c'est la vraie leçon, pas la ligne de `Cflags`.
 
 **Leçon de process (session 5)** : `3187e9a` (D-13 A+E, proto v4) a été commité
 **sans** mise à jour du présent document, qui annonçait encore v3 et D-13 à

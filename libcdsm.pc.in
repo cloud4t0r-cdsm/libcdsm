@@ -7,4 +7,8 @@ Name: libcdsm
 Description: Shared memory synchronization library for LAN clusters
 Version: @PACKAGE_VERSION@
 Libs: -L${libdir} -lcdsm -lssl -lcrypto -lz -lpthread
-Cflags: -I${includedir}
+# Les deux chemins sont necessaires : les en-tetes sont installes dans
+# ${includedir}/cdsm et libcdsm.h inclut ses voisins en <cdsm_shm.h>
+# (chevrons). Sans le second -I, <cdsm/libcdsm.h> ne resout pas ses
+# dependances et <libcdsm.h> n'est pas trouve.
+Cflags: -I${includedir} -I${includedir}/cdsm

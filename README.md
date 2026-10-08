@@ -133,14 +133,21 @@ Compilation après `make install` (les en-têtes sont posés dans
 `$(includedir)/cdsm/`) :
 
 ```sh
-gcc -I/usr/local/include/cdsm mon_programme.c -o mon_programme -lcdsm -lssl -lcrypto -lz -lpthread
+gcc $(pkg-config --cflags --libs libcdsm) mon_programme.c -o mon_programme
 ```
 
-> `pkg-config --cflags libcdsm` ne rend que `-I$(includedir)`, et `libcdsm.h`
-> inclut ses voisins en `<cdsm_shm.h>` (chevrons) : avec ce seul chemin,
-> `#include <cdsm/libcdsm.h>` **ne résout pas** ses dépendances (vérifié à la
-> compilation). Ajouter `-I$(includedir)/cdsm`, comme ci-dessus, jusqu'à ce que
-> `libcdsm.pc` liste les deux chemins.
+`pkg-config --cflags libcdsm` rend les deux chemins, `-I$(includedir)` **et**
+`-I$(includedir)/cdsm`. Le second est indispensable : `libcdsm.h` inclut ses
+voisins en `<cdsm_shm.h>` (chevrons), donc sans lui ni `#include <libcdsm.h>` ni
+`#include <cdsm/libcdsm.h>` ne se résolvent. À la main, équivalent :
+
+```sh
+gcc -I/usr/local/include -I/usr/local/include/cdsm mon_programme.c -o mon_programme \
+    -L/usr/local/lib -lcdsm -lssl -lcrypto -lz -lpthread
+```
+
+Les deux formes d'inclusion fonctionnent : `#include <libcdsm.h>` (avec le second
+`-I`) comme `#include <cdsm/libcdsm.h>`.
 
 `cdsm_init` prend ~0,4 s (étirement PBKDF2 du token) et retourne `NULL` en
 laissant le motif dans le fichier `.err`.
