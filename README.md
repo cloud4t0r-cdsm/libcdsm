@@ -8,30 +8,42 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 
 ## Table des matières
 
-1. [Fonctionnalités principales](#fonctionnalites-principales)
-2. [Installation](#installation)
-3. [Quick start](#quick-start)
-4. [Utilisation](#utilisation)
-5. [Programmes de test](#programmes-de-test)
+1. [Description](#description)
+2. [Fonctionnalités principales](#fonctionnalites-principales)
+3. [Installation](#installation)
+4. [Quick start](#quick-start)
+5. [Utilisation](#utilisation)
 6. [Architecture](#architecture)
-7. [Flux d'initialisation des nouveaux nœuds](#flux-dinitialisation-des-nouveaux-noeuds)
-8. [Versionnement et Epoch](#versionnement-et-epoch)
-9. [Réinitialisation proactive de la SHM](#reinitialisation-proactive-de-la-shm)
-10. [Gestion du jeton](#gestion-du-jeton)
-11. [Handshake de découverte](#handshake-de-decouverte-et-filtrage-token)
-12. [Schéma d’élection IP](#schema-election-ip)
-13. [Schéma du cycle du jeton](#schema-cycle-du-jeton)
-14. [Format header binaire](#format-header-binaire)
-15. [FAQ](#faq-extraits)
-16. [Schéma protocole réseau](#schema-protocole-reseau)
-17. [Schéma global](#schema-global)
-18. [Glossaire](#glossaire)
-19. [Troubleshooting](#troubleshooting)
-20. [Changelog](#changelog-synthetique-recent)
-21. [Sécurité](#securite)
-22. [Contribuer](#contribuer)
-23. [Licence](#licence)
-
+7. [Gestion dynamique des nœuds](#gestion-dynamique-des-nœuds)
+8. [Programmes de test](#programmes-de-test)
+9. [Configuration](#configuration)
+10. [Flux d'initialisation des nouveaux nœuds](#flux-dinitialisation-des-nouveaux-noeuds)
+11. [Versionnement et Epoch](#versionnement-et-epoch)
+12. [Réinitialisation proactive de la SHM](#reinitialisation-proactive-de-la-shm)
+13. [Gestion du jeton](#gestion-du-jeton)
+14. [Handshake de découverte](#handshake-de-decouverte-et-filtrage-token)
+15. [Architecture du scan reseau](#architecture-du-scan-reseau)
+16. [Schéma d’élection IP](#schema-election-ip)
+17. [Format header binaire](#format-header-binaire)
+18. [Schéma du cycle du jeton](#schema-cycle-du-jeton)
+19. [Bonnes pratiques d'integration](#bonnes-pratiques-dintegration)
+20. [Exemple simplifie de cycle](#exemple-simplifie-de-cycle)
+21. [FAQ](#faq-extraits)
+22. [Schéma global](#schema-global)
+23. [Schéma protocole réseau](#schema-protocole-reseau)
+24. [Glossaire](#glossaire)
+25. [Troubleshooting](#troubleshooting)
+26. [Changelog](#changelog-synthetique-recent)
+27. [Modele de securite](#modele-de-securite)
+28. [API Reference](#api-reference)
+29. [Versionnement de la bibliotheque](#versionnement-de-la-bibliotheque)
+30. [Projet bash a variables cluster (F-1)](#projet-bash-a-variables-cluster-f-1)
+31. [Roadmap](#roadmap)
+32. [Sécurité](#securite)
+33. [Contribuer](#contribuer)
+34. [Auteur](#auteur)
+35. [Licence](#licence)
+36. [Statut](#statut)
 
 ## Fonctionnalites principales
 
@@ -1149,6 +1161,65 @@ Politique de bump suggérée :
 
 > Note : `shm_epoch` n'est PAS une version de code — c'est un compteur logique runtime de l'état de la SHM.
 
+## Projet bash a variables cluster (F-1)
+
+Cap fixé le 2026-10-06 : intégrer libcdsm dans un **clone de bash** pour proposer
+des **variables partagées entre bash de machines différentes** sur un même segment
+réseau. La bibliothèque fournit la couche SHM + réseau + élection de jeton ; le
+shell ajoute la couche variables.
+
+**État : conception seule, 0 ligne de code.** Cette section est un reflet public
+de la section 8 de `SESSION_CONTEXT.md`, qui reste le document de référence.
+
+### Les trois gaps architecturaux à fermer d'abord
+
+1. **Un seul processus par machine et par cluster — le bloquant n°1.** Le
+   pré-vol de `cdsm_init` exige les ports `base`/`base+1`/`base+2` libres : un
+   second bash sur la même machine est éjecté avant même de mapper le segment.
+   Et `cdsm_cleanup` fait `shm_unlink` : un shell qui meurt supprime le **nom**
+   du segment. Les mappings existants survivent (sémantique POSIX), mais un
+   nouveau `cdsm_init` recrée un segment neuf remis à zéro, donc diverge des
+   voisins encore en place. Deux directions possibles :
+   - **modèle agent** : un démon `cdsm-agent` par machine détient le segment et
+     les ports, les bash lui parlent en local (socket unix). Le clone n'embarque
+     qu'un client. C'est ce qui colle le mieux à un shell dont les sessions
+     naissent et meurent en permanence.
+   - ou **API d'attach multi-processus** dans la lib : compteur de références
+     dans l'en-tête du segment (les champs `reserved` sont là pour ça), et
+     `shm_unlink` seulement quand le compteur tombe à zéro.
+2. **Last-writer-wins sur le blob entier.** La diffusion pousse le segment
+   **entier** : `export FOO=1` sur un nœud et `BAR=2` sur l'autre en même temps
+   → le broadcast du détenteur du jeton écrase la table du voisin. Pour des
+   variables, ça plaide pour une **table TLV avec merge par variable**
+   (`name\0 value\0` + flags + version/horodatage par entrée) plutôt qu'un blob
+   opaque. Ou alors on assume « dernier écrivain gagne » et on le documente —
+   mais dans un shell, ça surprend.
+3. **Taille fixe = budget à définir.** Le segment est réservé au `cdsm_init` ;
+   la table de variables a besoin d'un plafond (64 Ko ? 1 Mo ?) et d'un refus
+   propre à l'écriture quand ça déborde. Le rejet des tailles SHM différentes
+   entre nœuds (D-14, tracé au log) est le garde-fou déjà en place pour cet objet.
+
+### Chemin d'integration bash (ordre propose)
+
+1. **Loadable builtin** (`enable -f sharedvars.so`, commande `shared_export
+   FOO=bar`) : banc d'essai sans fork de bash, qui valide la lib de bout en bout
+   (init, table TLV, merge, cleanup) avant de toucher l'interpréteur.
+2. **Clone patché** : attribut cluster `declare -c FOO` branché dans
+   `bind_variable()`, resynchronisation depuis le segment sur `PROMPT_COMMAND`.
+   Les variables partagées deviennent alors de simples variables pour
+   l'utilisateur.
+
+### Effet sur le catalogue
+
+- **Sécurité** : de vrais shells manipuleront de vrais tokens sur de vrais LAN.
+  L'oracle de brute-force du token (D-13) devient donc une sécurité sérieuse,
+  plus une curiosité de revue. L'étirement PBKDF2 (protocole v4) est en place ;
+  ce qui reste (limite de débit du handshake, secret transitoire, séparation de
+  domaine des quatre usages du secret) doit être fermé **avant tout déploiement
+  public**.
+- **Architecture** : la suppression de l'état global (voir la Roadmap) n'est pas
+  un nettoyage d'API de plus — c'est la condition d'existence du gap n°1.
+
 ## Roadmap
 
 Technique:
@@ -1165,7 +1236,7 @@ Technique:
 - Compression adaptative / seuil
 - Anti-rejeu (fenetre epochs) (PARTIEL: la monotonie de l'epoch couvre les cas simples; pas encore de fenetre d'epochs dediee)
 - Re-election jeton (timeouts) (PARTIEL: ré-attribution basique déjà implémentée, raffiner stratégie quorum / backoff)
-- Multi-cluster par processus : supprimer l'état global (`token`, `cidr`, `port`, `cdsm_peers`, `cdsm_peer_count`, `cdsm_secret`, `cdsm_local_iid`, `has_jeton`, `cdsm_current_instance`) au profit d'un contexte porté par `cdsm_shm_info_t`, afin qu'un même processus puisse rejoindre plusieurs clusters. LIMITATION ASSUMÉE actuellement : un seul cluster par processus.
+- Multi-cluster par processus : supprimer l'état global (`token`, `cidr`, `port`, `cdsm_peers`, `cdsm_peer_count`, `cdsm_secret`, `cdsm_local_iid`, `has_jeton`, `cdsm_current_instance`) au profit d'un contexte porté par `cdsm_shm_info_t`, afin qu'un même processus puisse rejoindre plusieurs clusters. LIMITATION ASSUMÉE actuellement : un seul cluster par processus. Ce n'est pas un nettoyage d'API de plus : c'est la condition d'existence du gap n°1 du [projet bash à variables cluster (F-1)](#projet-bash-a-variables-cluster-f-1), où un même hôte devra faire cohabiter plusieurs shells sur le même cluster.
 
 Observabilite:
 
