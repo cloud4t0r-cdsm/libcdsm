@@ -184,7 +184,22 @@ void* update_shm(void* arg) {
                         size_t plain_len = (size_t)orig_size32;
                         unsigned char *plain = cdsm_decrypt_uncompress(cipher_ptr, cipher_size32, &plain_len, key, iv, (size_t)orig_size32);
                         if (plain && plain_len == (size_t)orig_size32) {
-                            cdsm_shm_lock(shm_info);
+                            if (cdsm_shm_lock(shm_info) != 0) {
+                                /* Le verrou est la seule chose qui empeche
+                                   d'ecrire pendant que l'application ecrit :
+                                   sans lui ce snapshot deviendrait une image
+                                   dechiree partagee avec tout le cluster. On
+                                   n'applique donc PAS.
+                                   Residu assume : l'epoch a deja ete adoptee
+                                   au bloc « accept », ce noeud annonce donc
+                                   une epoch dont il n'a pas le contenu. On ne
+                                   la remet pas en arriere — un rollback
+                                   rouvrirait la porte aux snapshots plus
+                                   anciens. Le prochain snapshot (epoch
+                                   superieure) repartira de l'emetteur. */
+                                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot recu mais NON applique: verrou SHM indisponible (epoch=%llu)\n", (unsigned long long)incoming_epoch);
+                                Log(LOG_ERR,buff);
+                            } else {
                             size_t copy_len = plain_len < shm_info->shm_size ? plain_len : shm_info->shm_size;
                             memcpy(shm_info->shm_ptr, plain, copy_len);
                             if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
@@ -192,6 +207,7 @@ void* update_shm(void* arg) {
                             pthread_mutex_lock(&shm_info->lock);
                             if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
                             pthread_mutex_unlock(&shm_info->lock);
+                            }
                             /*if (accept_equal_epoch_uninit) {
                                 sprintf(buff,"[refresh_shm.c][recv] SHM initialisée (epoch identique=%llu accepté car local non initialisé, orig=%u, chiffré=%u, crc32=0x%08x)", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
                                 Log(LOG_INFO,buff);

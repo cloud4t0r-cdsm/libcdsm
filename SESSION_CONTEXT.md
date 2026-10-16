@@ -521,6 +521,106 @@ voir §3.
 
 ---
 
+### s) 8a/8b/8c — verrou SHM à ses 4 points d'appel, copies possédées, listener jeton local
+
+Trois restes de la review de septembre (item 8 du catalogue), traités ensemble
+car ils touchent le même triangle : qui tient le verrou, qui possède la mémoire,
+sur quelle adresse on écoute. Pas de changement sur le fil → protocole **v4**.
+
+**8a — `cdsm_shm_lock()` ignorait son code retour aux 4 points d'appel.**
+`cdsm_shm_lock()` rend `-1` sur `!h || !h->shm_mtx`, sur échec de
+`pthread_mutex_consistent`, sur `ENOTRECOVERABLE` (le détenteur est mort en
+tenant le verrou) et sur tout autre code non nul. Comme le retour était jeté, les quatre
+copies dans le segment partaient **sans protection** précisément dans les cas
+où le verrou dit « je ne protège plus rien » — et une image déchirée diffusée au
+cluster est exactement ce que D-3 prétendait empêcher. Corrigé par point d'appel,
+avec la réaction dictée par le rôle de chacun :
+
+- `jetons.c` (`cdsm_flush_pending_init`) : pas de copie sans verrou. `obuf`
+  reste `NULL` et le chemin « frame indisponible » remet les cibles en file —
+  le snapshot partira au prochain tour. Ce snapshot sert d'**état de référence**
+  aux pairs, il n'a pas le droit d'être approximatif.
+- `refresh_dsm.c` (CRC) : `verrou_ok` garde la main sur `changed`. Sans verrou
+  on ne calcule aucun CRC, donc on ne diffuse rien ce tour.
+- `refresh_dsm.c` (copie avant broadcast) : la diffusion est **ignorée** et
+  `previous_crc` n'avance pas — sinon la mutation passerait pour « déjà
+  diffusée » et ne partirait jamais. Le tour suivant la reverra.
+- `refresh_shm.c` (copie du snapshot entrant) : le snapshot est reçu mais
+  **NON appliqué**.
+
+**Résidu assumé (le seul des trois)** : dans `refresh_shm.c`, l'epoch est déjà
+adoptée dans le bloc `accept`, **avant** la copie. Sur échec du verrou, ce nœud
+annonce donc une epoch dont il n'a pas le contenu. Ne pas la remettre en
+arrière est délibéré — un rollback rouvrirait la porte aux snapshots plus
+anciens ; le prochain snapshot (epoch supérieure) repartira de l'émetteur.
+
+**8b — `cdsm_init` mémorisait les pointeurs `token`/`cidr` de l'appelant.**
+Les 5 threads (scan, handshake, récepteur SHM, diffusion, listener jeton)
+lisent ces deux globales pendant toute la vie de l'instance : l'appelant qui
+libérait ou recyclait son buffer après le retour laissait un dangling pointer.
+La bibliothèque **possède désormais ses propres copies** (`strdup` à l'init,
+libérées au cleanup, `cdsm_init` refusé si l'allocation échoue).
+
+Piège rencontré en lisant les tests, pas à l'exécution : `test_peers_race.c`
+et `test_token_listener.c` affectent des **littéraux** aux globales sans passer
+par `cdsm_init`. Un `free(token)` inconditionnel au cleanup aurait donc appelé
+`free()` sur de la mémoire d'autrui. D'où deux pointeurs de propriété séparés
+(`cdsm_token_owned` / `cdsm_cidr_owned`) et un détachement conditionné par
+`if (token == cdsm_token_owned)`.
+
+**8c — le listener jeton bindait `INADDR_ANY`.** Dernier des trois listeners à
+le faire : le data (`ensure_listener`) et le handshake (`open_handshake_listener`,
+D-1) bindent l'IP locale du cluster et réessaient. L'HMAC protège le contenu,
+mais sur un CIDR loopback le `port+2` répondait sur toutes les alias. Extraite
+dans `open_token_listener()` avec le même comportement que ses deux frères
+(IP locale + boucle de reprise interruptible). Deux garde-fous lus dans le code
+avant d'écrire : `find_local_ip_in_network_cidr()` ne teste pas `NULL` et
+partirait en `strncpy(dst, NULL)` — SEGV — d'où le test `cidr ? … : NULL` (le
+test unitaire n'avait pas de `cidr` et aurait crashé).
+
+**Oracle** : **8c seulement**. S7 (`sc_alias_self`) sondait déjà le `port+1`
+pour D-1 ; la sonde est généralisée en `probe_single_bind <libellé> <port>` et
+appliquée au `port+2`. Contre-preuve : en rejouant le bind `INADDR_ANY`, S7 rend
+exactement **1 FAIL** — `[port+2 (jeton)] repond sur les DEUX adresses locales`
+— le `port+1` restant vert. L'oracle discriminate donc bien, et sur la seule
+chose qu'il est censé garder.
+
+**8a et 8b n'ont aucun oracle runtime** : correction par lecture de code, pas
+par test. Rien dans le harnais ne déclenche `ENOTRECOVERABLE`, et rien ne libère
+la chaîne de l'appelant après `cdsm_init`. À industrialiser si on veut une
+vraie contre-preuve (verrou volontairement rendu impossible ; `strdup` d'un
+buffer qu'on libère ensuite).
+
+**Validation** : `make -j4` sous `-Werror` → 0 warning. `make check` **5/0**.
+Lab netns avec S7 enrichi (3 sondes) : les deux sondes de bind passent
+(`port+1` et `port+2` ne répondent que sur `10.98.0.1`).
+
+**Découverte au passage — S8 est instable, et il l'était avant ce correctif.**
+`A n'a trace aucun rejet de taille` revient environ une fois sur trois. Mesuré
+en rejouant S1+S8 en série : **8 OK / 4 KO** sur l'arbre corrigé, **2 OK / 2 KO**
+sur HEAD extrait via `git archive` et rebâti à part. La fonction S8 est
+**identique** entre les deux arbres (diff vide) et le chemin de rejet D-14
+(`refresh_shm.c:159`) est **amont** des modifications de 8a — la seule variable
+était le code de la bibliothèque, et le taux ne bouge pas.
+
+Cause : **la fenêtre d'observation est fixe, l'événement non.** Le rejet arrive
+chez A après un délai que rien ne borne — poll CRC de `update_dsm` (100 ms),
+puis `wait_for_jeton()` (dépend de l'anneau, pas de timeout), puis les
+`retry_count` de `cdsm_flush_pending_init()`. Le test, lui, fait `sleep 3` puis
+`grep`. Sur le run conservé qui passait, le rejet tombait ~1 s après l'écriture.
+*(Précision après relecture : ce n'est **pas** le `CDSM_INIT_TIMEOUT_MS=12000`
+de B qui mange la fenêtre — la boucle qui attend les deux « ready » (borne 45 s)
+l'absorbe en amont, la fenêtre de 3 s ne s'ouvrant qu'une fois les deux nœuds
+prêts. B attend bien ses 12 s, car `is_min` fait sortir A de l'attente
+d'initialisation immédiatement et que B, lui, ne recevra jamais de snapshot
+compatible.)*
+
+Aggravant, et c'est le vrai défaut de structure : quand la fenêtre est trop
+courte, la **troisième** assertion de S8 (« A n'a pas appliqué l'état de B »)
+passe **par absence** — rien n'est arrivé, donc rien n'a été appliqué. Le
+scénario ne dégrade pas en échec, il dégrade en « rien ne s'est passé et deux
+contrôles sont verts parce que rien ne s'est passé ».
+
 ## 3. Défauts encore ouverts
 
 | # | Défaut | Fichier | Priorité |
@@ -682,20 +782,26 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
    **Reste de D-13** à arbitrer (limite de débit, secret transitoire,
    séparation de domaine des 4 usages) : listé §2r, « ce que ça ne ferme
    pas ». Le plus ouvert architecturalement — concevoir avant coder.
-8. **Restes de la review (relecture de septembre) non traités** — petits
-   correctifs ciblés, chacun reproductible :
-   - **8a.** `cdsm_shm_lock()` : retour ignoré aux 4 points d'appel
+8. ~~**Restes de la review (relecture de septembre)**~~ — **traités** (voir §2s) :
+   - **8a.** ~~`cdsm_shm_lock()` : retour ignoré aux 4 points d'appel
      (`refresh_shm.c` copie snapshot entrant, `refresh_dsm.c` CRC + copie
-     avant broadcast, `jetons.c` flush). Sur échec (`-1`, cas
-     `ENOTRECOVERABLE`) la copie dans le segment part **sans protection**.
-   - **8b.** `cdsm_init` mémorise les pointeurs `token`/`cidr` de l'appelant
-     sans copie (`libcdsm.c`, affectations des globales) — dangling si
-     l'appelant libère sa chaîne après le retour. `strdup` à l'init + `free`
-     au cleanup (et attention : ces globales sont lues par tous les threads).
-   - **8c.** Listener jeton : bind `INADDR_ANY` (`jetons.c`,
-     `token_listener_thread`) — incohérent avec D-1 où les autres listeners
-     bindent l'IP locale du cluster. L'HMAC protège le contenu, mais sur un
-     CIDR loopback le port+2 répond sur toutes les alias.
+     avant broadcast, `jetons.c` flush)~~ — **fait, sans oracle runtime** : les
+     4 points d'appel honorent le `-1`, chacun avec la réaction dictée par son
+     rôle. Résidu documenté : l'epoch reste adoptée avant la copie dans
+     `refresh_shm.c` (rollback refusé à dessein).
+   - **8b.** ~~`cdsm_init` mémorise les pointeurs `token`/`cidr` de l'appelant
+     sans copie~~ — **fait, sans oracle runtime** : `strdup` à l'init, libérées
+     au cleanup. Pas de `free` des globales : les tests y affectent des
+     littéraux, d'où les pointeurs de propriété séparés.
+   - **8c.** ~~Listener jeton : bind `INADDR_ANY`~~ — **fait, avec oracle et
+     contre-preuve** : `open_token_listener()` bind l'IP locale du CIDR et
+     réessaie. Sonde `probe_single_bind` étendue au port+2 dans S7 ; rejouer
+     `INADDR_ANY` rend exactement 1 FAIL sur port+2, port+1 restant vert.
+   Baseline : `-Werror` 0 warning, `make check` **5/0**, S7 **3/0**.
+   ⚠️ **Ouvert au passage : S8 est instable ~1 fois sur 3, déjà sur HEAD**
+   (mesuré 8 OK/4 KO sur l'arbre corrigé contre 2 OK/2 KO sur HEAD) — fenêtre
+   d'observation fixe, et non une régression de 8a. Analyse §2s, à ouvrir en
+   item propre.
 9. **Faire devenir le heap-UAF de S3.1 un oracle** (voir §3) : le lab ASan
    crache un heap-use-after-free **une fois sur trois** depuis la session
    D-13, sans log conservé. Le faire tourner en boucle jusqu'à capter une pile

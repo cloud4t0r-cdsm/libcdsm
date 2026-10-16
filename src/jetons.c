@@ -95,15 +95,23 @@ void cdsm_flush_pending_init() {
     unsigned long long epoch = inst->shm_epoch;
     pthread_mutex_unlock(&inst->lock);
 
-    /* 2) Snapshot SHM sous sémaphore (hors inst->lock) */
+    /* 2) Snapshot SHM sous verrou (hors inst->lock) */
     void *copy = malloc(inst->shm_size);
     int shm_non_vide = 0;
     if (copy) {
-        cdsm_shm_lock(inst);
-        memcpy(copy, inst->shm_ptr, inst->shm_size);
-        cdsm_shm_unlock(inst);
-        for (size_t bi=0; bi < inst->shm_size; ++bi) {
-            if (((unsigned char*)copy)[bi] != 0) { shm_non_vide = 1; break; }
+        if (cdsm_shm_lock(inst) == 0) {
+            memcpy(copy, inst->shm_ptr, inst->shm_size);
+            cdsm_shm_unlock(inst);
+            for (size_t bi=0; bi < inst->shm_size; ++bi) {
+                if (((unsigned char*)copy)[bi] != 0) { shm_non_vide = 1; break; }
+            }
+        } else {
+            /* Pas de copie sans protection : ce snapshot part chez les pairs
+               comme état de référence. On n'envoie rien — obuf reste NULL et le
+               chemin « frame indisponible » remet les cibles en file, donc la
+               diffusion est reprise au tour suivant au lieu d'être perdue. */
+            free(copy);
+            copy = NULL;
         }
     }
     int sending_empty = (!shm_non_vide);
@@ -251,18 +259,109 @@ static void wait_passive_for_token() {
 }
 
 // Thread listener permanent pour le jeton (port = base + 2)
+
+/* Prépare le socket d'écoute du jeton. Retourne le fd, ou -1.
+   `verbose` : journaliser la cause de l'échec (1re tentative seulement, pour
+   ne pas noyer le log toutes les secondes).
+
+   Le listener se lie sur l'IP locale du cluster, comme ceux des données
+   (refresh_shm.c) et du handshake (D-1), et non sur INADDR_ANY. Sur un CIDR
+   loopback, INADDR_ANY faisait répondre le port+2 sur toutes les alias de la
+   machine — 127.0.0.0/8 compris. L'HMAC du frame borne le risque (il faut le
+   secret pour se faire reconnaître le jeton), mais rien ne justifie d'exposer
+   ce port ailleurs que sur l'adresse du cluster.
+   Les erreurs partent dans Log() et non plus en perror/stdio : ce thread
+   tourne dans le démon de l'appelant, dont stderr n'est pas forcément un
+   terminal — un échec muet condamnait le jeton sans laisser de trace. */
+static int open_token_listener(int verbose) {
+    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    if (sockfd == -1) {
+        if (verbose) {
+            snprintf(buff,sizeof(buff),"[jeton.c][listener] Erreur socket [%s]", strerror(errno));
+            Log(LOG_ERR,buff);
+        }
+        return -1;
+    }
+    int opt = 1; setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in addr; memset(&addr,0,sizeof(addr));
+    addr.sin_family = AF_INET; addr.sin_port = htons(port + 2);
+    /* cidr peut être NULL (thread lancé hors cdsm_init, cf. tests) :
+       find_local_ip_in_network_cidr ne teste pas NULL et partirait en
+       strncpy(dst, NULL) -> SEGV. */
+    char *local_ip = cidr ? find_local_ip_in_network_cidr(cidr) : NULL;
+    if (!local_ip) {
+        if (verbose) {
+            snprintf(buff,sizeof(buff),"[jeton.c][listener] Aucune IP locale dans le CIDR %s — listener jeton non demarre",
+                     cidr ? cidr : "(null)");
+            Log(LOG_ERR,buff);
+        }
+        close(sockfd);
+        return -1;
+    }
+    char bind_ip[INET_ADDRSTRLEN];
+    snprintf(bind_ip,sizeof(bind_ip),"%s",local_ip);
+    int conv = inet_pton(AF_INET, local_ip, &addr.sin_addr);
+    if (conv != 1) {
+        if (verbose) {
+            snprintf(buff,sizeof(buff),"[jeton.c][listener] IP locale illisible (%s) [%s]", local_ip, strerror(errno));
+            Log(LOG_ERR,buff);
+        }
+        free(local_ip);
+        close(sockfd);
+        return -1;
+    }
+    free(local_ip);
+
+    if (bind(sockfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) {
+        if (verbose) {
+            snprintf(buff,sizeof(buff),"[jeton.c][listener] Erreur bind sur %s:%d [%s]",
+                     bind_ip, port + 2, strerror(errno));
+            Log(LOG_ERR,buff);
+        }
+        close(sockfd);
+        return -1;
+    }
+    if (listen(sockfd, 16) < 0) {
+        if (verbose) {
+            snprintf(buff,sizeof(buff),"[jeton.c][listener] Erreur listen [%s]", strerror(errno));
+            Log(LOG_ERR,buff);
+        }
+        close(sockfd);
+        return -1;
+    }
+    snprintf(buff,sizeof(buff),"[jeton.c][listener] Écoute jeton prête sur %s:%d (IP locale, pas INADDR_ANY).\n",
+             bind_ip, port + 2);
+    Log(LOG_INFO,buff);
+    return sockfd;
+}
+
 void* token_listener_thread(void *arg) {
     cdsm_shm_info_t *shm_info = (cdsm_shm_info_t*)arg;
-    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
-    if (sockfd == -1) { perror("[jeton-listener] socket"); return NULL; }
-    int opt=1; setsockopt(sockfd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
-    struct sockaddr_in addr; memset(&addr,0,sizeof(addr));
-    addr.sin_family = AF_INET; addr.sin_addr.s_addr = INADDR_ANY; addr.sin_port = htons(port + 2);
-    if (bind(sockfd, (struct sockaddr*)&addr, sizeof(addr)) < 0) { perror("[jeton-listener] bind"); close(sockfd); return NULL; }
-    if (listen(sockfd, 16) < 0) { perror("[jeton-listener] listen"); close(sockfd); return NULL; }
+    /* Un listener jeton mort en silence gèle la circulation du jeton pour tout
+       le cluster : aucun nœud ne devient détenteur, plus aucune initialisation
+       de nouveau pair. Le bind peut échouer là où INADDR_ANY réussissait
+       (interface pas encore levée, IP retirée), donc on réessaie — même
+       discipline que open_handshake_listener() et ensure_listener(). */
+    int sockfd = -1, tentative = 0;
+    while (sockfd < 0) {
+        if (cdsm_global_stop || shm_info->stop_thread) return NULL;
+        sockfd = open_token_listener(tentative == 0);
+        tentative++;
+        if (sockfd < 0) {
+            if (tentative % 60 == 0) {
+                /* Rythme : 1 ligne/minute, pas 1 ligne/seconde. */
+                snprintf(buff,sizeof(buff),"[jeton.c][listener] Ecoute jeton toujours impossible apres %d tentatives (CIDR %s, port %d)",
+                         tentative, cidr ? cidr : "(null)", port + 2);
+                Log(LOG_ERR,buff);
+            }
+            /* cdsm_cleanup() fait pthread_join sur ce thread : on dort par
+               petites tranches pour que l'arret reste reactionnel meme quand
+               le bind echoue en boucle. */
+            for (int k = 0; k < 10 && !cdsm_global_stop && !shm_info->stop_thread; k++)
+                usleep(100000); /* 100 ms x 10 = 1 s */
+        }
+    }
     shm_info->token_listener_fd = sockfd;
-    snprintf(buff,sizeof(buff),"[jeton.c][listener] Écoute jeton sur %d prête.\n", port + 2);
-    Log(LOG_INFO,buff);
     while (!cdsm_global_stop && !shm_info->stop_thread) {
         fd_set rfds; FD_ZERO(&rfds); FD_SET(sockfd, &rfds);
         struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0;
@@ -270,7 +369,12 @@ void* token_listener_thread(void *arg) {
         if (sel <= 0) continue; // timeout/interruption
         struct sockaddr_in caddr; socklen_t clen=sizeof(caddr);
         int cfd = accept(sockfd, (struct sockaddr*)&caddr, &clen);
-        if (cfd < 0) { if (errno==EINTR) continue; perror("[jeton-listener] accept"); continue; }
+        if (cfd < 0) {
+            if (errno==EINTR) continue;
+            snprintf(buff,sizeof(buff),"[jeton.c][listener] Erreur accept [%s]", strerror(errno));
+            Log(LOG_ERR,buff);
+            continue;
+        }
         /* Timeout de lecture borne : ce listener est un thread UNIQUE. Une
            connexion qui se connecte puis se tait immobiliserait le read()
            pour toujours et gelerait la circulation du jeton dans tout le

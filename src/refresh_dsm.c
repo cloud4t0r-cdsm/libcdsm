@@ -129,12 +129,20 @@ void* update_dsm(void* arg) {
     while (!shm_info->stop_thread) {
         extern void cdsm_maybe_trigger_reelection();
         cdsm_maybe_trigger_reelection();
-        cdsm_shm_lock(shm_info);
-        unsigned long current_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
-        if (!previous_crc) previous_crc = current_crc;
-        cdsm_shm_unlock(shm_info);
+        /* Le CRC se lit sous verrou : sans lui l'application écrit pendant la
+           lecture et current_crc ne décrit plus aucun état valide de la SHM.
+           Verrou indisponible (ENOTRECOVERABLE) => on ne calcule rien et on ne
+           diffuse rien ce tour : changed reste faux, la boucle continue de
+           faire tourner le jeton et réessaiera au tour suivant. */
+        int verrou_ok = (cdsm_shm_lock(shm_info) == 0);
+        unsigned long current_crc = 0;
+        if (verrou_ok) {
+            current_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
+            if (!previous_crc) previous_crc = current_crc;
+            cdsm_shm_unlock(shm_info);
+        }
 
-        int changed = (current_crc != previous_crc);
+        int changed = verrou_ok && (current_crc != previous_crc);
         /*if (changed) {
             printf("Changement détecté dans la mémoire partagée !\n");
             if (shm_info->shm_size > 0) {
@@ -185,18 +193,26 @@ void* update_dsm(void* arg) {
                            il est calculé puis le contenu peut changer avant
                            l'envoi. cdsm_flush_pending_init() fait déjà ainsi. */
                         void *snapshot = malloc(shm_info->shm_size);
+                        int copie_ok = 0;
                         if (snapshot) {
-                            cdsm_shm_lock(shm_info);
-                            memcpy(snapshot, shm_info->shm_ptr, shm_info->shm_size);
-                            cdsm_shm_unlock(shm_info);
+                            if (cdsm_shm_lock(shm_info) == 0) {
+                                memcpy(snapshot, shm_info->shm_ptr, shm_info->shm_size);
+                                cdsm_shm_unlock(shm_info);
+                                copie_ok = 1;
+                            } else {
+                                snprintf(buff,sizeof(buff),
+                                         "[refresh_dsm.c][update_dsm] Verrou SHM indisponible — diffusion ignoree, reessai au tour suivant\n");
+                                Log(LOG_ERR,buff);
+                            }
+                            if (copie_ok) {
+                                // Incrémenter epoch avant diffusion
+                                pthread_mutex_lock(&shm_info->lock);
+                                shm_info->shm_epoch++;
+                                shm_info->shm_initialized = 1;
+                                pthread_mutex_unlock(&shm_info->lock);
 
-                            // Incrémenter epoch avant diffusion
-                            pthread_mutex_lock(&shm_info->lock);
-                            shm_info->shm_epoch++;
-                            shm_info->shm_initialized = 1;
-                            pthread_mutex_unlock(&shm_info->lock);
-
-                            broadcast_shm_to_cluster(snapshot, shm_info->shm_size);
+                                broadcast_shm_to_cluster(snapshot, shm_info->shm_size);
+                            }
                             free(snapshot);
                         } else {
                             snprintf(buff,sizeof(buff),
@@ -204,7 +220,11 @@ void* update_dsm(void* arg) {
                                      shm_info->shm_size);
                             Log(LOG_ERR,buff);
                         }
-                        previous_crc = current_crc;
+                        /* previous_crc n'avance que si l'image a vraiment ete
+                           capturee sous verrou. Sinon la mutation paraitrait «
+                           deja diffusee » et ne partirait jamais : le tour
+                           suivant la reverra et la diffusera. */
+                        if (copie_ok) previous_crc = current_crc;
                     }
                     release_jeton();
                 }

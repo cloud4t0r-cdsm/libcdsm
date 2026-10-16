@@ -29,6 +29,18 @@ int has_jeton = 0;
 const char *token = NULL;
 const char *cidr = NULL;
 
+/* 8b : copies possedees des chaines du cluster. cdsm_init memorisait
+   simplement les pointeurs recus : l'appelant restait libre de liberer ou
+   de recycler son buffer, alors que les 5 threads (scan, handshake,
+   recepteur SHM, diffusion, listener jeton) lisent token/cidr pendant toute
+   la vie de l'instance. La bibliotheque possede donc desormais ses propres
+   copies. Les globales token/cidr peuvent designer une chaine qu'elle n'a
+   PAS allouee — les tests unitaires y affectent des litteraux sans passer
+   par cdsm_init — donc on ne libere jamais les globales, uniquement les
+   deux pointeurs ci-dessous. */
+static char *cdsm_token_owned = NULL;
+static char *cdsm_cidr_owned = NULL;
+
 /* D-13 : secret etire (voir cdsm_common.h). Zero tant que cdsm_init n'a
    pas ete appele — les fichiers qui l'utilisent ont un repli explicite. */
 unsigned char cdsm_secret[CDSM_SECRET_SIZE] = {0};
@@ -183,9 +195,37 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
+    /* 8b : les chaines recues sont copiees (voir cdsm_token_owned). La copie
+       precede l'assignation des globales parce que les validations
+       ci-dessous loggent dans le fichier derive du token — il doit donc deja
+       designer la bonne chaine, y compris quand l'une d'elles va echouer.
+       strdup(NULL) etant indefini, un NULL est propage tel quel et refuse
+       deux lignes plus bas. */
+    char *copy_token = cl_token ? strdup(cl_token) : NULL;
+    char *copy_cidr  = cl_network ? strdup(cl_network) : NULL;
+    if ((cl_token && !copy_token) || (cl_network && !copy_cidr)) {
+        free(copy_token);
+        free(copy_cidr);
+        Log(LOG_ERR, "[libcdsm.c][cdsm_init] Allocation des chaines du cluster impossible — initialisation refusée.");
+        return NULL;
+    }
+
     CDSM_GLOBALS_WRLOCK();
-    token=cl_token;
-    cidr=cl_network;
+    /* La copie precedente n'est liberee que si aucune instance n'est
+       active : les threads de l'instance en cours lisent token/cidr sous le
+       rwlock et leur retirer la chaine sous le pied serait un
+       use-after-free. Un second cdsm_init sans cdsm_cleanup n'est pas un
+       usage supporte — on fuit alors les chaines precedentes. Apres un
+       cdsm_cleanup correct, les pointeurs possedes sont deja a NULL et ce
+       free est sans effet. */
+    if (!cdsm_current_instance) {
+        free(cdsm_token_owned);
+        free(cdsm_cidr_owned);
+        cdsm_token_owned = copy_token;
+        cdsm_cidr_owned = copy_cidr;
+    }
+    token=copy_token;
+    cidr=copy_cidr;
     port=cl_port;
     has_jeton=0;
     CDSM_GLOBALS_WRUNLOCK();
@@ -606,8 +646,20 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
         }
         free(shm_info); // Libérer le tableau des ips du cluster
         }
-    /* D-13 : effacer le secret étiré quand le cluster se ferme (le token
-       brut est la propriété de l'appelant, on n'y touche pas). */
+    /* 8b : les 5 threads sont joints, plus personne ne lit token/cidr. On
+       ne detache que ce qui designe nos propres copies — un appelant (ou un
+       test) a pu y affecter entre-temps une chaine qui ne nous appartient
+       pas : la liberer serait un free() sur de la memoire d'autrui. */
+    CDSM_GLOBALS_WRLOCK();
+    if (token == cdsm_token_owned) token = NULL;
+    if (cidr == cdsm_cidr_owned) cidr = NULL;
+    free(cdsm_token_owned); cdsm_token_owned = NULL;
+    free(cdsm_cidr_owned); cdsm_cidr_owned = NULL;
+    CDSM_GLOBALS_WRUNLOCK();
+    /* D-13 : effacer le secret étiré quand le cluster se ferme. Depuis 8b
+       la bibliotheque possede une copie du token (liberee au-dessus) ; la
+       chaine d'origine reste la propriete de l'appelant et n'est pas
+       nettoyee. */
     OPENSSL_cleanse(cdsm_secret, sizeof(cdsm_secret));
     pthread_rwlock_destroy(&cdsm_globals_rwlock);
 }

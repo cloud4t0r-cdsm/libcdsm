@@ -46,6 +46,11 @@ static int connect_local(int p) {
 
 int main(void) {
     token = "LISTENTEST";
+    /* 8c : le listener jeton ne se lie plus a INADDR_ANY mais a l'IP locale
+       du CIDR. Sans cidr, find_local_ip_in_network_cidr() partirait en
+       strncpy(dst, NULL) ; avec 127.0.0.0/8 il rend 127.0.0.1, exactement
+       l'adresse que connect_local() va chercher. */
+    cidr  = "127.0.0.0/8";
     port  = LISTEN_PORT - 2;
     has_jeton = 0;
     cdsm_global_stop = 0;
