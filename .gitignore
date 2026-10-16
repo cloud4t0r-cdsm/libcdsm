@@ -1,6 +1,7 @@
 sample
 *.log
 *.err
+.qwen/
 
 # Sauvegardes d'editeur et fichiers de secours
 *~
@@ -60,3 +61,7 @@ tests/unit/test_token_listener
 tests/unit/test_init_fail_threads
 tests/netns/cdsm_lab
 tests/netns/conn_probe
+
+#Ignore vscode AI rules
+.github/instructions/codacy.instructions.md
+
