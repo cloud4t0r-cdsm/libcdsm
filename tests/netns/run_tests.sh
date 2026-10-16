@@ -68,6 +68,25 @@ wait_for() {  # fichier motif timeout_s  -> 0 si trouve
 
 count_in() { grep -cE "$2" "$1" 2>/dev/null || echo 0; }
 
+# Le nom du fichier de log n'est pas connu d'avance : depuis D-11 c'est
+# libcdsmlog_<sha256-du-token>.{log,err} (logs.c:44) — ni le pid du noeud, ni le
+# token en clair ne permettent de le construire. D'ou le glob, et ce compteur.
+count_glob() { cat "$1"/libcdsmlog_*.err "$1"/libcdsmlog_*.log 2>/dev/null | grep -cE "$2"; }
+
+# wait_for sur un glob de logs, avec ligne de base : le fichier etant nomme par
+# hash du token, il est REUTILISE entre relances du meme noeud dans un meme WORK
+# (S8 relance A et B). Une simple recherche de presence pourrait donc valider le
+# test sur une ligne laissee par un scenario precedent : on attend une occurrence
+# NOUVELLE (> baseline), comme le fait deja S6 avec count_in.
+wait_for_glob() {  # repertoire motif timeout_s [baseline]  -> 0 si occurrence nouvelle
+    local d=$1 pat=$2 t=$3 base=${4:-0} i=0
+    while [ "$i" -lt $((t*5)) ]; do
+        [ "$(count_glob "$d" "$pat")" -gt "$base" ] && return 0
+        sleep 0.2; i=$((i+1))
+    done
+    return 1
+}
+
 # --- topologie ---------------------------------------------------------------
 topo_up() {
     unshare -n sleep 1200 & APID=$!
@@ -466,30 +485,40 @@ sc_alias_self() {
         dump_node_dir "$W7"
     fi
 
-    # --- Observation 2 : sur quelles adresses le listener repond-il ? --------
+    # --- Observation 2 : sur quelles adresses les listeners repondent-ils ? --
     # Preuve directe du bind : seule l'IP sur laquelle le noeud ecoute doit
-    # accepter une connexion TCP sur port+1.
-    local ip rc listening=""
-    for ip in "$IP_A" "$IP_B"; do
-        # La sonde DOIT tourner dans le net namespace : lancee depuis
-        # l'exterieur, elle n'atteint pas le noeud (le namespace est clos) et
-        # le test jugerait un listener parfaitement sain de casse.
-        $c7 "$PROBE" "$ip" "$((PORT7 + 1))" 2000 >/dev/null 2>&1
-        rc=$?
-        if [ $rc -eq 0 ]; then listening="$listening $ip"; fi
-    done
-    listening="${listening# }"
-    info "adresses du CIDR acceptant une connexion sur port+1 :${listening:- (aucune)}"
-
-    if [ -z "$listening" ]; then
-        ko "le listener ne repond sur aucune adresse : test non concluant (listener casse ?)"
-        dump_node_dir "$W7"
-    elif [ "$listening" = "$IP_A $IP_B" ]; then
-        ko "le listener repond sur les DEUX adresses locales : bind trop large (D-1)"
-        dump_node_dir "$W7"
-    else
-        ok "le listener n'ecoute qu'une seule adresse ($listening)"
-    fi
+    # accepter une connexion TCP. Deux listeners, deux cibles :
+    #   port+1 (handshake) : cible D-1 ;
+    #   port+2 (jeton)     : cible 8c, qui bindait INADDR_ANY comme le
+    #     precedent. Le harnais doit prouver que le correctif ne s'est pas
+    #     arrete au seul handshake : sans lui la sonde sur l'alias $IP_B
+    #     accepte la connexion, donc le jeton est reclamable hors du cluster.
+    local ip rc listening
+    probe_single_bind() {   # probe_single_bind <libelle> <port>
+        local lbl=$1 p=$2
+        listening=""
+        for ip in "$IP_A" "$IP_B"; do
+            # La sonde DOIT tourner dans le net namespace : lancee depuis
+            # l'exterieur, elle n'atteint pas le noeud (le namespace est clos) et
+            # le test jugerait un listener parfaitement sain de casse.
+            $c7 "$PROBE" "$ip" "$p" 2000 >/dev/null 2>&1
+            rc=$?
+            if [ $rc -eq 0 ]; then listening="$listening $ip"; fi
+        done
+        listening="${listening# }"
+        info "adresses du CIDR acceptant une connexion sur $lbl :${listening:- (aucune)}"
+        if [ -z "$listening" ]; then
+            ko "[$lbl] ne repond sur aucune adresse : test non concluant (listener casse ?)"
+            dump_node_dir "$W7"
+        elif [ "$listening" = "$IP_A $IP_B" ]; then
+            ko "[$lbl] repond sur les DEUX adresses locales : bind trop large (INADDR_ANY)"
+            dump_node_dir "$W7"
+        else
+            ok "[$lbl] n'ecoute qu'une seule adresse ($listening)"
+        fi
+    }
+    probe_single_bind "port+1 (handshake)" "$((PORT7 + 1))"
+    probe_single_bind "port+2 (jeton)" "$((PORT7 + 2))"
 
     kill -9 "$npid" 2>/dev/null; disown "$npid" 2>/dev/null || true
     wait "$npid" 2>/dev/null || true
@@ -527,18 +556,26 @@ sc_size_mismatch() {
     # du payload de 192 : troncature silencieuse, l'etat de B « passait ».
     # Avec le correctif : rejet trace avant dechiffrement, rien n'est applique.
     node_send B "w bbbb B-taille-differente"
-    sleep 3
-    if grep -q 'taille SHM incompatible' "$WORK"/A/libcdsmlog_*.err 2>/dev/null; then
+    local base_rejet; base_rejet=$(count_glob "$WORK/A" 'taille SHM incompatible')
+    # Fenetre bornee par l'evenement, pas par une duree fixe. Le delai d'arrivee
+    # du rejet n'est borne par rien cote bibliotheque : poll CRC de update_dsm
+    # (100 ms), wait_for_jeton() (sans timeout), retries de cdsm_flush_pending_init.
+    # Un « sleep 3 » fixe faisait echouer le test quand l'evenement arrivait a
+    # 3,5 s — et rendait la verification « A n'a pas applique » VRAIE PAR ABSENCE,
+    # ce qui laissait passer un scenario ou rien ne s'est passe du tout.
+    if wait_for_glob "$WORK/A" 'taille SHM incompatible' 20 "$base_rejet"; then
         ok "A a trace le rejet (taille SHM incompatible)"
+        # Verifie seulement si le rejet a ete observe : sinon « pas applique »
+        # ne prouverait rien (c'etait le cas quand la fenetre etait trop courte).
+        node_send A "r"; sleep 1
+        if grep -qE 'word=0x0000BBBB' "$WORK/A/node.log"; then
+            ko "A a applique l'etat de B malgre les tailles differentes -> troncature silencieuse"
+        else
+            ok "A n'a pas applique l'etat de B (pas de troncature silencieuse)"
+        fi
     else
-        ko "A n'a trace aucun rejet de taille"
-    fi
-
-    node_send A "r"; sleep 1
-    if grep -qE 'word=0x0000BBBB' "$WORK/A/node.log"; then
-        ko "A a applique l'etat de B malgre les tailles differentes -> troncature silencieuse"
-    else
-        ok "A n'a pas applique l'etat de B (pas de troncature silencieuse)"
+        ko "A n'a trace aucun rejet de taille (attendu <=20 s)"
+        dump_node A 40
     fi
 }
 

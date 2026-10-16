@@ -621,6 +621,42 @@ passe **par absence** — rien n'est arrivé, donc rien n'a été appliqué. Le
 scénario ne dégrade pas en échec, il dégrade en « rien ne s'est passé et deux
 contrôles sont verts parce que rien ne s'est passé ».
 
+### S8 durci — fenêtre bornée par l'événement, plus par `sleep 3`
+
+Traité dans la foulée (harnais seul, aucun changement de bibliothèque).
+
+`wait_for` ne sait attendre qu'**un** fichier, or le nom des logs est un
+`sha256` du token (`logs.c:44`) : deux aides ajoutées à côté de lui —
+`count_glob` (compte sur le glob) et `wait_for_glob` (attend une occurrence
+**nouvelle**, ligne de base en paramètre). La ligne de base n'est pas du décor :
+le fichier étant nommé par hash du token, il est **réutilisé entre relances** du
+même nœud dans un même `WORK`, et S8 relance A et B — une recherche de simple
+présence aurait pu se valider sur une ligne laissée par un scénario précédent.
+C'est l'idiome de S6 (`before=$(count_in …)`) transposé au glob.
+
+S8 appelle maintenant `wait_for_glob "$WORK/A" 'taille SHM incompatible' 20
+"$base_rejet"`, et la vérification « A n'a pas appliqué » n'est **plus évaluée
+que si le rejet a été observé** : c'est ce qui ferme la fenêtre du vrai défaut.
+
+**Oracle : 6 rejeux de S1+S8 → 6 OK / 0 KO** (contre ~2/3 avant), et suite
+netns complète **19 PASS / 0 FAIL**. *(Le total de contrôles passe de 18 à 19 :
+le +1 vient de la troisième sonde de bind ajoutée à S7 dans le travail 8c, pas
+de S8, qui émet toujours 3 contrôles.)*
+
+**Contre-preuve** (le test doit encore tomber si la protection disparaît) : le
+garde D-14 de `refresh_shm.c:150` est rendu conditionnel à
+`getenv("CDSM_D14_OFF")` — contrôle runtime, pas `&& 0`, que `-Wlogical-op`
+refuserait sous `-Werror`. Même binaire, deux bras :
+
+* `CDSM_D14_OFF=1` → **FAIL** `A n'a tracé aucun rejet de taille` ;
+* garde actif → **PASS** sur les trois contrôles.
+
+Le garde temporaire a été retiré, `refresh_shm.c` restauré à l'identique
+(0 occurrence de `CDSM_D14_OFF`), rebâti sous `-Werror` (0 warning) et
+`make check` revérifié **5/0**.
+
+---
+
 ## 3. Défauts encore ouverts
 
 | # | Défaut | Fichier | Priorité |
@@ -797,11 +833,11 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
      contre-preuve** : `open_token_listener()` bind l'IP locale du CIDR et
      réessaie. Sonde `probe_single_bind` étendue au port+2 dans S7 ; rejouer
      `INADDR_ANY` rend exactement 1 FAIL sur port+2, port+1 restant vert.
-   Baseline : `-Werror` 0 warning, `make check` **5/0**, S7 **3/0**.
-   ⚠️ **Ouvert au passage : S8 est instable ~1 fois sur 3, déjà sur HEAD**
-   (mesuré 8 OK/4 KO sur l'arbre corrigé contre 2 OK/2 KO sur HEAD) — fenêtre
-   d'observation fixe, et non une régression de 8a. Analyse §2s, à ouvrir en
-   item propre.
+   Baseline : `-Werror` 0 warning, `make check` **5/0**, S7 **3/0**. Au
+   passage, **S8 était instable ~1 fois sur 3, déjà sur HEAD** (mesuré 8 OK/4 KO
+   corrigé contre 2 OK/2 KO sur HEAD) — **depuis clos** : le scénario attend
+   désormais l'événement au lieu de dormir 3 s (6 OK/0 KO, contre-preuve
+   faite) — voir §2s.
 9. **Faire devenir le heap-UAF de S3.1 un oracle** (voir §3) : le lab ASan
    crache un heap-use-after-free **une fois sur trois** depuis la session
    D-13, sans log conservé. Le faire tourner en boucle jusqu'à capter une pile
