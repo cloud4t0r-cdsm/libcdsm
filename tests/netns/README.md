@@ -31,7 +31,7 @@ créés *depuis* netns A : on ne peut pas créer de device dans un netns hérit�
 
 ```sh
 cd libcdsm/tests/netns
-./run_tests.sh              # tous les scénarios (~7 min)
+./run_tests.sh              # tous les scénarios (~8 min)
 ./run_tests.sh S1 S6        # sélection
 CDSM_LAB_KEEP=1 ./run_tests.sh    # conserve le workdir pour inspection
 ```
@@ -68,6 +68,7 @@ burst <n> <delay_ms> <us> <who>
                          motif (0 = instantané) ; <delay_ms> = pause entre
                          deux écritures
 r                        rapport immédiat
+t                        compteurs d'observabilité (sent/recv/rej/dec/echo)
 s <ms>                   dort <ms> en continuant d'observer
 q                        arrêt propre
 ```
@@ -76,6 +77,7 @@ Sortie :
 
 ```
 LAB <label> <event> seq=.. word=0x.. who=.. pat=.. coherent=<0|1> torn=<n> epoch=.. init=..
+LAB <label> stats sent=.. recv=.. rej=.. dec=.. echo=..
 ```
 
 `epoch` et `shm_initialized` sont lus sous `h->lock` : ce sont des champs
@@ -120,13 +122,17 @@ de lectures non verrouillées qui voient un motif mélangé dans ces conditions.
 | **S2** | Pureté de topologie : aucune IP hors CIDR dans les logs (contrôle D-1). |
 | **S3** | `kill -9` + **relance immédiate** (< intervalle de scan ~10 s). Vérifie la détection par iid. |
 | **S4** | **Contrôle** : `kill -9` + attente de 2 scans (> 20 s) avant relance. |
-| **S6** | **Lecture déchirée** (D-3) : A martèle la SHM, B vérifie que le motif reçu est toujours homogène. |
+| **S6** | **Lecture déchirée** (D-3) : A martèle la SHM, B vérifie que le motif reçu est toujours homogène. Vérifie aussi `echo > 0` (R-10 : B ne re-diffuse pas les états reçus). |
+| **S7** | Alias locaux (D-1) : un nœud, deux adresses dans le CIDR ; il ne doit s'enregistrer qu'une fois et n'écouter que sur l'IP canonique. |
+| **S8** | Tailles SHM différentes (D-14) : B relancé avec un segment plus grand ; A doit tracer le rejet et ne rien appliquer. |
+| **S9** | Client muet sur le listener de données (R-2) : il se connecte et n'envoie rien ; A doit quand même recevoir un snapshot de B après le timeout. |
+| **S10** | Mort du détenteur du jeton (R-3) : A est figé (SIGSTOP) alors que B attend le jeton ; après purge de A au scan, B doit se réattribuer le jeton. A est relancé (SIGCONT) avant S5. |
 | **S5** | Arrêt propre. **Doit rester le dernier** : il arrête les deux nœuds, sinon les scénarios suivants tourneraient avec des processus morts et leurs assertions seraient *vacuously* vraies. |
 
-## Résultats (2026-10-03)
+## Résultats (2026-11-27)
 
 ```
-PASS : 13
+PASS : 25
 FAIL : 0
 ```
 
@@ -142,6 +148,9 @@ rejoué contre une bibliothèque compilée **avec le défaut réintroduit** :
 |---|---|---|
 | **S3** (détection iid) | PASS | **FAIL** — B bloqué 30 s dans `cdsm_init`, `epoch=1` pendant que le pair est à `epoch=5` |
 | **S6** (lecture déchirée) | 0 déchirure / 159 réceptions | **52 déchirures / ~110 réceptions** — `pat=36363636363535` (7 octets à `0x36`, un à `0x35`) |
+| **S9** (client muet, R-2) | 2 PASS (A reçoit B malgré le client muet) | **1 FAIL** — A reste bloqué > 12 s, aucun snapshot |
+| **S10** (mort du détenteur, R-3) | 3 PASS (B reprend le jeton) | **2 FAIL** — B reste bloqué, `token=0` |
+| **S6** (`echo`, R-10) | `echo > 0` | **1 FAIL** — `echo=0`, les états reçus sont re-diffusés |
 | **test_protocol** (SIGPIPE) | 11 PASS | **FAIL** — « SIGPIPE a ete delivre au handler » |
 
 Méthode : recompiler la lib avec le correctif annulé dans un répertoire
@@ -156,12 +165,10 @@ seulement le résultat — sinon il passerait aussi bien avec le seul timeout.
 
 ## Limites connues
 
-- **D-1 n'est pas couvert.** Chaque netns ne contient que `lo` + sa veth, donc
-  aucun alias loopback dans le CIDR : le défaut ne peut pas se manifester. Il
-  faudrait un CIDR contenant des alias, ou deux IP sur la même interface.
 - **D-6 n'est pas exerçable** : `/dev/shm` est privé par nœud, donc un nœud ne
   peut pas démonter le segment d'un pair local. Ce qui est vérifié en
-  revanche : les noms portent le port (`cdsm_shm_<token>_<port>`).
+  revanche : les noms sont dérivés du secret et du port
+  (`cdsm_shm_<empreinte>_<port>`).
 - **Collision d'epoch** (nœud relancé qui écrit avant tout push alors que le
   pair est à `epoch=2`) non couverte : difficile à garantir l'alignement exact
   sans instrumentation. C'est le risque résiduel le plus sérieux — divergence

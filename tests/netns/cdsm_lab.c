@@ -31,6 +31,7 @@
  *                            ecrit n fois, pattern octet par octet, us = delai
  *                            entre octets (0 = ecriture instantanee)
  *   r                        rapport immediat
+ *   t                        compteurs d'observabilite (sent/recv/rej/dec/echo)
  *   s <ms>                   dort <ms> en continuant d'observer
  *   q                        arret propre
  *
@@ -59,6 +60,8 @@ typedef struct {
     unsigned char      pad[PAD_SIZE];
     unsigned char      pattern[PAT_N];
 } lab_shm_t;
+
+extern int has_jeton;   /* global libcdsm, lecture indicative pour le harnais */
 
 static cdsm_shm_info_t *H;
 static const char *LBL;
@@ -207,6 +210,13 @@ int main(int argc, char **argv) {
                 }
                 case 'r':
                     observe(&cur); emit("r", &cur); prev = cur;
+                    break;
+                case 't':
+                    printf("LAB %s stats sent=%lu recv=%lu rej=%lu dec=%lu echo=%lu token=%d\n",
+                           LBL, H->stat_snapshots_sent, H->stat_snapshots_recv,
+                           H->stat_frames_rejected, H->stat_decrypt_fail,
+                           H->stat_echo_skipped, has_jeton);
+                    fflush(stdout);
                     break;
                 case 's': {
                     int ms = 0;

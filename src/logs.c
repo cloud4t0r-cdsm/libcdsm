@@ -13,6 +13,9 @@
 
 void Log(unsigned short int mode,char *message);
 
+/* R-29 : désactivable pour les harnais (fuzzing/benchmarks). */
+int cdsm_log_silent = 0;
+
 /* R-16 : lockf()/fcntl sont des verrous PAR PROCESSUS : ils ne sérialisent
    pas les threads d'un même démon. Ce mutex protège l'écriture entre threads ;
    le lockf reste utile entre processus. */
@@ -50,6 +53,8 @@ void Log(unsigned short int mode, char *message)
   char  log_file[BUFLEN2+1];
   unsigned char token_hash[32];
   char token_hash_hex[65];
+
+  if (cdsm_log_silent) return;
 
   pthread_mutex_lock(&log_mtx);
 

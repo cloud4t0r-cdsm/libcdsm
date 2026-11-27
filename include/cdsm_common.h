@@ -102,6 +102,10 @@ extern int cdsm_relection_in_progress;
 /* Drapeau d'arrêt global pour threads blocants */
 extern volatile int cdsm_global_stop;
 
+/* R-29 : coupe-circuit de journalisation pour les harnais (fuzzing,
+   benchmarks). Vaut 0 en usage normal ; mis à 1, Log() rend immédiatement. */
+extern int cdsm_log_silent;
+
 /* Prototypes threads internes (utilisés uniquement par libcdsm.c) */
 extern void* update_dsm(void*);
 extern void* update_shm(void*);

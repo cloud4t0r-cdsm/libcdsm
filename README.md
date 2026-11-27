@@ -88,8 +88,11 @@ Lancer deux nœuds de test sur un /24 local (ex : `192.168.1.0/24`).
   netns (namespaces réseau) :
 
 ```sh
-cd build/tests/netns && ./run_tests.sh      # 8 scénarios, 19 assertions
+cd build/tests/netns && ./run_tests.sh      # 10 scénarios, 25 assertions
 ```
+
+Fuzzing du parseur de trame (transport, header crypto/GCM, aller-retour) :
+voir `tests/fuzz/README.md` (build libFuzzer + mode fichier).
 
 Sur deux machines réelles, même token / même réseau / même port :
 
@@ -1040,7 +1043,7 @@ Action:
 
 - **Durcissement 2026-11-27, P0/P1 (hors protocole, v4 inchangé)** : `cdsm_cleanup()` remet `cdsm_current_instance` à `NULL` (plus d'UAF ni de fuite au second init) ; timeout de lecture et borne d'allocation sur le listener de snapshots ; ré-élection réévaluée pendant l'attente du jeton et repli si l'IP locale manque de la table ; epoch capturée sous verrou avant diffusion ; rejets de trame journalisés ; un scan vide ne purge plus la table des pairs ; validation du port et de `shm_size` ; compteur `token_fail_count` journalisé (plus de tableau mort). Tests : 9 programmes `make check`, netns 19/0.
 - **Durcissement 2026-11-27, P2** : plus d'écho de broadcast (CRC de l'état distant mémorisé) ; header crypto en little-endian explicite ; nom de segment dérivé d'une empreinte du secret (le token n'apparaît plus dans `/dev/shm`) ; parsing CIDR strict ; `cdsm_peer_min_ip()` et `min_ip` copiés sous verrou ; OOM `strdup` ; logs sérialisés entre threads, rotation 10 Mio, `O_NOFOLLOW`/`FD_CLOEXEC` ; `cdsm_init` sans fuite sur échec et second init refusé ; `sample.c` verrouillé. Tests : `test_protocol` 47 assertions, netns 19/0.
-- **Quick wins 2026-11-27** : tri IP **numérique** (plus lexicographique) ; header `epoch`/`orig_size` authentifié en **AAD GCM** → **protocole v5**, montée coordonnée requise ; `perror` restants remplacés par `Log` ; backoff de jeton (pairs en échec sautés, `connect()` non bloquant, `fail_count` préservé entre scans) ; compteurs d'observabilité (snapshots envoyés/reçus, trames rejetées, échecs GCM, échos évités) journalisés au cleanup. Tests : `test_protocol` 48 assertions, `test_peers_scan` tri/backoff.
+- **Quick wins 2026-11-27** : tri IP **numérique** (plus lexicographique) ; header `epoch`/`orig_size` authentifié en **AAD GCM** → **protocole v5**, montée coordonnée requise ; `perror` restants remplacés par `Log` ; backoff de jeton (pairs en échec sautés, `connect()` non bloquant, `fail_count` préservé entre scans) ; compteurs d'observabilité (snapshots envoyés/reçus, trames rejetées, échecs GCM, échos évités) journalisés au cleanup ; scénarios netns S9 (client muet, R-2) et contrôle d'écho R-10 dans S6 ; harnais de fuzzing `tests/fuzz`. Tests : `test_protocol` 48 assertions, `test_peers_scan` tri/backoff, netns 25/0.
 - Scan initial synchronisé dans `cdsm_init` (réduction latence de découverte).
 - Suppression de l'auto-initialisation « seul après premier scan » ; initialisation locale seulement après mutation réelle ou snapshot.
 - Incrément de l'epoch désormais effectué aussi en mode solo lors de la première mutation.

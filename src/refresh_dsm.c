@@ -162,7 +162,10 @@ void* update_dsm(void* arg) {
                 shm_info->remote_crc_valid = 0;
             }
             pthread_mutex_unlock(&shm_info->lock);
-            if (current_remote) previous_crc = current_crc;
+            if (current_remote) {
+                __sync_fetch_and_add(&shm_info->stat_echo_skipped, 1);
+                previous_crc = current_crc;
+            }
         }
 
         int changed = verrou_ok && !current_remote && (current_crc != previous_crc);

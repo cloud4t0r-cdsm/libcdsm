@@ -66,6 +66,11 @@ static void run_cycle(const char *token, int port, const char *label) {
         printf("  SKIP segment SHM non listable (/dev/shm)\n");
     }
 
+    /* R-20 : cleanup(NULL) sur une instance vivante ne doit ni libérer les
+       chaînes ni détruire le rwlock utilisés par les threads. */
+    cdsm_cleanup(NULL);
+    check(cdsm_get_epoch() != 0, "cleanup(NULL) sur instance vivante laisse l'instance active");
+
     cdsm_cleanup(h);
 
     /* R-1 : plus aucune instance active. */
@@ -93,6 +98,12 @@ int main(void) {
        possession des nouvelles copies token/CIDR (fuite) et le cleanup
        libere des pointeurs perimes. */
     run_cycle("CLEANUPGLOBAL2", 29670, "second cdsm_init apres cleanup");
+
+    /* R-20/R-18 : cleanup(NULL) répété après destruction du rwlock — ne doit
+       ni re-détruire le rwlock ni toucher à des chaînes déjà libérées. */
+    cdsm_cleanup(NULL);
+    cdsm_cleanup(NULL);
+    check(1, "double cleanup(NULL) sans crash");
 
     printf("  ---- %d FAIL ----\n", fails);
     return fails == 0 ? 0 : 1;

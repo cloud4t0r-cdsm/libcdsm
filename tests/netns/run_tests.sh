@@ -372,6 +372,20 @@ sc_torn_read() {
     node_send B "r"
     sleep 2
 
+    # R-10 : B ne doit pas re-diffuser les etats recus. Le compteur est
+    # expose par l'agent (`t`) ; sans le correctif, un snapshot recu etait
+    # traite comme une mutation locale et echo=0.
+    node_send B "t"
+    wait_for "$WORK/B/node.log" 'LAB B stats' 8 || true
+    local echo_n
+    echo_n=$(grep -oE 'LAB B stats .* echo=[0-9]+' "$WORK/B/node.log" | tail -1 | sed -E 's/.* echo=([0-9]+)/\1/')
+    echo_n=${echo_n:-0}
+    if [ "${echo_n:-0}" -gt 0 ]; then
+        ok "R-10 : B n'a pas re-diffuse les etats recus (echo=$echo_n)"
+    else
+        ko "R-10 : aucun echo evite (echo=0) — les snapshots recus sont peut-etre re-diffuses"
+    fi
+
     # grep -c sort 0 ET retourne 1 : ne pas ajouter '|| echo 0' (sinon "0\n0").
     local torn_b torn_a rx_b
     torn_b=$(grep -c 'LAB B torn ' "$WORK/B/node.log" 2>/dev/null; true)
@@ -394,6 +408,139 @@ sc_torn_read() {
         ko "B n'a recu aucune mutation : la salve n'a pas ete diffusee, test non concluant"
         dump_node B
     fi
+}
+
+# =============================================================================
+#  S9 : client muet sur le listener de donnees (R-2)
+# =============================================================================
+#  Le listener de snapshots est mono-thread. Avant R-2, un client qui se
+#  connecte sur `port` puis n'envoie rien bloquait recv() indefiniment : plus
+#  aucun snapshot n'etait recu par le noeud. SO_RCVTIMEO (5 s) doit le liberer.
+sc_silent_listener() {
+    say "S9 - client muet sur le listener de donnees (R-2)"
+    if [ ! -d "$WORK/A" ] || ! node_alive A || ! node_alive B; then
+        ko "S9 depend de S1 (A et B doivent tourner)"; return
+    fi
+    local HOLD="$WORK/silent_hold"
+    if [ ! -x "$HOLD" ]; then
+        gcc -O1 -Wall -Wextra -o "$HOLD" "$HERE/silent_hold.c" \
+            || { ko "compilation de silent_hold"; return; }
+    fi
+
+    # Le client tourne DANS le netns A pour joindre 10.99.0.1:PORT.
+    # 30 s > fenêtre de test (12 s) : sans timeout de lecture, A resterait
+    # bloqué au-delà de la fenêtre et S9 échouerait au lieu de passer au
+    # moment où le client rend la main.
+    a "$HOLD" 10.99.0.1 "$PORT" 30 >"$WORK/silent.log" 2>&1 &
+    local hold_pid=$!
+    local t0=$SECONDS
+    while [ $((SECONDS-t0)) -lt 5 ]; do
+        grep -q 'connected' "$WORK/silent.log" 2>/dev/null && break
+        sleep 0.1
+    done
+    if ! grep -q 'connected' "$WORK/silent.log" 2>/dev/null; then
+        ko "le client muet n'a pas pu se connecter au listener de donnees"
+        kill "$hold_pid" 2>/dev/null || true
+        wait "$hold_pid" 2>/dev/null || true
+        return
+    fi
+    info "client muet connecte a 10.99.0.1:$PORT"
+    sleep 1   # laisser A accepter et se bloquer sur l'en-tete
+
+    # Valeur unique pour ce scenario (S1/S3/S4/S6 utilisent d'autres mots).
+    node_send B "w 2222 bob"
+    if wait_for "$WORK/A/node.log" 'word=0x00002222' 12; then
+        ok "A a recu B malgre le client muet (timeout du listener)"
+    else
+        ko "A est reste bloque sur le client muet : aucun snapshot recu en 12 s"
+        dump_node A
+    fi
+    kill "$hold_pid" 2>/dev/null || true
+    wait "$hold_pid" 2>/dev/null || true
+    ok "le client muet a ete libere"
+}
+
+# =============================================================================
+#  S10 : mort du détenteur du jeton (R-3)
+# =============================================================================
+#  A est l'IP minimale et détient le jeton. On fige A (SIGSTOP : tous ses
+#  threads s'arrêtent, y compris ses listeners), B attend le jeton. Après le
+#  scan qui purge A, B devient seul/minimal et doit se réattribuer le jeton.
+#  Avant le correctif, B restait bloqué à vie dans wait_passive_for_token().
+#  A est relancé (SIGCONT) à la fin pour ne pas casser S5.
+sc_token_holder_death() {
+    say "S10 - mort du détenteur du jeton (R-3)"
+    if [ ! -d "$WORK/A" ] || ! node_alive A || ! node_alive B; then
+        ko "S10 depend de S1 (A et B doivent tourner)"; return
+    fi
+
+    local base a_tok b_tok attempt i
+
+    # Amener A détenteur et B en attente. Le jeton tourne vite (~100 ms) ;
+    # on interroge les stats de l'agent jusqu'à voir A=1 / B=0.
+    for attempt in 1 2 3; do
+        a_tok=""; b_tok=""
+        for i in $(seq 1 30); do
+            node_send A "t"; node_send B "t"; sleep 0.2
+            a_tok=$(grep -oE 'LAB A stats .* token=[01]' "$WORK/A/node.log" 2>/dev/null \
+                    | tail -1 | sed -E 's/.* token=([01])/\1/')
+            b_tok=$(grep -oE 'LAB B stats .* token=[01]' "$WORK/B/node.log" 2>/dev/null \
+                    | tail -1 | sed -E 's/.* token=([01])/\1/')
+            [ "${a_tok:-0}" = "1" ] && [ "${b_tok:-0}" = "0" ] && break
+        done
+        if [ "${a_tok:-0}" != "1" ] || [ "${b_tok:-0}" != "0" ]; then
+            ko "S10 : impossible d'observer A=detenteur / B=attente (A=${a_tok:-?} B=${b_tok:-?})"
+            return
+        fi
+
+        if ! kill -STOP "$NODE_PID_A" 2>/dev/null; then
+            ko "S10 : impossible de figer A (SIGSTOP)"
+            return
+        fi
+        sleep 0.5
+        # Si B a recupere le jeton entre l'observation et le STOP, on relance
+        # A et on retente : le test doit partir d'un B en attente.
+        node_send B "t"; sleep 0.5
+        b_tok=$(grep -oE 'LAB B stats .* token=[01]' "$WORK/B/node.log" 2>/dev/null \
+                | tail -1 | sed -E 's/.* token=([01])/\1/')
+        if [ "${b_tok:-0}" = "0" ]; then
+            break
+        fi
+        kill -CONT "$NODE_PID_A" 2>/dev/null
+        sleep 1
+    done
+
+    if [ "${b_tok:-0}" != "0" ]; then
+        ko "S10 : B detient deja le jeton au moment du STOP, test non concluant"
+        kill -CONT "$NODE_PID_A" 2>/dev/null
+        return
+    fi
+    ok "A fige alors que B attend le jeton"
+
+    # Ligne de base prise APRÈS le STOP : seules les occurrences postérieures
+    # à la disparition de A comptent.
+    base=$(count_glob "$WORK/B" 'Aucun/unique')
+
+    # Après le scan qui purge A (<= 10 s), B doit se réattribuer le jeton.
+    if wait_for_glob "$WORK/B" 'Aucun/unique' 18 "$base"; then
+        ok "B a repris le jeton apres la disparition du detenteur"
+    else
+        ko "B est reste bloque sans jeton apres la mort du detenteur (R-3)"
+        dump_node B
+    fi
+
+    node_send B "t"; sleep 0.5
+    b_tok=$(grep -oE 'LAB B stats .* token=[01]' "$WORK/B/node.log" 2>/dev/null \
+            | tail -1 | sed -E 's/.* token=([01])/\1/')
+    if [ "${b_tok:-0}" = "1" ]; then
+        ok "B se declare detenteur du jeton (token=1)"
+    else
+        ko "B ne se declare pas detenteur apres la re-election (token=${b_tok:-?})"
+    fi
+
+    # Rendre A a S5 : SIGCONT, puis laisser une rotation se faire.
+    kill -CONT "$NODE_PID_A" 2>/dev/null
+    sleep 1
 }
 
 # =============================================================================
@@ -615,7 +762,7 @@ main() {
     # S5 arrete les deux noeuds : il doit rester DERNIER, sinon les scenarios
     # suivants tourneraient avec des processus morts et leurs assertions
     # seraient vacuously vraies.
-    [ ${#want[@]} -eq 0 ] && want=(S1 S2 S3 S4 S6 S7 S8 S5)
+    [ ${#want[@]} -eq 0 ] && want=(S1 S2 S3 S4 S6 S9 S7 S8 S10 S5)
 
     for s in "${want[@]}"; do
         case $s in
@@ -627,6 +774,8 @@ main() {
             S6) sc_torn_read ;;
             S7) sc_alias_self ;;
             S8) sc_size_mismatch ;;
+            S9) sc_silent_listener ;;
+            S10) sc_token_holder_death ;;
             *) info "scenario inconnu : $s" ;;
         esac
     done

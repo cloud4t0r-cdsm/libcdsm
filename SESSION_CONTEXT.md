@@ -7,14 +7,15 @@ reste à faire.
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
 > INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12,
 > D-13 A+E — FAITS, COMMITÉS, VALIDÉS.**
-> Baseline courante : `make check` **9 PASS / 0 FAIL** ; netns **19 PASS / 0 FAIL**.
+> Baseline courante : `make check` **9 PASS / 0 FAIL** ; netns **25 PASS / 0 FAIL**.
 > (Rejouée le 2026-11-27 : build 0 warning, `test_protocol` 48 PASS / 0 FAIL,
-> `test_scan_local` 7 contrôles / 0 FAIL, netns 19/0 — compteurs d'exécution,
+> `test_scan_local` 7 contrôles / 0 FAIL, netns 25/0 — compteurs d'exécution,
 > pas de mémoire.)
 > **Les correctifs du 2026-11-27 sont regroupés ci-dessous** : §2t (inet_ntoa,
 > borne de trame, doc CRC) et P0/P1 R-1 à R-9 (§2u) ont été commités dans
 > `d8c4fef` ; les P2 R-10 à R-23 (§2v) dans `f5670c9` ; les quick wins
-> R-24 à R-28 (§2w) sont appliqués et validés, pas encore commités.
+> R-24 à R-30 (§2w : AAD/v5, tri numérique, backoff, compteurs, fuzzing,
+> scénarios netns S9/S10/écho) sont appliqués et validés, pas encore commités.
 
 > ⚠️ **Proto à v5** (D-12 en v3, D-13 en v4, AAD GCM en v5) : la montée doit
 > être coordonnée sur tout le cluster — deux nœuds de versions différentes se
@@ -735,9 +736,10 @@ remise à `NULL`, `cdsm_get_epoch()` rend l'epoch de la mémoire libérée →
 `src/refresh_shm.c`. `SO_RCVTIMEO` = 5 s (inactivité, pas durée totale) sur le
 socket accepté ; la taille max lue est dérivée de la SHM locale
 (`header crypto + compressBound(shm_size) + tag + 64 Kio de marge D-14`) via
-`cdsm_recv_block_max()`. *Oracle* : aucun test dédié (le chemin exige un
-`update_shm` réel) ; netns S1-S8 couvre le chemin nominal et S8 le rejet de
-taille. **Pas de contre-preuve runtime** — correction par lecture.
+`cdsm_recv_block_max()`. *Oracle* : scénario **S9** — un client muet se
+connecte au listener de données, B écrit, A doit quand même recevoir le
+snapshot après le timeout. *Contre-preuve* : timeout retiré → S9 échoue
+(A bloqué).
 
 **R-3 — jeton bloqué à vie.**
 `src/jetons.c`. `wait_passive_for_token()` rappelle
@@ -749,7 +751,9 @@ indéfiniment. `release_jeton()` ne rend plus la main en gardant le jeton quand
 *Oracle* : `tests/unit/test_token_liveness.c` — table {10.0.0.0, 127.0.0.1},
 un thread retire 10.0.0.0 après 300 ms, `wait_for_jeton()` doit élire
 127.0.0.1. *Contre-preuve* : sans la ré-évaluation, `alarm(5)` tue le test
-(**RC 142**).
+(**RC 142**). Oracle réseau : scénario **S10** — A est figé (SIGSTOP) alors
+que B attend le jeton ; après purge de A au scan, B doit reprendre le jeton
+(`token=1`). *Contre-preuve* : ré-évaluation retirée → **2 FAIL**.
 
 **R-4 — course sur l'epoch au moment du broadcast.**
 `src/refresh_dsm.c`. `broadcast_shm_to_cluster()` prend l'epoch en paramètre ;
@@ -798,8 +802,9 @@ Tous les findings P2 sont traités. Aucun changement de **format** de trame
 le CRC courant à cette valeur **au début du tour** et **au moment de la copie
 avant diffusion** : un état reçu n'incrémente plus l'epoch et n'est plus
 rediffusé. La seconde vérification couvre un snapshot appliqué pendant
-`wait_for_jeton()`. Log INFO dans la fenêtre rare. *Oracle* : pas de test
-dédié ; netns S1/S6 passent (convergence et 143 réceptions).
+`wait_for_jeton()`. *Oracle* : **S6** interroge les compteurs de B (`t`) et
+exige `echo > 0` ; sans le correctif, chaque snapshot reçu serait re-diffusé
+et `echo=0`. *Contre-preuve* : suppression de la détection d'écho → S6 échoue.
 
 **R-11 — endianness du header.** `include/cdsm_proto.h`,
 `src/refresh_dsm.c`, `src/refresh_shm.c`, `src/jetons.c`. Helpers
@@ -853,7 +858,7 @@ refusé). *Contre-preuve* : garde retiré → **3 FAIL**.
 netns **19 PASS / 0 FAIL**. Contre-preuves mesurées pour R-12, R-13, R-14
 (ASan), R-18 ; R-10/R-15/R-16/R-17/R-19/R-20/R-21/R-23 sans oracle dédié.
 
-### w) Quick wins du 2026-11-27 (R-24 à R-28)
+### w) Quick wins et fuzzing du 2026-11-27 (R-24 à R-30)
 
 Lot de finitions après le catalogue R-1..R-23. **Changement de protocole :
 v5** (AAD GCM), montée coordonnée requise.
@@ -891,12 +896,30 @@ journalisent via `Log(LOG_ERR, ...)`. Pas d'oracle.
 Compteurs `stat_snapshots_sent/recv`, `stat_frames_rejected`,
 `stat_decrypt_fail`, `stat_echo_skipped`, incrémentés par
 `__sync_fetch_and_add` et journalisés en une ligne INFO au `cdsm_cleanup`.
-Pas d'oracle (lecture des logs).
+*Oracle partiel* : l'agent netns expose `t` et S6 vérifie `echo > 0` (R-10) ;
+les autres compteurs restent observables dans le log de cleanup.
+
+**R-29 — fuzzing du parseur.** `tests/fuzz/fuzz_frame.c`,
+`tests/fuzz/README.md`, `cdsm_log_silent` dans `logs.c`. Trois chemins :
+framing de transport (`cdsm_recv_block_max`), header crypto + GCM/zlib
+(déchiffrement direct avec AAD), aller-retour compression/chiffrement. Build
+libFuzzer documenté. Session de validation : **194 105 runs en 31 s**, aucune
+trace ASan/UBSan, couverture 75 fonctions (les chemins GCM/HKDF sont atteints).
+Pas dans `make check` (clang + libFuzzer).
+
+**R-30 — scénarios netns manquants.** `tests/netns/silent_hold.c`,
+`run_tests.sh` : **S9** (client muet sur le listener de données, R-2),
+vérification `echo > 0` dans **S6** (R-10) et **S10** (mort du détenteur du
+jeton via SIGSTOP, R-3). Baseline netns **25 PASS / 0 FAIL**.
+*Contre-preuves* : timeout retiré → S9 échoue ; détection d'écho retirée → S6
+échoue ; ré-évaluation de l'élection retirée → S10 échoue.
 
 **Validation (rejouée le 2026-11-27)** : build `-Werror` **0 warning** ;
 `make check` **9 PASS / 0 FAIL** (`test_protocol` **48 assertions**) ;
-netns complet **19 PASS / 0 FAIL** avec le protocole v5/AAD. Contre-preuves
-mesurées pour R-24, R-25, R-26 ; R-27/R-28 sans oracle dédié.
+netns complet **25 PASS / 0 FAIL** avec le protocole v5/AAD (S9 client muet,
+S10 mort du détenteur, écho R-10) ; fuzzing 194 105 runs sans crash.
+Contre-preuves mesurées pour R-24, R-25, R-26, R-2 (S9), R-3 (S10), R-10 (S6) ;
+R-27/R-28 sans oracle complet.
 
 ---
 
@@ -999,7 +1022,7 @@ un benchmark non lancé par check :
 | `test_init_fail_threads` | échec `pthread_create` (RLIMIT_NPROC) nettoyé sans double close ni cancel garbage |
 | `test_scan_local` | `find_local_ip_in_network_cidr` (inet_ntop, appels concurrents, interposition de l'ancienne `inet_ntoa`, refus CIDR strict R-13) |
 | `test_peers_scan` | un scan vide ne purge pas la table, un scan non vide purge les absents (R-6), copie `peer_min_ip` valable après free (R-14), tri numérique et préservation `fail_count`/backoff (R-24/R-26) |
-| `test_cleanup_global` | init/cleanup/init sans globale pendante (R-1), nom de segment sans token (R-12), second init refusé et retry après échec (R-18) |
+| `test_cleanup_global` | init/cleanup/init sans globale pendante (R-1), nom de segment sans token (R-12), second init refusé et retry après échec (R-18), `cleanup(NULL)` sûr et idempotent (R-20) |
 | `test_token_liveness` | ré-élection pendant l'attente du jeton (R-3) |
 
 `test_peers_race` ne devient un oracle fort que sous ASan :
@@ -1013,15 +1036,16 @@ gcc -g -O1 -fsanitize=address,undefined -DHAVE_CONFIG_H -Ibuild -Iinclude -Isrc 
 ### `tests/netns` — intégration sur netns
 
 ```sh
-cd build/tests/netns && ./run_tests.sh     # 19 PASS / 0 FAIL attendu, ~2 min
+cd build/tests/netns && ./run_tests.sh     # 25 PASS / 0 FAIL attendu, ~3 min
 ```
 
-8 scénarios : convergence (S1), pureté de topologie (S2), redémarrage rapide
-(S3), contrôle scan intermédiaire (S4), lecture déchirée (S6), alias locaux
-(S7), tailles SHM différentes (S8), arrêt propre (S5). **Baseline courante :
-19 PASS / 0 FAIL** — l'échec S3 observé pendant une session était un bug du
-harnais (grep sur un nom de log en clair, cassé par D-11), corrigé en
-`f25bcfa`, voir §2o.
+10 scénarios : convergence (S1), pureté de topologie (S2), redémarrage rapide
+(S3), contrôle scan intermédiaire (S4), lecture déchirée + écho (S6), alias
+locaux (S7), tailles SHM différentes (S8), client muet sur le listener de
+données (S9), mort du détenteur du jeton (S10), arrêt propre (S5).
+**Baseline courante : 25 PASS / 0 FAIL** — l'échec S3 observé pendant une
+session était un bug du harnais (grep sur un nom de log en clair, cassé par
+D-11), corrigé en `f25bcfa`, voir §2o.
 S5 **doit rester dernier** : il arrête les nœuds, sinon les scénarios suivants
 tourneraient avec des processus morts et leurs assertions seraient *vacuously*
 vraies.
@@ -1037,6 +1061,14 @@ cassé).
 c'est ainsi qu'on démontre qu'un test détecte réellement son défaut.
 `CDSM_LAB_BIN` pointe vers un binaire de lab alternatif (ex. compilé sous ASan).
 
+### `tests/fuzz` — fuzzing du parseur
+
+`tests/fuzz/fuzz_frame.c` couvre trois chemins : framing de transport
+(`cdsm_recv_block_max`), header crypto + GCM/zlib avec AAD, et aller-retour
+compression/chiffrement. `cdsm_log_silent` coupe les logs par itération.
+Build libFuzzer et mode fichier documentés dans `tests/fuzz/README.md`.
+Session de validation : **194 105 runs en 31 s**, aucune trace ASan/UBSan.
+
 ### Contre-preuves : chaque test échoue sans son correctif
 
 | Test | Avec le correctif | Défaut réintroduit |
@@ -1045,6 +1077,9 @@ c'est ainsi qu'on démontre qu'un test détecte réellement son défaut.
 | S6 (lecture déchirée) | 0 déchirure / 159 réceptions | **52 déchirures / ~110** — `pat=36363636363535` |
 | S7 (alias, D-1) | 2 PASS (1 hôte, 1 adresse à l'écoute) | **2 FAIL** — 2 hôtes, le listener répond sur `.1` **et** `.7` |
 | S8 (tailles SHM, D-14) | 3 PASS (rejet tracé, rien d'appliqué) | **2 FAIL** — l'état de B est appliqué à A : troncature silencieuse |
+| S9 (client muet, R-2) | 2 PASS (A reçoit B malgré le client muet) | **1 FAIL** — A reste bloqué > 12 s, aucun snapshot |
+| S10 (mort du détenteur, R-3) | 3 PASS (B reprend le jeton) | **2 FAIL** — B reste bloqué, `token=0` |
+| S6 (`echo`, R-10) | `echo > 0` | **1 FAIL** — `echo=0`, les états reçus sont re-diffusés |
 | D-12 (HKDF, `test_protocol`) | 5 PASS (IV ≠ préfixe, KAT, round-trip) | **3 FAIL** — IV == préfixe de la clé, KAT hors vecteurs |
 | D-13 (PBKDF2, `test_protocol`) | 12 PASS (KAT secret, normalisation, sel, entropie) | **3 FAIL** avec itérations 600000→1 (KAT secret + clé + IV) ; **2 FAIL** avec le sel sur CIDR non normalisé. Contre-épreuves **consignées au commit, non rejouées** |
 | D-5 (hors dépôt) | P2 démarre et travaille (`rc=0`) | **BLOCK** — `timeout 25 s`, sémaphore resté à 0. Contre-preuve **pas encore rejouée** |
@@ -1144,10 +1179,12 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
     fuite, `FD_CLOEXEC`, `sample.c` verrouillé. Restent les limites assumées :
     payload SHM non sérialisé (endianness/layout identiques requis) et
     migration des anciens noms de segment.
-15. ~~**Quick wins R-24 à R-28**~~ — **faits** (voir §2w) : tri IP numérique,
-    AAD GCM (proto v5), `perror` → `Log`, backoff de jeton, compteurs
-    d'observabilité. Prochaine priorité : ASan en boucle sur S3.1 et pipeline
-    CI, puis diffs/fragmentation et F-1.
+15. ~~**Quick wins + fuzzing R-24 à R-30**~~ — **faits** (voir §2w) : tri IP
+    numérique, AAD GCM (proto v5), `perror` → `Log`, backoff de jeton,
+    compteurs d'observabilité, harnais de fuzzing (194k runs sans crash),
+    scénarios netns S9 (client muet), S10 (mort du détenteur) et écho R-10
+    (25/0). Prochaine priorité : ASan en boucle sur S3.1 et pipeline CI, puis
+    diffs/fragmentation et F-1.
 
 ---
 
@@ -1161,7 +1198,7 @@ cd /home/brunets/BUILD/CDSM/libcdsm
 make clean-build 2>/dev/null      # repartir de zéro si build/ existe
 ./autoregenere.sh                 # autoreconf + configure + make dans build/
 cd build && make check            # 9 PASS / 0 FAIL attendu
-cd tests/netns && ./run_tests.sh  # 19 PASS / 0 FAIL attendu
+cd tests/netns && ./run_tests.sh  # 25 PASS / 0 FAIL attendu
 ```
 
 Si `configure` râle (« source directory already configured »), c'est qu'un
