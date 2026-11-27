@@ -39,6 +39,13 @@ CDSM_LAB_KEEP=1 ./run_tests.sh    # conserve le workdir pour inspection
 Variables : `CDSM_LAB_PORT` (9700), `CDSM_LAB_TOKEN` (CDSMTOKEN42),
 `CDSM_LAB_DIR`, `CDSM_LAB_LIBDIR`, `CDSM_LAB_BIN`, `CDSM_INIT_TIMEOUT_MS`.
 
+Boucle ASan+UBSan (compile le lab instrumenté, rejoue S1+S3, garde les
+rapports) :
+
+```sh
+./run_asan_loop.sh 20 /tmp/asan-loop
+```
+
 `CDSM_LAB_LIBDIR` permet de pointer la suite vers une **autre** compilation de
 la bibliothèque — c'est ainsi qu'on démontre qu'un test détecte vraiment le
 défaut qu'il cible (voir « Contre-preuves »).
@@ -151,6 +158,7 @@ rejoué contre une bibliothèque compilée **avec le défaut réintroduit** :
 | **S9** (client muet, R-2) | 2 PASS (A reçoit B malgré le client muet) | **1 FAIL** — A reste bloqué > 12 s, aucun snapshot |
 | **S10** (mort du détenteur, R-3) | 3 PASS (B reprend le jeton) | **2 FAIL** — B reste bloqué, `token=0` |
 | **S6** (`echo`, R-10) | `echo > 0` | **1 FAIL** — `echo=0`, les états reçus sont re-diffusés |
+| **Boucle ASan S1+S3** (R-14) | 33 runs propres | `d8c4fef` : **heap-use-after-free** run 14/15 (`min_ip` après `WRUNLOCK`) |
 | **test_protocol** (SIGPIPE) | 11 PASS | **FAIL** — « SIGPIPE a ete delivre au handler » |
 
 Méthode : recompiler la lib avec le correctif annulé dans un répertoire

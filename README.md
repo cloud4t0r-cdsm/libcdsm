@@ -92,7 +92,8 @@ cd build/tests/netns && ./run_tests.sh      # 10 scénarios, 25 assertions
 ```
 
 Fuzzing du parseur de trame (transport, header crypto/GCM, aller-retour) :
-voir `tests/fuzz/README.md` (build libFuzzer + mode fichier).
+voir `tests/fuzz/README.md` (build libFuzzer + mode fichier). Boucle
+ASan+UBSan S1+S3 : `tests/netns/run_asan_loop.sh`.
 
 Sur deux machines réelles, même token / même réseau / même port :
 

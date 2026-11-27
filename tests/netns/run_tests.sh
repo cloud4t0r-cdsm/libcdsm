@@ -256,6 +256,10 @@ sc_fast_restart() {
     fi
 
     say "S3.1 - kill -9 de B puis relance immediat (< intervalle de scan ~10 s)"
+    # Ligne de base : une ligne "initialiser" d'AVANT le crash ne prouve pas
+    # que A a detecte la nouvelle iid. On exige une occurrence nouvelle.
+    local base_init
+    base_init=$(count_glob "$WORK/A" 'initialiser : 10')
     node_kill B KILL
     sleep 0.3
     node_start B "$CIDR" "$PORT" B "$TOKEN"     # relance < 1 s apres le crash
@@ -292,14 +296,15 @@ sc_fast_restart() {
     # (libcdsmlog_<sha256>.log), plus le token en clair — un grep sur
     # "libcdsmlog_$TOKEN.log" ne trouvait jamais le fichier et faisait
     # échouer l'assertion de facon deterministe (fausse cause du S3 « instable »).
-    if grep -q 'initialiser : 10' "$WORK"/A/libcdsmlog_*.log 2>/dev/null; then
-        ok "A a detecte le redemarrage de B par changement d'iid (re-enfilement meme sans scan intermediaire)"
+    if wait_for_glob "$WORK/A" 'initialiser : 10' 20 "$base_init"; then
+        ok "A a detecte le redemarrage de B par changement d'iid (nouvelle ligne apres relance)"
     else
         ko "A n'a pas re-enfile B : la detection par iid ne semble pas avoir joue"
+        dump_node A
     fi
 
-    node_send B "r"; sleep 2
-    if grep -qE 'word=0x0000AAAA' "$WORK/B/node.log"; then
+    # Attendre l'effet, pas un delai fixe : A scanne, enfile B, flush, B applique.
+    if wait_for "$WORK/B/node.log" 'word=0x0000AAAA' 20; then
         ok "B a bien recu l'etat de A (word=0x0000AAAA) - trou NON confirme"
     else
         ko "B n'a PAS recu l'etat de A -> etat non resynchronise (trou confirme)"

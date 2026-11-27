@@ -22,6 +22,11 @@ reste à faire.
 > rejettent au handshake (log explicite). Un cluster v4 est sur un cran de
 > retard, un cluster v2 sur trois.
 >
+> **Heap-UAF S3.1 : ÉLUCIDÉ (R-14).** Reproduit sous ASan sur `d8c4fef` :
+> `strcmp(min_ip, ...)` dans `update_ips` après `WRUNLOCK`, table libérée par
+> `cdsm_peers_replace_locked`. Correctif R-14 (copie sous verrou) : 33 runs
+> ASan S1+S3 propres. Voir §3 et `tests/netns/run_asan_loop.sh`.
+>
 > **Reprise convenue : les trois restes de review §6 items 8a–8c (petits,
 > reproductibles, aucun ne demande de conception), puis le volet **restant** de
 > D-13 (§3 : débit du handshake, absence de secret transitoire, séparation de
@@ -830,7 +835,8 @@ chiffre obligatoire, plage 0..32. *Oracle* : `test_protocol` (7 assertions) et
 **R-14 — pointeurs hors verrou.** `src/peers.c` : `cdsm_peer_min_ip()` copie
 dans un buffer `__thread`. `src/scanlan.c` : `min_copy` capturée sous WRLOCK.
 *Oracle* : `test_peers_scan` lit le pointeur **après** `cdsm_peers_free()`.
-*Contre-preuve* : ancienne implémentation → **heap-use-after-free ASan**.
+*Contre-preuve* : ancienne implémentation → **heap-use-after-free ASan**
+(`update_ips`/`strcmp`, run 14/15 sur `d8c4fef`, voir §3).
 
 **R-15 — OOM `strdup`.** `src/peers.c` vérifie `strdup` avant d'ajouter à
 `needs` ; `src/scanlan.c` saute les entrées NULL. Pas d'oracle (OOM).
@@ -969,29 +975,43 @@ segment token-* ne sont plus reconnus (R-12).
 | **R-22** | README contradictoire : la réélection est décrite comme implémentée ailleurs, mais le schéma du cycle dit « non implémenté ». | `README.md` | ✅ P2 (doc) |
 | **R-23** | `sample.c` écrivait sans `cdsm_shm_lock` : la démo de référence pouvait produire des snapshots déchirés. Corrigé : lecture/écriture sous verrou. | `src/sample.c` | ✅ P2 |
 
-### Non résolu : le core dump non reproduit
+### Heap-UAF S3.1 : élucidé — R-14
 
-Un `core dump` observé une fois sur un nœud lancé seul. **Jamais reproduit**,
-ni en relançant le même scénario, ni sous ASan sur 150 s. Le mécanisme le plus
-plausible était la désynchronisation `count`/`old_count` (D-2, corrigé depuis),
-mais **c'est une hypothèse, pas un fait**. Depuis, l'UAF de la réélection
-(§2k) est un **autre candidat sérieux** — corrigé, mais jamais formellement
-relié au core observé.
+Le heap-use-after-free intermittent de S3.1 est **reproduit et identifié**.
+Pile capturée sous ASan sur la révision **`d8c4fef`** (avant R-14) :
 
-**Nouvelle observation (session D-13, 2026-10-07, consignée au message de
-`3187e9a`)** : un **crash ASan intermittent — heap-use-after-free dans S3.1** —
-observé **une fois sur trois** au run du lab ASan+UBSan, jugé sans lien avec le
-correctif D-13. C'est à ce jour la **meilleure piste documentée** du core
-jamais reproduit : même famille de défaut (UAF tas), même scénario que le S3
-« instable », et un taux de reproduction non nul.
+```
+ERROR: AddressSanitizer: heap-use-after-free
+READ of size 1 in strcmp
+  #1 update_ips                    src/scanlan.c:479
+freed by thread T0:
+  #1 cdsm_peers_replace_locked     src/peers.c:99
+  #2 cdsm_init                     src/libcdsm.c:510   (scan initial)
+allocated by thread T5:
+  #1 generate_peers                src/scanlan.c:427
+  #2 update_ips                    src/scanlan.c:440
+```
 
-**Ce qui manque pour en faire un oracle** : le détail du rapport ASan (adresse,
-pile de la libération vs pile de la lecture) n'a **pas été conservé**. Sans
-lui, on ne sait pas si c'est le chemin `peers`/réélection de §2k (déjà corrigé)
-ou un autre. Première action concrète : rejouer le lab sous ASan en boucle
-(`for i in $(seq 1 10)`, `CDSM_LAB_BIN=/tmp/cdsm_lab_asan`) avec `abort_on_error=1`
-et le log **gardé sur disque**, jusqu'à capter une pile complète — puis
-seulement alors chercher dans le code. **État : non tenté.**
+**Cause exacte** : `update_ips` capturait `const char *min_ip = cdsm_peers[0].ip`
+sous WRLOCK, puis lisait ce pointeur **après** `WRUNLOCK` dans
+`strcmp(min_ip, local_ip_tmp)`. Entre-temps, le scan initial de `cdsm_init`
+(thread principal) remplaçait la table et `cdsm_peers_replace_locked` faisait
+`free(cdsm_peers)`. Le pointeur devenait pendulaire. C'est **R-14**, corrigé
+par copie de l'IP minimale sous verrou (`min_copy`) et par le buffer
+thread-local de `cdsm_peer_min_ip()`.
+
+**Reproduction / validation** :
+- ancienne révision `d8c4fef`, boucle ASan S1+S3 : rapport au **run 14/15** ;
+- révision courante, **33 runs S1+S3 propres** après correction du harnais
+  S3.1 (attente de l'événement, plus de `sleep 2`), aucun rapport ;
+- script : `tests/netns/run_asan_loop.sh [N] [outdir]` (compile le lab
+  ASan+UBSan, garde les workdirs et les rapports `asan.<pid>`).
+
+**Core dump jamais reproduit** : l'UAF de S3.1 est de la même famille (lecture
+tas après `free`), mais aucun stack de core n'a été conservé. Le lien avec le
+core observé reste **probable, non prouvé**. Le core n'a pas été reproduit
+depuis ; les deux candidats documentés (D-2 et UAF réélection §2k) sont
+corrigés, et celui-ci l'est aussi.
 
 ### Risque résiduel le plus sérieux : collision d'epoch
 
@@ -1069,6 +1089,13 @@ compression/chiffrement. `cdsm_log_silent` coupe les logs par itération.
 Build libFuzzer et mode fichier documentés dans `tests/fuzz/README.md`.
 Session de validation : **194 105 runs en 31 s**, aucune trace ASan/UBSan.
 
+### Boucle ASan S1+S3
+
+`tests/netns/run_asan_loop.sh [N] [outdir]` compile le lab ASan+UBSan et rejoue
+S1+S3 (S3.1 incluse) en gardant les workdirs et les rapports `asan.<pid>`.
+A servi à reproduire le heap-UAF S3.1 sur `d8c4fef` (R-14) et à vérifier
+33 runs propres après correction.
+
 ### Contre-preuves : chaque test échoue sans son correctif
 
 | Test | Avec le correctif | Défaut réintroduit |
@@ -1080,6 +1107,7 @@ Session de validation : **194 105 runs en 31 s**, aucune trace ASan/UBSan.
 | S9 (client muet, R-2) | 2 PASS (A reçoit B malgré le client muet) | **1 FAIL** — A reste bloqué > 12 s, aucun snapshot |
 | S10 (mort du détenteur, R-3) | 3 PASS (B reprend le jeton) | **2 FAIL** — B reste bloqué, `token=0` |
 | S6 (`echo`, R-10) | `echo > 0` | **1 FAIL** — `echo=0`, les états reçus sont re-diffusés |
+| Boucle ASan S1+S3 (R-14) | 33 runs propres | `d8c4fef` : **heap-use-after-free** run 14/15 (`min_ip` après `WRUNLOCK`) |
 | D-12 (HKDF, `test_protocol`) | 5 PASS (IV ≠ préfixe, KAT, round-trip) | **3 FAIL** — IV == préfixe de la clé, KAT hors vecteurs |
 | D-13 (PBKDF2, `test_protocol`) | 12 PASS (KAT secret, normalisation, sel, entropie) | **3 FAIL** avec itérations 600000→1 (KAT secret + clé + IV) ; **2 FAIL** avec le sel sur CIDR non normalisé. Contre-épreuves **consignées au commit, non rejouées** |
 | D-5 (hors dépôt) | P2 démarre et travaille (`rc=0`) | **BLOCK** — `timeout 25 s`, sémaphore resté à 0. Contre-preuve **pas encore rejouée** |
@@ -1153,11 +1181,9 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
    corrigé contre 2 OK/2 KO sur HEAD) — **depuis clos** : le scénario attend
    désormais l'événement au lieu de dormir 3 s (6 OK/0 KO, contre-preuve
    faite) — voir §2s.
-9. **Faire devenir le heap-UAF de S3.1 un oracle** (voir §3) : le lab ASan
-   crache un heap-use-after-free **une fois sur trois** depuis la session
-   D-13, sans log conservé. Le faire tourner en boucle jusqu'à capter une pile
-   complète, puis seulement alors chercher la cause. Meilleure piste du core
-   dump jamais reproduit.
+9. ~~**Faire devenir le heap-UAF de S3.1 un oracle**~~ — **fait** (voir §3) :
+   pile capturée sur `d8c4fef`, cause = R-14 (`min_ip` après `WRUNLOCK`),
+   33 runs ASan propres après correction. Script `run_asan_loop.sh`.
 10. **Observer le pipeline GitLab réel** — les séquences de jobs ont été
     rejouées localement mais aucun pipeline n'a encore été vu vert.
 11. Option : job CI sous ASan (`test_peers_race` y deviendrait un oracle fort,
