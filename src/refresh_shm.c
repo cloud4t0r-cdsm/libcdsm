@@ -169,6 +169,7 @@ void* update_shm(void* arg) {
         int recv_errno = errno;
         close(cfd);
         if (rlen < 0) {
+            __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
             /* R-5 : ne pas avaler l'erreur. EOF (ECONNRESET), CRC invalide
                (EBADMSG), protocole incompatible (EPROTO) ou trame hors borne
                (EINVAL) doivent laisser une trace exploitable. */
@@ -181,6 +182,7 @@ void* update_shm(void* arg) {
         } else if (rlen > 0) {
             size_t min_header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
             if (rlen <= (ssize_t)min_header) {
+                __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
                 /* R-5 : paquet trop court pour contenir le header crypto. */
                 snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Paquet rejete: trop court (%zd octets, minimum %zu)\n", rlen, min_header);
                 Log(LOG_WARN,buff);
@@ -192,15 +194,18 @@ void* update_shm(void* arg) {
                 unsigned char nonce[CDSM_NONCE_WIRE_SIZE]; memcpy(nonce, ptr, CDSM_NONCE_WIRE_SIZE); ptr += CDSM_NONCE_WIRE_SIZE;
                 size_t remaining = (size_t)rlen - min_header;
                 if (remaining != cipher_size32) {
+                    __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
                     /* R-5 : taille de corps incohérente = trame corrompue ou
                        tronquée ; le tag GCM n'est même pas atteint. */
                     snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Paquet rejete: taille de corps incoherente (recue=%zu, annoncee=%u)\n", remaining, cipher_size32);
                     Log(LOG_WARN,buff);
                 } else if (cipher_size32 < CDSM_AES_TAG_SIZE) {
+                    __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
                     /* R-5 : trop court pour contenir un tag GCM. */
                     snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Paquet rejete: corps trop court pour un tag GCM (%u < %d)\n", cipher_size32, CDSM_AES_TAG_SIZE);
                     Log(LOG_WARN,buff);
                 } else if ((uint64_t)orig_size32 != (uint64_t)shm_info->shm_size) {
+                    __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
                     /* D-14 : orig_size est la taille SHM de l'emetteur. Taille
                        differente = structures applicatives differentes : la copie
                        tronquerait (emetteur plus grand) ou complerait au zero
@@ -237,7 +242,9 @@ void* update_shm(void* arg) {
                             Log(LOG_ERR,buff);
                         } else {
                         size_t plain_len = (size_t)orig_size32;
-                        unsigned char *plain = cdsm_decrypt_uncompress(cipher_ptr, cipher_size32, &plain_len, key, iv, (size_t)orig_size32);
+                        unsigned char aad[CDSM_AAD_SIZE];
+                        cdsm_build_aad(aad, (uint64_t)incoming_epoch, orig_size32);
+                        unsigned char *plain = cdsm_decrypt_uncompress(cipher_ptr, cipher_size32, &plain_len, key, iv, (size_t)orig_size32, aad, sizeof(aad));
                         if (plain && plain_len == (size_t)orig_size32) {
                             if (cdsm_shm_lock(shm_info) != 0) {
                                 /* Le verrou est la seule chose qui empeche
@@ -269,6 +276,7 @@ void* update_shm(void* arg) {
                             shm_info->remote_crc_valid = 1;
                             if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
                             pthread_mutex_unlock(&shm_info->lock);
+                            __sync_fetch_and_add(&shm_info->stat_snapshots_recv, 1);
                             }
                             /*if (accept_equal_epoch_uninit) {
                                 sprintf(buff,"[refresh_shm.c][recv] SHM initialisée (epoch identique=%llu accepté car local non initialisé, orig=%u, chiffré=%u, crc32=0x%08x)", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
@@ -278,6 +286,7 @@ void* update_shm(void* arg) {
                                 Log(LOG_INFO,buff);
 			    }*/
                         } else {
+                            __sync_fetch_and_add(&shm_info->stat_decrypt_fail, 1);
                             snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Echec déchiffrement/décompression (epoch=%llu)", (unsigned long long)incoming_epoch);
                             Log(LOG_ERR,buff);
                         }

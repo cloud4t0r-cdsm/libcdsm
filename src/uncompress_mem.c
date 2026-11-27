@@ -7,7 +7,7 @@
 #include "cdsm_common.h"
 #include "cdsm_crypto.h"
 
-static unsigned char *decrypt_and_uncompress(const void *, size_t , size_t *, const unsigned char *, const unsigned char *);
+static unsigned char *decrypt_and_uncompress(const void *, size_t , size_t *, const unsigned char *, const unsigned char *, const unsigned char *, size_t);
 
 /* R-17 : journaliser via Log() (fichiers) et non perror() (stderr seul,
    souvent perdu pour un démon). Les erreurs OpenSSL ne renseignent pas
@@ -20,7 +20,8 @@ static void log_uncompress_error(const char *msg) {
 }
 
 // Fonction pour déchiffrer et décompresser une zone mémoire
-static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv) {
+static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv,
+                                             const unsigned char *aad, size_t aad_len) {
     // Étape 1 : Déchiffrement avec AES-256-GCM
     if (input_len < CDSM_AES_TAG_SIZE) {
         // buffer plus court qu'un seul tag : invalide
@@ -49,6 +50,21 @@ static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len
         log_uncompress_error("Echec du reglage du tag GCM");
         EVP_CIPHER_CTX_free(ctx);
         return NULL;
+    }
+
+    /* R-25 : AAD = header (epoch, orig_size), doit être identique à l'émission. */
+    if (aad_len > 0) {
+        if (!aad) {
+            log_uncompress_error("AAD GCM absente");
+            EVP_CIPHER_CTX_free(ctx);
+            return NULL;
+        }
+        int aad_out = 0;
+        if (EVP_DecryptUpdate(ctx, NULL, &aad_out, aad, (int)aad_len) != 1) {
+            log_uncompress_error("Echec de l'ajout de l'AAD GCM");
+            EVP_CIPHER_CTX_free(ctx);
+            return NULL;
+        }
     }
 
     size_t decrypted_len = ciphertext_len; // Taille max après déchiffrement
@@ -104,8 +120,9 @@ static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len
 }
 
 unsigned char *cdsm_decrypt_uncompress(const void *cipher, size_t cipher_len, size_t *plain_len,
-                                       const unsigned char *key, const unsigned char *iv, size_t original_len) {
+                                       const unsigned char *key, const unsigned char *iv, size_t original_len,
+                                       const unsigned char *aad, size_t aad_len) {
     *plain_len = original_len; /* capacité voulue */
-    return decrypt_and_uncompress(cipher, cipher_len, plain_len, key, iv);
+    return decrypt_and_uncompress(cipher, cipher_len, plain_len, key, iv, aad, aad_len);
 }
 

@@ -21,7 +21,20 @@ cdsm_peer_t *cdsm_peers = NULL;
 int          cdsm_peer_count = 0;
 
 static int peer_cmp_by_ip(const void *a, const void *b) {
-    return strcmp(((const cdsm_peer_t *)a)->ip, ((const cdsm_peer_t *)b)->ip);
+    /* Tri NUMÉRIQUE (R-24) : `strcmp` plaçait 10.0.0.10 avant 10.0.0.9.
+       L'ordre reste déterministe mais l'élection du jeton doit suivre l'ordre
+       des adresses, pas l'ordre lexical des chaînes. */
+    const char *sa = ((const cdsm_peer_t *)a)->ip;
+    const char *sb = ((const cdsm_peer_t *)b)->ip;
+    struct in_addr ia, ib;
+    if (inet_pton(AF_INET, sa, &ia) == 1 && inet_pton(AF_INET, sb, &ib) == 1) {
+        uint32_t va = ntohl(ia.s_addr);
+        uint32_t vb = ntohl(ib.s_addr);
+        if (va < vb) return -1;
+        if (va > vb) return 1;
+        return 0;
+    }
+    return strcmp(sa, sb);   /* repli : entrée inattendue */
 }
 
 int cdsm_peer_find_locked(const char *ip) {
@@ -92,6 +105,15 @@ char **cdsm_peers_replace_locked(cdsm_peer_t *new_peers, int n,
             memcpy(cdsm_peers[j].iid, new_peers[i].iid, CDSM_IID_SIZE);
             cdsm_peers[j].fail_count = 0;
             cdsm_peers[j].token_fail_count = 0;
+        } else {
+            /* R-26 : pair stable (même iid). Le scan le voit au handshake,
+               donc on lève le backoff de passage du jeton. En revanche on
+               PRÉSERVE fail_count : le handshake peut répondre alors que le
+               port de données est filtré ; sans cela, un échec de diffusion
+               serait oublié à chaque scan et le seuil de purge jamais
+               atteint. */
+            new_peers[i].fail_count = cdsm_peers[j].fail_count;
+            new_peers[i].token_fail_count = 0;
         }
         if (is_new) {
             char *dup = strdup(new_peers[i].ip);   /* R-15 : jamais NULL dans needs */

@@ -125,7 +125,9 @@ void cdsm_flush_pending_init() {
             cdsm_derive_iv(nonce, CDSM_NONCE_WIRE_SIZE, iv) != 0) {
             free(copy); goto done_snapshot;
         }
-        unsigned char *cipher = cdsm_compress_encrypt(copy, inst->shm_size, &cipher_len, key, iv);
+        unsigned char aad[CDSM_AAD_SIZE];
+        cdsm_build_aad(aad, (uint64_t)epoch, (uint32_t)inst->shm_size);
+        unsigned char *cipher = cdsm_compress_encrypt(copy, inst->shm_size, &cipher_len, key, iv, aad, sizeof(aad));
         if (cipher) {
             size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
             total = header + cipher_len;
@@ -165,6 +167,7 @@ done_snapshot:
             continue;
         }
         if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
+            __sync_fetch_and_add(&inst->stat_snapshots_sent, 1);
             if (sending_empty)
                 snprintf(buff,sizeof(buff),"[jeton.c][init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, gcm=ok)\n", ip, (unsigned long long)epoch, cipher_len);
             else
@@ -470,7 +473,9 @@ void release_jeton() {
 
     int attempts = 0;
     int next = my_index;
+    int skipped_bad = 0;
     const int max_attempts = local_count;
+    char *local_ip = cidr ? find_local_ip_in_network_cidr(cidr) : NULL;
     while (attempts < max_attempts) {
         next = (next + 1) % local_count;
         if (next == my_index) {
@@ -479,24 +484,33 @@ void release_jeton() {
             CDSM_GLOBALS_WRUNLOCK();
             goto cleanup_release;
         }
-        int sockfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
-        if (sockfd == -1) { perror("socket"); attempts++; continue; }
-        struct sockaddr_in server_addr; memset(&server_addr,0,sizeof(server_addr));
-        server_addr.sin_family = AF_INET;
-        server_addr.sin_port = htons(port + 2);
         const char *next_ip = peers_copy[next].ip;
-        if (inet_pton(AF_INET, next_ip, &server_addr.sin_addr) != 1) { perror("inet_pton"); close(sockfd); attempts++; continue; }
-        struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0;
-        setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
-        setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
-        if (connect(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) == -1) {
-            int tf = cdsm_peers_record_token_failure(next_ip);
-            snprintf(buff,sizeof(buff),"[jeton.c] Echec connexion jeton vers %s [%s] (%d echecs consecutifs)\n",
-                     next_ip, strerror(errno), tf);
-            Log(LOG_ERR,buff);
-            close(sockfd); attempts++; continue;
+        /* R-26 : ne pas re-solliciter un pair dont les passages de jeton
+           échouent de façon répétée. Le scan remet le compteur à zéro dès
+           qu'il revoit le pair (handshake valide). */
+        if (peers_copy[next].token_fail_count >= CDSM_IP_PURGE_THRESHOLD) {
+            skipped_bad++;
+            attempts++;
+            continue;
         }
-        /* Protocole v4 : '1' || nonce[16] || HMAC-SHA256(secret_etire, nonce) tronque sur 16 octets */
+        /* Le repli my_index < 0 ne doit pas renvoyer le jeton à soi-même. */
+        if (local_ip && strcmp(next_ip, local_ip) == 0) {
+            attempts++;
+            continue;
+        }
+        /* R-26 : connect non bloquant borné par CDSM_CONNECT_TIMEOUT_MS,
+           au lieu d'un connect bloquant avec SO_SNDTIMEO. Un pair mort ne
+           doit pas immobiliser la rotation. */
+        connection_info_t ci;
+        if (establish_connection(&ci, next_ip, port + 2) != 0) {
+            int tf = cdsm_peers_record_token_failure(next_ip);
+            snprintf(buff,sizeof(buff),"[jeton.c] Echec connexion jeton vers %s (%d echecs consecutifs)\n",
+                     next_ip, tf);
+            Log(LOG_ERR,buff);
+            attempts++; continue;
+        }
+        int sockfd = ci.sockfd;
+        /* Protocole v5 : '1' || nonce[16] || HMAC-SHA256(secret_etire, nonce) tronque sur 16 octets */
         unsigned char nonce[CDSM_NONCE_WIRE_SIZE];
         if (cdsm_generate_nonce(nonce) != 0) {
             close(sockfd); attempts++; continue;
@@ -529,11 +543,16 @@ void release_jeton() {
         }
     }
     /* Si on arrive ici, personne n'a pris le jeton -> on le conserve */
+    if (skipped_bad > 0) {
+        snprintf(buff,sizeof(buff),"[jeton.c] Aucun pair joignable (ou tous en backoff, %d ignores) — jeton conserve\n", skipped_bad);
+        Log(LOG_WARN,buff);
+    }
     CDSM_GLOBALS_WRLOCK();
     has_jeton = 1;
     CDSM_GLOBALS_WRUNLOCK();
 
 cleanup_release:
+    if (local_ip) free(local_ip);
     free(peers_copy);
 }
 

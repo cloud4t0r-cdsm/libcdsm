@@ -77,6 +77,13 @@ typedef struct {
        Protégés par `lock`. */
     unsigned long remote_crc;
     int remote_crc_valid;
+    /* R-28 : compteurs d'observabilité, journalisés au cleanup. Incrémentés
+       par plusieurs threads via __sync_fetch_and_add (pas de verrou). */
+    unsigned long stat_snapshots_sent;
+    unsigned long stat_snapshots_recv;
+    unsigned long stat_frames_rejected;
+    unsigned long stat_decrypt_fail;
+    unsigned long stat_echo_skipped;
 } cdsm_shm_info_t;
 
 /* ================================================================

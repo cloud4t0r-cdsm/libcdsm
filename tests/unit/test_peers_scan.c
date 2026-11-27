@@ -72,6 +72,44 @@ int main(void) {
     check(strcmp(min_copy, "10.0.0.1") == 0,
           "peer_min_ip rend une copie valable apres liberation de la table");
 
+    /* R-24 : tri numérique, pas lexical. 10.0.0.10 doit venir APRES
+       10.0.0.9. L'ancien strcmp rendait [10, 9, 2]. */
+    cdsm_peer_t *n = calloc(3, sizeof(*n));
+    if (!n) { printf("  FAIL allocation table tri\n"); return 1; }
+    snprintf(n[0].ip, sizeof(n[0].ip), "%s", "10.0.0.10");
+    snprintf(n[1].ip, sizeof(n[1].ip), "%s", "10.0.0.9");
+    snprintf(n[2].ip, sizeof(n[2].ip), "%s", "10.0.0.2");
+    int needs_cnt = 0, added = 0;
+    CDSM_GLOBALS_WRLOCK();
+    char **needs = cdsm_peers_replace_locked(n, 3, &needs_cnt, &added);
+    CDSM_GLOBALS_WRUNLOCK();
+    for (int i = 0; i < needs_cnt; i++) free(needs[i]);
+    free(needs);
+    check(table_count() == 3 &&
+          strcmp(cdsm_peers[0].ip, "10.0.0.2") == 0 &&
+          strcmp(cdsm_peers[1].ip, "10.0.0.9") == 0 &&
+          strcmp(cdsm_peers[2].ip, "10.0.0.10") == 0,
+          "tri numerique : 10.0.0.2 < 10.0.0.9 < 10.0.0.10");
+
+    /* R-26 : un pair revu par le scan (même iid) garde son compteur
+       d'échecs de diffusion mais voit son backoff de jeton levé. */
+    CDSM_GLOBALS_WRLOCK();
+    cdsm_peers[0].fail_count = 2;
+    cdsm_peers[0].token_fail_count = CDSM_IP_PURGE_THRESHOLD;
+    CDSM_GLOBALS_WRUNLOCK();
+    cdsm_peer_t *same = calloc(1, sizeof(*same));
+    if (!same) { printf("  FAIL allocation table reset\n"); return 1; }
+    snprintf(same[0].ip, sizeof(same[0].ip), "%s", "10.0.0.2");
+    needs_cnt = 0; added = 0;
+    CDSM_GLOBALS_WRLOCK();
+    needs = cdsm_peers_replace_locked(same, 1, &needs_cnt, &added);
+    CDSM_GLOBALS_WRUNLOCK();
+    for (int i = 0; i < needs_cnt; i++) free(needs[i]);
+    free(needs);
+    check(cdsm_peers[0].fail_count == 2 && cdsm_peers[0].token_fail_count == 0,
+          "scan : fail_count preserve, backoff de jeton remis a zero");
+    cdsm_peers_free();
+
     printf("  ---- %d FAIL ----\n", fails);
     return fails == 0 ? 0 : 1;
 }

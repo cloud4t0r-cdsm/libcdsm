@@ -268,15 +268,27 @@ static void test_derivation_d12(void) {
     /* Aller-retour GCM complet avec les material derives. */
     unsigned char plain[256];
     for (size_t i = 0; i < sizeof(plain); i++) plain[i] = (unsigned char)(i * 3 + 1);
+    unsigned char aad[CDSM_AAD_SIZE];
+    cdsm_build_aad(aad, 0x1122334455667788ULL, (uint32_t)sizeof(plain));
     size_t cipher_len = 0, plain_len = 0;
-    unsigned char *cipher = cdsm_compress_encrypt(plain, sizeof(plain), &cipher_len, key, iv);
+    unsigned char *cipher = cdsm_compress_encrypt(plain, sizeof(plain), &cipher_len, key, iv, aad, sizeof(aad));
     check(cipher != NULL, "D-12 : chiffrement avec materials derives", NULL);
     if (cipher) {
         unsigned char *back = cdsm_decrypt_uncompress(cipher, cipher_len, &plain_len,
-                                                      key, iv, sizeof(plain));
+                                                      key, iv, sizeof(plain), aad, sizeof(aad));
         check(back && plain_len == sizeof(plain) && memcmp(back, plain, sizeof(plain)) == 0,
               "D-12 : dechiffrement fidele", NULL);
         free(back);
+
+        /* R-25 : l'AAD (epoch/orig_size) authentifie le header. Une AAD
+           alteree doit invalider le tag GCM. */
+        unsigned char bad_aad[CDSM_AAD_SIZE];
+        memcpy(bad_aad, aad, sizeof(bad_aad));
+        bad_aad[0] ^= 0x01;
+        unsigned char *bad = cdsm_decrypt_uncompress(cipher, cipher_len, &plain_len,
+                                                     key, iv, sizeof(plain), bad_aad, sizeof(bad_aad));
+        check(bad == NULL, "R-25 : AAD alteree rejetee par GCM", NULL);
+        free(bad);
         free(cipher);
     }
 }

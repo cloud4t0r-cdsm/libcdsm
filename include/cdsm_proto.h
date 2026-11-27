@@ -28,8 +28,12 @@
  *     secret etire PBKDF2-HMAC-SHA256(token, sel=CIDR normalise+port) calcule
  *     une fois au cdsm_init (D-13). Le handshake repondait a n'importe quel
  *     nonce par SHA256(nonce||token) : oracle de brute-force hors-ligne pour
- *     un mot de passe humain. Cluster mixe v3/v4 : rejet handshake. */
-#define CDSM_PROTO_VERSION 4
+ *     un mot de passe humain. Cluster mixe v3/v4 : rejet handshake.
+ * 5 : le header crypto (epoch, orig_size) est authentifié par GCM en AAD
+ *     (R-25). Sans AAD, un attaquant pouvait modifier l'epoch ou la taille
+ *     annoncée pour provoquer des rejets, sans forger le contenu. Cluster
+ *     mixe v4/v5 : rejet handshake. */
+#define CDSM_PROTO_VERSION 5
 
 /* 'CDSM' */
 #define CDSM_PROTO_MAGIC 0x4344534d
@@ -81,6 +85,17 @@ static inline uint64_t cdsm_get_le64(const unsigned char *p) {
     uint64_t v = 0;
     for (int i = 7; i >= 0; i--) v = (v << 8) | (uint64_t)p[i];
     return v;
+}
+
+/* R-25 : AAD GCM du header crypto. On authentifie l'epoch et la taille
+   annoncée : les modifier invalide le tag. Le champ cipher_size est déjà
+   couvert implicitement par la longueur du texte chiffré et le contrôle
+   structurel à la réception. */
+#define CDSM_AAD_SIZE (8u + 4u)
+static inline void cdsm_build_aad(unsigned char aad[CDSM_AAD_SIZE],
+                                  uint64_t epoch, uint32_t orig_size) {
+    cdsm_put_le64(aad, epoch);
+    cdsm_put_le32(aad + 8, orig_size);
 }
 
 /* Type de message futur (pour extension) */

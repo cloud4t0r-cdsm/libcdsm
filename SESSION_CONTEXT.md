@@ -8,17 +8,18 @@ reste à faire.
 > INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12,
 > D-13 A+E — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : `make check` **9 PASS / 0 FAIL** ; netns **19 PASS / 0 FAIL**.
-> (Rejouée le 2026-11-27 : build 0 warning, `test_protocol` 47 PASS / 0 FAIL,
+> (Rejouée le 2026-11-27 : build 0 warning, `test_protocol` 48 PASS / 0 FAIL,
 > `test_scan_local` 7 contrôles / 0 FAIL, netns 19/0 — compteurs d'exécution,
 > pas de mémoire.)
 > **Les correctifs du 2026-11-27 sont regroupés ci-dessous** : §2t (inet_ntoa,
 > borne de trame, doc CRC) et P0/P1 R-1 à R-9 (§2u) ont été commités dans
-> `d8c4fef` ; les P2 R-10 à R-23 (§2v) sont appliqués et validés, pas encore
-> commités à l'écriture de ces lignes.
+> `d8c4fef` ; les P2 R-10 à R-23 (§2v) dans `f5670c9` ; les quick wins
+> R-24 à R-28 (§2w) sont appliqués et validés, pas encore commités.
 
-> ⚠️ **Proto à v4 (D-12 en v3, D-13 en v4)** : la montée doit être coordonnée
-> sur tout le cluster — un nœud v3 et un nœud v4 se rejettent au handshake
-> (log explicite). Un cluster encore en v2 est sur **deux** crans de retard.
+> ⚠️ **Proto à v5** (D-12 en v3, D-13 en v4, AAD GCM en v5) : la montée doit
+> être coordonnée sur tout le cluster — deux nœuds de versions différentes se
+> rejettent au handshake (log explicite). Un cluster v4 est sur un cran de
+> retard, un cluster v2 sur trois.
 >
 > **Reprise convenue : les trois restes de review §6 items 8a–8c (petits,
 > reproductibles, aucun ne demande de conception), puis le volet **restant** de
@@ -664,7 +665,7 @@ Le garde temporaire a été retiré, `refresh_shm.c` restauré à l'identique
 ### t) Trois correctifs hors catalogue (2026-11-27, non commités)
 
 Trois défauts trouvés à la relecture du code, sans rapport avec le catalogue
-D-* restant. Aucun changement de protocole (toujours v4).
+D-* restant. Aucun changement de protocole à cette étape (v4 ; §2w passe à v5 avec l'AAD).
 
 **1. `inet_ntoa` non réentrante — `src/scanlan.c`.**
 `find_local_ip_in_network_cidr()` formatait l'IP avec `inet_ntoa()`, qui rend un
@@ -789,7 +790,7 @@ R-1, R-3 et R-6 ; R-2/R-4/R-5/R-9 n'ont pas d'oracle dédié.
 ### v) P2 de la revue du 2026-11-27 (R-10 à R-23)
 
 Tous les findings P2 sont traités. Aucun changement de **format** de trame
-(le header crypto était déjà LE sur les machines LE) ; le protocole reste v4.
+(le header crypto était déjà LE sur les machines LE) ; le protocole reste v4 à cette étape (§2w passe à v5 avec l'AAD).
 
 **R-10 — écho de broadcast.** `src/refresh_dsm.c`, `src/refresh_shm.c`,
 `include/cdsm_shm.h`. `update_shm` mémorise le CRC de l'état appliqué
@@ -848,9 +849,54 @@ refusé). *Contre-preuve* : garde retiré → **3 FAIL**.
 `fopen` ; `sample.c` verrouille ses accès. Pas d'oracle runtime.
 
 **Validation (rejouée le 2026-11-27)** : build `-Werror` **0 warning** ;
-`make check` **9 PASS / 0 FAIL** (`test_protocol` **47 assertions**) ;
+`make check` **9 PASS / 0 FAIL** (`test_protocol` **48 assertions**) ;
 netns **19 PASS / 0 FAIL**. Contre-preuves mesurées pour R-12, R-13, R-14
 (ASan), R-18 ; R-10/R-15/R-16/R-17/R-19/R-20/R-21/R-23 sans oracle dédié.
+
+### w) Quick wins du 2026-11-27 (R-24 à R-28)
+
+Lot de finitions après le catalogue R-1..R-23. **Changement de protocole :
+v5** (AAD GCM), montée coordonnée requise.
+
+**R-24 — tri IP numérique.** `src/peers.c` : `peer_cmp_by_ip` compare les
+adresses IPv4 en ordre réseau (`inet_pton` + `ntohl`), plus `strcmp`. L'élection
+du jeton suit enfin 5 < 42 < 77. *Oracle* : `test_peers_scan` (10.0.0.2 <
+10.0.0.9 < 10.0.0.10). *Contre-preuve* : `strcmp` réintroduit → **1 FAIL**.
+
+**R-25 — AAD GCM sur le header, protocole v5.** `include/cdsm_proto.h`,
+`src/compress_mem.c`, `src/uncompress_mem.c`, appelants. `epoch` et `orig_size`
+(12 octets LE) sont passés en AAD à l'émission et vérifiés à la réception.
+Modifier ces champs invalide le tag. Le champ `cipher_size` reste couvert par
+la longueur du chiffré et le contrôle structurel. `CDSM_PROTO_VERSION` passe à
+**5** : cluster mixte v4/v5 rejeté au handshake. *Oracle* : `test_protocol`
+aller-retour avec AAD + AAD altérée rejetée (1 assertion). *Contre-preuve* :
+AAD ignorée au déchiffrement → **1 FAIL** (aller-retour).
+
+**R-26 — backoff de jeton.** `src/jetons.c`, `src/peers.c`. Un pair dont
+`token_fail_count >= CDSM_IP_PURGE_THRESHOLD` est sauté ; le scan remet ce
+compteur à zéro quand il revoit le pair. `fail_count` de diffusion, lui, est
+**préservé** d'un scan à l'autre (le handshake peut répondre alors que le port
+de données est filtré). `release_jeton` utilise `establish_connection()`
+(connect non bloquant borné par `CDSM_CONNECT_TIMEOUT_MS`) au lieu d'un
+`connect()` bloquant. Le repli « IP locale absente » ne s'envoie plus le jeton
+à soi-même. *Oracle* : `test_peers_scan` (fail_count préservé, backoff remis à
+zéro). *Contre-preuve* : préservation retirée → **1 FAIL**.
+
+**R-27 — `perror` résiduels.** `src/libcdsm.c` (`calloc`, `shm_open`,
+`ftruncate`, `mmap`, `pthread_mutex_init`) et `src/scanlan.c` (`getifaddrs`)
+journalisent via `Log(LOG_ERR, ...)`. Pas d'oracle.
+
+**R-28 — compteurs d'observabilité.** `include/cdsm_shm.h`,
+`src/refresh_dsm.c`, `src/refresh_shm.c`, `src/jetons.c`, `src/libcdsm.c`.
+Compteurs `stat_snapshots_sent/recv`, `stat_frames_rejected`,
+`stat_decrypt_fail`, `stat_echo_skipped`, incrémentés par
+`__sync_fetch_and_add` et journalisés en une ligne INFO au `cdsm_cleanup`.
+Pas d'oracle (lecture des logs).
+
+**Validation (rejouée le 2026-11-27)** : build `-Werror` **0 warning** ;
+`make check` **9 PASS / 0 FAIL** (`test_protocol` **48 assertions**) ;
+netns complet **19 PASS / 0 FAIL** avec le protocole v5/AAD. Contre-preuves
+mesurées pour R-24, R-25, R-26 ; R-27/R-28 sans oracle dédié.
 
 ---
 
@@ -946,13 +992,13 @@ un benchmark non lancé par check :
 
 | Test | Ce qu'il couvre |
 |---|---|
-| `test_protocol` | **47 assertions** : protocole (SIGPIPE, aller-retour, rejets header/CRC), borne de trame (R-2), encodage LE (R-11), parsing CIDR strict (R-13), matériaux GCM D-12 (IV ≠ préfixe de la clé, KAT HKDF), étirement D-13 (KAT du secret, normalisation du sel, heuristique d'entropie) |
+| `test_protocol` | **48 assertions** : protocole (SIGPIPE, aller-retour, rejets header/CRC), borne de trame (R-2), encodage LE (R-11), parsing CIDR strict (R-13), matériaux GCM D-12 (IV ≠ préfixe de la clé, KAT HKDF), AAD header/altération (R-25), étirement D-13 (KAT du secret, normalisation du sel, heuristique d'entropie) |
 | `test_peers_race` | course table des pairs / réélection — **fatal sous ASan** si l'UAF revient, silencieux sinon |
 | `test_init_args` | refus propres de token NULL/vide/trop long, CIDR NULL/vide, port hors [1,65533] et `shm_size` nul/trop grand (R-7/R-8) |
 | `test_token_listener` | un client silencieux ne gèle plus la circulation du jeton |
 | `test_init_fail_threads` | échec `pthread_create` (RLIMIT_NPROC) nettoyé sans double close ni cancel garbage |
 | `test_scan_local` | `find_local_ip_in_network_cidr` (inet_ntop, appels concurrents, interposition de l'ancienne `inet_ntoa`, refus CIDR strict R-13) |
-| `test_peers_scan` | un scan vide ne purge pas la table, un scan non vide purge les absents (R-6), copie `peer_min_ip` valable après free (R-14) |
+| `test_peers_scan` | un scan vide ne purge pas la table, un scan non vide purge les absents (R-6), copie `peer_min_ip` valable après free (R-14), tri numérique et préservation `fail_count`/backoff (R-24/R-26) |
 | `test_cleanup_global` | init/cleanup/init sans globale pendante (R-1), nom de segment sans token (R-12), second init refusé et retry après échec (R-18) |
 | `test_token_liveness` | ré-élection pendant l'attente du jeton (R-3) |
 
@@ -1098,6 +1144,10 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
     fuite, `FD_CLOEXEC`, `sample.c` verrouillé. Restent les limites assumées :
     payload SHM non sérialisé (endianness/layout identiques requis) et
     migration des anciens noms de segment.
+15. ~~**Quick wins R-24 à R-28**~~ — **faits** (voir §2w) : tri IP numérique,
+    AAD GCM (proto v5), `perror` → `Log`, backoff de jeton, compteurs
+    d'observabilité. Prochaine priorité : ASan en boucle sur S3.1 et pipeline
+    CI, puis diffs/fragmentation et F-1.
 
 ---
 

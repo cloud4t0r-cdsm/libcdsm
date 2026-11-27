@@ -23,7 +23,7 @@ extern char *find_local_ip_in_network_cidr(const char *);
 /* Verrou de la SHM : robuste au crash (D-5), remplace sem_wait/sem_post. */
 extern int cdsm_shm_lock(cdsm_shm_info_t *);
 extern int cdsm_shm_unlock(cdsm_shm_info_t *);
-static void broadcast_shm_to_cluster(void* data, size_t size, unsigned long long epoch);
+static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t size, unsigned long long epoch);
 /* La gestion des échecs par IP est désormais portée par cdsm_peer_t (voir
    peers.c) : un seul tableau structuré au lieu de trois tableaux parallèles
    qui se désynchronisaient (open_ips / ip_infos / cdsm_token_fail_counts). */
@@ -42,7 +42,7 @@ extern volatile int cdsm_global_stop;
    (R-4). La relire ici serait une course avec update_shm, qui peut adopter
    une epoch plus haute entre-temps : la frame partirait alors avec l'epoch
    d'un autre état que ses données. */
-static void broadcast_shm_to_cluster(void* data, size_t size, unsigned long long epoch) {
+static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t size, unsigned long long epoch) {
     /*
      * 1️⃣ Purge des IP injoignables
      * -----------------------------
@@ -72,7 +72,9 @@ static void broadcast_shm_to_cluster(void* data, size_t size, unsigned long long
     if (cdsm_generate_nonce(nonce) != 0 || cdsm_derive_key(nonce, CDSM_NONCE_WIRE_SIZE, key) != 0 ||
         cdsm_derive_iv(nonce, CDSM_NONCE_WIRE_SIZE, iv) != 0) { if (local) free(local); goto cleanup_ips; }
     size_t cipher_len = 0;
-    cipher = cdsm_compress_encrypt(data, size, &cipher_len, key, iv);
+    unsigned char aad[CDSM_AAD_SIZE];
+    cdsm_build_aad(aad, (uint64_t)epoch, (uint32_t)size);
+    cipher = cdsm_compress_encrypt(data, size, &cipher_len, key, iv, aad, sizeof(aad));
     if (!cipher) { if (local) free(local); goto cleanup_ips; }
     /* Nouveau header: [epoch(8)][orig_size(4)][cipher_size(4)][nonce(16)] */
     size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
@@ -87,6 +89,7 @@ static void broadcast_shm_to_cluster(void* data, size_t size, unsigned long long
     cdsm_put_le32(w, cipher_size32); w += sizeof(uint32_t);
     memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
     memcpy(w, cipher, cipher_len);
+    unsigned long sent_ok = 0;
     for (int i = 0; i < local_count; ++i) {
         const char *ip = local_peers[i].ip;
         if (local && strcmp(local, ip) == 0) continue; // ne pas s'auto-envoyer
@@ -109,7 +112,11 @@ static void broadcast_shm_to_cluster(void* data, size_t size, unsigned long long
         }
         /* Réussite → réinitialiser fail_count */
         cdsm_peers_record_success(ip);
+        sent_ok++;
         close(conn_info.sockfd);
+    }
+    if (sent_ok && inst) {
+        __sync_fetch_and_add(&inst->stat_snapshots_sent, sent_ok);
     }
     if (local) free(local);
     free(obuf);
@@ -243,11 +250,12 @@ void* update_dsm(void* arg) {
 
                                 if (snapshot_remote) {
                                     /* État déjà reçu : pas de diffusion. */
+                                    __sync_fetch_and_add(&shm_info->stat_echo_skipped, 1);
                                     snprintf(buff,sizeof(buff),"[refresh_dsm.c][update_dsm] Etat distant applique — pas de re-diffusion (epoch=%llu, crc=0x%08lx)\n", (unsigned long long)cdsm_get_epoch(), snapshot_crc);
                                     Log(LOG_INFO,buff);
                                     previous_crc = snapshot_crc;
                                 } else {
-                                    broadcast_shm_to_cluster(snapshot, shm_info->shm_size, new_epoch);
+                                    broadcast_shm_to_cluster(shm_info, snapshot, shm_info->shm_size, new_epoch);
                                     previous_crc = snapshot_crc;
                                 }
                             }

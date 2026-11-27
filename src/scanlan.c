@@ -166,8 +166,7 @@ char *find_local_ip_in_network_cidr(const char *lan_cidr)
 
     // Parcours des interfaces
     if (getifaddrs(&interfaces) == -1) {
-        perror("Erreur getifaddrs");
-	Log(LOG_ERR,"Erreur recuperation des interfaces réseau");
+        Log(LOG_ERR,"Erreur recuperation des interfaces réseau");
         return NULL;
     }
 

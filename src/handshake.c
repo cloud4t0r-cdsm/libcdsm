@@ -60,7 +60,7 @@ static int write_exact(int fd, const void *buf, size_t len) {
 
 /* Thread listener du handshake de decouverte (port+1).
  *
- * Protocole v4 :
+ * Protocole v5 :
  *   client -> serveur : [u32 version][16 nonce][16 iid_client]
  *   serveur -> client : [32 SHA256(nonce‖secret_étiré)][16 iid_serveur]
  *

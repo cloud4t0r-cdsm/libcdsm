@@ -355,7 +355,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
        contractuellement NULL depuis v2. */
     cdsm_shm_info_t* shm_info = calloc(1, sizeof(cdsm_shm_info_t));
     if (!shm_info) {
-        perror("malloc");
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Allocation de l'instance impossible [%s]\n", strerror(errno));
+        Log(LOG_ERR,buff);
         cdsm_release_owned_strings();
         return NULL;
     }
@@ -368,7 +369,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     // Création de la mémoire partagée (0600 : accès propriétaire uniquement)
     int shm_fd = shm_open(shm_name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (shm_fd == -1) {
-        perror("shm_open");
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] shm_open(%s) impossible [%s]\n", shm_name, strerror(errno));
+        Log(LOG_ERR,buff);
         free(shm_info);
         cdsm_release_owned_strings();
         return NULL;
@@ -388,7 +390,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
             Log(LOG_WARN,buff);
         }
         if (ftruncate(shm_fd, (off_t)total) == -1) {
-            perror("ftruncate");
+            snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] ftruncate(%zu) impossible [%s]\n", total, strerror(errno));
+            Log(LOG_ERR,buff);
             shm_unlink(shm_name);
             close(shm_fd);
             free(shm_info);
@@ -400,7 +403,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     // Mapping de la mémoire partagée
     shm_info->shm_ptr = mmap(NULL, total, PROT_READ | PROT_WRITE, MAP_SHARED, shm_fd, 0);
     if (shm_info->shm_ptr == MAP_FAILED) {
-        perror("mmap");
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] mmap(%zu) impossible [%s]\n", total, strerror(errno));
+        Log(LOG_ERR,buff);
         shm_unlink(shm_name);
         close(shm_fd);
         free(shm_info);
@@ -506,7 +510,8 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     shm_info->shm_initialized = 0;
     shm_info->first_scan_done = 0;
     if (pthread_mutex_init(&shm_info->lock, NULL) != 0) {
-        perror("pthread_mutex_init");
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] pthread_mutex_init(lock) impossible [%s]\n", strerror(errno));
+        Log(LOG_ERR,buff);
         /* shm_ptr a déjà été décalé sur les données : on repart de l'en-tête
            pour désmapper la TOTALITE (en-tête + données). */
         munmap((unsigned char *)shm_info->shm_ptr - CDSM_SHM_HEADER_SIZE, total);
@@ -697,6 +702,14 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
 
         // Nettoyage des ressources
         cdsm_peers_free();
+        /* R-28 : compteurs d'observabilité, lecture après join (plus aucun
+           thread ne les incrémente). */
+        snprintf(buff,sizeof(buff),
+                 "[libcdsm.c][cleanup] stats: snapshots_envoyes=%lu, recus=%lu, trames_rejetees=%lu, echecs_dechiffrement=%lu, echos_evites=%lu\n",
+                 shm_info->stat_snapshots_sent, shm_info->stat_snapshots_recv,
+                 shm_info->stat_frames_rejected, shm_info->stat_decrypt_fail,
+                 shm_info->stat_echo_skipped);
+        Log(LOG_INFO,buff);
     pthread_mutex_destroy(&shm_info->lock);
         /* D-5 : le robust mutex vit dans le segment, il est détruit avec
            lui — pas de sem_close/sem_unlink, et rien à libérer ici. */

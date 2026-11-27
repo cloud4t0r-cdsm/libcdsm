@@ -11,8 +11,10 @@
 extern void Log(unsigned short int mode,char *message);
 static __thread char buff[4096]; /* buffer de Logging thread-local */
 
-static unsigned char *compress_and_encrypt(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv) {
+static unsigned char *compress_and_encrypt(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv,
+                                           const unsigned char *aad, size_t aad_len) {
     if (!input || !output_len || !key || !iv) return NULL;
+    if (aad_len > 0 && !aad) return NULL;
     if (input_len > CDSM_MAX_PLAIN_SIZE) {
         snprintf(buff,sizeof(buff),"[compress_mem.c] Taille d'entrée excessive (%zu > %llu)", input_len, CDSM_MAX_PLAIN_SIZE);
         Log(LOG_ERR,buff);
@@ -49,6 +51,18 @@ static unsigned char *compress_and_encrypt(const void *input, size_t input_len, 
         EVP_CIPHER_CTX_free(ctx);
         free(compressed_data);
         return NULL;
+    }
+
+    /* R-25 : authentifier le header (epoch, orig_size) en AAD. */
+    if (aad_len > 0) {
+        int aad_out = 0;
+        if (EVP_EncryptUpdate(ctx, NULL, &aad_out, aad, (int)aad_len) != 1) {
+            snprintf(buff,sizeof(buff),"[compress_mem.c] Erreur lors de l'ajout de l'AAD GCM [%s]", strerror(errno));
+            Log(LOG_ERR,buff);
+            EVP_CIPHER_CTX_free(ctx);
+            free(compressed_data);
+            return NULL;
+        }
     }
 
     int cipher_len = (int)compressed_len + CDSM_AES_TAG_SIZE; /* GCM : len(chiffré) + tag */
@@ -102,7 +116,8 @@ static unsigned char *compress_and_encrypt(const void *input, size_t input_len, 
 }
 
 unsigned char *cdsm_compress_encrypt(const void *input, size_t input_len, size_t *cipher_len,
-                                     const unsigned char *key, const unsigned char *iv) {
-    return compress_and_encrypt(input, input_len, cipher_len, key, iv);
+                                     const unsigned char *key, const unsigned char *iv,
+                                     const unsigned char *aad, size_t aad_len) {
+    return compress_and_encrypt(input, input_len, cipher_len, key, iv, aad, aad_len);
 }
 

@@ -55,9 +55,12 @@ uint64_t cdsm_get_epoch(void);
 #define CDSM_TOKEN_MAXLEN 200
 
 unsigned char *cdsm_compress_encrypt(const void *input, size_t input_len, size_t *cipher_len,
-                                     const unsigned char *key, const unsigned char *iv);
+                                     const unsigned char *key, const unsigned char *iv,
+                                     const unsigned char *aad, size_t aad_len);
 unsigned char *cdsm_decrypt_uncompress(const void *cipher, size_t cipher_len, size_t *plain_len,
-                                       const unsigned char *key, const unsigned char *iv, size_t original_len);
+                                       const unsigned char *key, const unsigned char *iv,
+                                       size_t original_len,
+                                       const unsigned char *aad, size_t aad_len);
 
 /* Structure pour stocker les informations de connexion */
 #ifndef CDSM_CONNINFO_T_DEFINED
