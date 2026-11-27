@@ -8,16 +8,13 @@ reste à faire.
 > INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12,
 > D-13 A+E — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : `make check` **9 PASS / 0 FAIL** ; netns **19 PASS / 0 FAIL**.
-> (Rejouée le 2026-11-27 : build 0 warning, `test_protocol` 35 PASS / 0 FAIL,
-> `test_scan_local` 6 contrôles / 0 FAIL, netns 19/0 — compteurs d'exécution,
+> (Rejouée le 2026-11-27 : build 0 warning, `test_protocol` 47 PASS / 0 FAIL,
+> `test_scan_local` 7 contrôles / 0 FAIL, netns 19/0 — compteurs d'exécution,
 > pas de mémoire.)
-> **Trois correctifs hors catalogue du 2026-11-27 sont appliqués et validés mais
-> pas encore commités** : `inet_ntoa` → `inet_ntop`, borne de trame alignée sur
-> `CDSM_MAX_PLAIN_SIZE`, doc CRC — voir §2t.
-> **Les P0/P1 de la revue (R-1 à R-9) sont également appliqués et validés** :
-> cleanup sans globale pendante, listener borné, ré-élection pendant l'attente,
-> epoch capturée sous verrou, rejets journalisés, scan vide non destructif,
-> validation port/`shm_size`, compteur de jeton journalisé — voir §2u.
+> **Les correctifs du 2026-11-27 sont regroupés ci-dessous** : §2t (inet_ntoa,
+> borne de trame, doc CRC) et P0/P1 R-1 à R-9 (§2u) ont été commités dans
+> `d8c4fef` ; les P2 R-10 à R-23 (§2v) sont appliqués et validés, pas encore
+> commités à l'écriture de ces lignes.
 
 > ⚠️ **Proto à v4 (D-12 en v3, D-13 en v4)** : la montée doit être coordonnée
 > sur tout le cluster — un nœud v3 et un nœud v4 se rejettent au handshake
@@ -139,7 +136,7 @@ distribué, pas une erreur fatale.
 
 ### d) Noms de segment porteurs du port
 
-`/cdsm_shm_<token>_<port>`. Aligne le code sur l'identité de cluster du README.
+`/cdsm_shm_<empreinte-du-secret>_<port>` (R-12 : le token n'y figure plus).
 Corrige **D-6** (un `cdsm_cleanup` supprimait les noms encore utilisés par un
 pair local) et **D-6 bis** (le `memset` d'init effaçait l'état d'un processus
 local vivant).
@@ -789,6 +786,72 @@ retourné par `cdsm_peers_record_token_failure()` et journalisé
 toujours vert malgré la borne d'allocation). Contre-preuves ci-dessus pour
 R-1, R-3 et R-6 ; R-2/R-4/R-5/R-9 n'ont pas d'oracle dédié.
 
+### v) P2 de la revue du 2026-11-27 (R-10 à R-23)
+
+Tous les findings P2 sont traités. Aucun changement de **format** de trame
+(le header crypto était déjà LE sur les machines LE) ; le protocole reste v4.
+
+**R-10 — écho de broadcast.** `src/refresh_dsm.c`, `src/refresh_shm.c`,
+`include/cdsm_shm.h`. `update_shm` mémorise le CRC de l'état appliqué
+(`remote_crc` + `remote_crc_valid`, sous `inst->lock`). `update_dsm` compare
+le CRC courant à cette valeur **au début du tour** et **au moment de la copie
+avant diffusion** : un état reçu n'incrémente plus l'epoch et n'est plus
+rediffusé. La seconde vérification couvre un snapshot appliqué pendant
+`wait_for_jeton()`. Log INFO dans la fenêtre rare. *Oracle* : pas de test
+dédié ; netns S1/S6 passent (convergence et 143 réceptions).
+
+**R-11 — endianness du header.** `include/cdsm_proto.h`,
+`src/refresh_dsm.c`, `src/refresh_shm.c`, `src/jetons.c`. Helpers
+`cdsm_put/get_le32/64` et remplacement des `memcpy` natifs. Le **payload SHM**
+reste la disposition mémoire de l'application : endianness et layout doivent
+être identiques sur tous les nœuds (documenté). *Oracle* : `test_protocol`
+vecteurs LE (8 assertions).
+
+**R-12 — token dans `/dev/shm`.** `src/cdsm_crypto.c` (`cdsm_secret_fingerprint`),
+`src/libcdsm.c`. Le nom du segment est `/cdsm_shm_<empreinte-du-secret>_<port>`,
+pas `/cdsm_shm_<token>_<port>`. L'empreinte est un SHA-256 du secret étiré :
+pas d'oracle rapide. **Migration** : les segments créés par une version
+antérieure ne sont plus reconnus ni supprimés par `cdsm_cleanup` — ils restent
+dans `/dev/shm` jusqu'à suppression manuelle ou reboot. *Oracle* :
+`test_cleanup_global` glob `/dev/shm/cdsm_shm_*_<port>` et vérifie l'absence
+du token. *Contre-preuve* : nom token réintroduit → **2 FAIL**.
+
+**R-13 — CIDR strict.** `src/cdsm_crypto.c` (`cdsm_parse_prefix`),
+`src/scanlan.c`. `atoi` remplacé par `strtol` + `endptr`, premier caractère
+chiffre obligatoire, plage 0..32. *Oracle* : `test_protocol` (7 assertions) et
+`test_scan_local`. *Contre-preuve* : retour à `atoi` → **6 FAIL**.
+
+**R-14 — pointeurs hors verrou.** `src/peers.c` : `cdsm_peer_min_ip()` copie
+dans un buffer `__thread`. `src/scanlan.c` : `min_copy` capturée sous WRLOCK.
+*Oracle* : `test_peers_scan` lit le pointeur **après** `cdsm_peers_free()`.
+*Contre-preuve* : ancienne implémentation → **heap-use-after-free ASan**.
+
+**R-15 — OOM `strdup`.** `src/peers.c` vérifie `strdup` avant d'ajouter à
+`needs` ; `src/scanlan.c` saute les entrées NULL. Pas d'oracle (OOM).
+
+**R-16 — logs.** `src/logs.c` : mutex de threads (le `lockf` est par
+processus), `O_NOFOLLOW|O_CLOEXEC` sur le verrou `/tmp`, repli si
+`localtime_r` rend NULL, rotation 10 Mio vers `.1`. Pas d'oracle.
+
+**R-17 — erreurs de décompression.** `src/uncompress_mem.c` : `perror`
+remplacé par `Log(LOG_ERR, ...)`. Pas d'oracle.
+
+**R-18 — échec d'init.** `src/libcdsm.c` : validations avant copie, libération
+des copies sur tous les chemins d'échec, second `cdsm_init` refusé tant que
+l'instance vit, rwlock initialisé une seule fois (`cdsm_rwlock_live`).
+*Oracle* : `test_cleanup_global` (init invalide puis retry, second init
+refusé). *Contre-preuve* : garde retiré → **3 FAIL**.
+
+**R-19/R-20/R-21/R-23.** `ensure_listener` zéroïse `sockaddr_in` et vérifie
+`fcntl` ; `cdsm_cleanup(NULL)` ne construit plus de nom ; `SOCK_CLOEXEC` /
+`O_CLOEXEC` / `FD_CLOEXEC` sur sockets, `shm_open`, verrou de log, `accept` et
+`fopen` ; `sample.c` verrouille ses accès. Pas d'oracle runtime.
+
+**Validation (rejouée le 2026-11-27)** : build `-Werror` **0 warning** ;
+`make check` **9 PASS / 0 FAIL** (`test_protocol` **47 assertions**) ;
+netns **19 PASS / 0 FAIL**. Contre-preuves mesurées pour R-12, R-13, R-14
+(ASan), R-18 ; R-10/R-15/R-16/R-17/R-19/R-20/R-21/R-23 sans oracle dédié.
+
 ---
 
 ## 3. Défauts encore ouverts
@@ -806,8 +869,10 @@ R-1, R-3 et R-6 ; R-2/R-4/R-5/R-9 n'ont pas d'oracle dédié.
 
 ### Findings de la revue du 2026-11-27 (hors catalogue D-*)
 
-Relecture complète après les trois correctifs hors catalogue de §2t. Statut
-initial : **tous ouverts** ; R-1 à R-9 sont traités en P0/P1 dans §2u.
+Relecture complète après les trois correctifs hors catalogue de §2t. **Statut :
+R-1 à R-23 traités** (§2u pour P0/P1, §2v pour P2). Limites résiduelles
+documentées : le payload SHM reste non sérialisé (R-11) et les anciens noms de
+segment token-* ne sont plus reconnus (R-12).
 
 | # | Défaut | Fichier | Priorité |
 |---|---|---|---|
@@ -820,20 +885,20 @@ initial : **tous ouverts** ; R-1 à R-9 sont traités en P0/P1 dans §2u.
 | **R-7** | Aucune validation du port : `0`, négatif ou ≥ 65534 acceptés ; `port+1`/`port+2` débordent en 16 bits. | `src/libcdsm.c` | ✅ P1 |
 | **R-8** | Aucune validation de `shm_size` : 0 accepté (sync probablement impossible), > `CDSM_MAX_PLAIN_SIZE` accepté mais compression toujours refusée. | `src/libcdsm.c` | ✅ P1 |
 | **R-9** | `token_fail_count` incrémenté/remis à zéro mais jamais lu ; `extern int *cdsm_token_fail_counts` sans définition. | `src/peers.c`, `src/jetons.c`, `include/cdsm_common.h` | ✅ P1 |
-| **R-10** | Chaque snapshot reçu est re-diffusé (« écho ») : le CRC local change, `update_dsm` le traite comme mutation locale, epoch++ et broadcast. N diffusions par mutation. | `src/refresh_dsm.c`, `src/refresh_shm.c` | 🟡 P2 |
-| **R-11** | Endianness : le README annonce LE, le header crypto et le payload SHM sont copiés en natif. Cluster mixte LE/BE cassé ; layout 32/64 bits non vérifié. | `src/refresh_dsm.c`, `src/refresh_shm.c`, `src/cdsm_shm.h` | 🟡 P2 |
-| **R-12** | Le token apparaît dans le nom du segment `/dev/shm/cdsm_shm_<token>_<port>` : lisible par tout utilisateur local via `ls /dev/shm`. | `src/libcdsm.c` | 🟡 P2 |
-| **R-13** | Validation CIDR laxiste (`atoi`) : `10.0.0.0/24abc` est accepté comme `/24`. | `src/scanlan.c`, `src/cdsm_crypto.c` | 🟡 P2 |
-| **R-14** | Pointeurs rendus hors verrou : `cdsm_peer_min_ip()` (inutilisée) et `min_ip` dans `update_ips` après `WRUNLOCK`. | `src/peers.c`, `src/scanlan.c` | 🟡 P2 |
-| **R-15** | OOM : `strdup` non vérifié dans `cdsm_peers_replace_locked`, puis `strcmp(NULL, ...)` dans `update_ips` → SEGV. | `src/peers.c`, `src/scanlan.c` | 🟡 P2 |
-| **R-16** | `Log()` : `lockf` est par processus (pas par thread) ; verrou dans `/tmp` sans `O_NOFOLLOW` ; `localtime_r` non testé contre `NULL` ; pas de rotation. | `src/logs.c` | 🟡 P2 |
-| **R-17** | `uncompress_mem.c` utilise `perror` (stderr) là où le reste utilise `Log` (fichiers). | `src/uncompress_mem.c` | 🟡 P2 |
-| **R-18** | Échec de `cdsm_init` : copies token/CIDR laissées allouées ; `pthread_rwlock_init` rappelé sur un rwlock déjà initialisé en cas de retry. | `src/libcdsm.c` | 🟡 P2 |
-| **R-19** | `ensure_listener` : `sockaddr_in` non zéroïsé, retours `fcntl` non vérifiés. | `src/refresh_shm.c` | 🟡 P2 |
-| **R-20** | `cdsm_cleanup(NULL)` construit `shm_name` avec `%s` sur un `token` possiblement `NULL` (UB C). | `src/libcdsm.c` | 🟡 P2 |
-| **R-21** | Aucun `FD_CLOEXEC` sur sockets/fichiers ; une application qui `exec` hérite des fds. | divers | 🟡 P2 |
+| **R-10** | Chaque snapshot reçu était re-diffusé (« écho ») : le CRC local change, `update_dsm` le traitait comme mutation locale, epoch++ et broadcast. Corrigé : `remote_crc` mémorisé sous verrou, comparaison au CRC copié avant décision de diffusion. | `src/refresh_dsm.c`, `src/refresh_shm.c`, `include/cdsm_shm.h` | ✅ P2 |
+| **R-11** | Endianness : le README annonce LE, le header crypto et le payload SHM étaient copiés en natif. Corrigé : header crypto en **LE explicite** (`cdsm_put/get_le*`) ; le payload SHM reste natif, donc endianness/layout identiques requis (documenté). | `src/refresh_dsm.c`, `src/refresh_shm.c`, `src/cdsm_shm.h` | ✅ P2 |
+| **R-12** | Le token apparaissait dans le nom du segment `/dev/shm/cdsm_shm_<token>_<port>`. Corrigé : nom dérivé d'une empreinte du **secret étiré** + port. | `src/libcdsm.c`, `src/cdsm_crypto.c` | ✅ P2 |
+| **R-13** | Validation CIDR laxiste (`atoi`) : `10.0.0.0/24abc` était accepté comme `/24`. Corrigé par `cdsm_parse_prefix` strict (chiffres nus, 0..32). | `src/scanlan.c`, `src/cdsm_crypto.c` | ✅ P2 |
+| **R-14** | Pointeurs rendus hors verrou : `cdsm_peer_min_ip()` (inutilisée) et `min_ip` dans `update_ips` après `WRUNLOCK`. Corrigé : copie thread-local / copie sous verrou. | `src/peers.c`, `src/scanlan.c` | ✅ P2 |
+| **R-15** | OOM : `strdup` non vérifié dans `cdsm_peers_replace_locked`, puis `strcmp(NULL, ...)` dans `update_ips` → SEGV. Corrigé : `strdup` vérifié et garde dans la boucle. | `src/peers.c`, `src/scanlan.c` | ✅ P2 |
+| **R-16** | `Log()` : `lockf` par processus (pas par thread) ; verrou `/tmp` sans `O_NOFOLLOW` ; `localtime_r` non testé ; pas de rotation. Corrigé : mutex de threads, `O_NOFOLLOW|O_CLOEXEC`, repli `localtime_r`, rotation 10 Mio `.1`. | `src/logs.c` | ✅ P2 |
+| **R-17** | `uncompress_mem.c` utilise `perror` (stderr) là où le reste utilise `Log` (fichiers). Corrigé. | `src/uncompress_mem.c` | ✅ P2 |
+| **R-18** | Échec de `cdsm_init` : copies token/CIDR laissées allouées ; `pthread_rwlock_init` rappelé sur un rwlock déjà initialisé. Corrigé : validation avant copie, libération sur échec, second init refusé, rwlock initialisé une fois. | `src/libcdsm.c` | ✅ P2 |
+| **R-19** | `ensure_listener` : `sockaddr_in` non zéroïsé, retours `fcntl` non vérifiés. Corrigé. | `src/refresh_shm.c` | ✅ P2 |
+| **R-20** | `cdsm_cleanup(NULL)` construit `shm_name` avec `%s` sur un `token` possiblement `NULL` (UB C). Corrigé. | `src/libcdsm.c` | ✅ P2 |
+| **R-21** | Aucun `FD_CLOEXEC` sur sockets/fichiers ; une application qui `exec` hérite des fds. Corrigé : `SOCK_CLOEXEC`, `O_CLOEXEC`, `FD_CLOEXEC` sur `accept`/`fopen`. | divers | ✅ P2 |
 | **R-22** | README contradictoire : la réélection est décrite comme implémentée ailleurs, mais le schéma du cycle dit « non implémenté ». | `README.md` | ✅ P2 (doc) |
-| **R-23** | `sample.c` écrit sans `cdsm_shm_lock` : la démo de référence peut produire des snapshots déchirés. | `src/sample.c` | 🟡 P2 |
+| **R-23** | `sample.c` écrivait sans `cdsm_shm_lock` : la démo de référence pouvait produire des snapshots déchirés. Corrigé : lecture/écriture sous verrou. | `src/sample.c` | ✅ P2 |
 
 ### Non résolu : le core dump non reproduit
 
@@ -881,14 +946,14 @@ un benchmark non lancé par check :
 
 | Test | Ce qu'il couvre |
 |---|---|
-| `test_protocol` | **35 assertions** : protocole (SIGPIPE, aller-retour, rejets header/CRC), borne de trame (R-2), matériaux GCM D-12 (IV ≠ préfixe de la clé, KAT HKDF), étirement D-13 (KAT du secret, normalisation du sel, heuristique d'entropie) |
+| `test_protocol` | **47 assertions** : protocole (SIGPIPE, aller-retour, rejets header/CRC), borne de trame (R-2), encodage LE (R-11), parsing CIDR strict (R-13), matériaux GCM D-12 (IV ≠ préfixe de la clé, KAT HKDF), étirement D-13 (KAT du secret, normalisation du sel, heuristique d'entropie) |
 | `test_peers_race` | course table des pairs / réélection — **fatal sous ASan** si l'UAF revient, silencieux sinon |
 | `test_init_args` | refus propres de token NULL/vide/trop long, CIDR NULL/vide, port hors [1,65533] et `shm_size` nul/trop grand (R-7/R-8) |
 | `test_token_listener` | un client silencieux ne gèle plus la circulation du jeton |
 | `test_init_fail_threads` | échec `pthread_create` (RLIMIT_NPROC) nettoyé sans double close ni cancel garbage |
-| `test_scan_local` | `find_local_ip_in_network_cidr` (inet_ntop, appels concurrents, interposition de l'ancienne `inet_ntoa`) |
-| `test_peers_scan` | un scan vide ne purge pas la table, un scan non vide purge les absents (R-6) |
-| `test_cleanup_global` | init/cleanup/init : plus de globale pendante ni d'UAF (R-1) |
+| `test_scan_local` | `find_local_ip_in_network_cidr` (inet_ntop, appels concurrents, interposition de l'ancienne `inet_ntoa`, refus CIDR strict R-13) |
+| `test_peers_scan` | un scan vide ne purge pas la table, un scan non vide purge les absents (R-6), copie `peer_min_ip` valable après free (R-14) |
+| `test_cleanup_global` | init/cleanup/init sans globale pendante (R-1), nom de segment sans token (R-12), second init refusé et retry après échec (R-18) |
 | `test_token_liveness` | ré-élection pendant l'attente du jeton (R-3) |
 
 `test_peers_race` ne devient un oracle fort que sous ASan :
@@ -1027,11 +1092,12 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
     last-writer-wins sur le blob, taille fixe) se traitent après le catalogue
     de sécurité — le reste de D-13 (item 7) d'abord, parce que de vrais shells
     sur de vrais tokens rendent l'oracle de brute-force bien réelle.
-14. **Findings P2 R-10 à R-23** (voir §3) : écho de broadcast (R-10), endianness
-    (R-11), token dans le nom du segment SHM (R-12), validation CIDR stricte
-    (R-13), pointeurs hors verrou (R-14), OOM `strdup` (R-15), logs
-    (R-16/R-17), échec d'init (R-18), divers (R-19 à R-21, R-23). R-22 (doc
-    réélection) est déjà corrigé dans le README.
+14. ~~**Findings P2 R-10 à R-23**~~ — **faits** (voir §2v) : écho de
+    broadcast, header LE explicite, nom de segment sans token, CIDR strict,
+    pointeurs sous verrou, OOM `strdup`, logs durcis/rotationnés, init sans
+    fuite, `FD_CLOEXEC`, `sample.c` verrouillé. Restent les limites assumées :
+    payload SHM non sérialisé (endianness/layout identiques requis) et
+    migration des anciens noms de segment.
 
 ---
 

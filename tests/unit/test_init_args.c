@@ -39,6 +39,8 @@ int main(void) {
     expect_refuse(big,   "127.0.0.0/8", "token trop long (> CDSM_TOKEN_MAXLEN)");
     expect_refuse("INITARGS", NULL,     "cidr NULL");
     expect_refuse("INITARGS", "",       "cidr vide");
+    expect_refuse("INITARGS", "127.0.0.0/24abc", "cidr avec prefixe parasite (R-13)");
+    expect_refuse("INITARGS", "999.0.0.0/24",    "cidr non IPv4 (R-13)");
 
     /* R-7 : port +1 / +2 doivent tenir dans 16 bits. */
     expect_refuse_ex("INITARGS", "127.0.0.0/8", 0,     64, "port 0 refuse");

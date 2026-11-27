@@ -107,6 +107,8 @@ int main(void) {
           "CIDR non IPv4 refuse proprement (NULL)", NULL);
     check(find_local_ip_in_network_cidr("127.0.0.0/33") == NULL,
           "prefixe hors [0,32] refuse proprement (NULL)", NULL);
+    check(find_local_ip_in_network_cidr("127.0.0.0/24abc") == NULL,
+          "prefixe avec caracteres parasites refuse (R-13)", NULL);
 
     /* Volet réentrance : deux CIDR qui désignent des IP locales DIFFÉRENTES.
        C'est la condition nécessaire pour qu'un buffer statique partagé rende

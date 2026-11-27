@@ -141,7 +141,11 @@ char *find_local_ip_in_network_cidr(const char *lan_cidr)
         return NULL;
     }
     *barre = '\0';
-    int prefixe = atoi(barre + 1);
+    int prefixe = 0;
+    if (cdsm_parse_prefix(barre + 1, &prefixe) != 0) {
+        Log(LOG_ERR,"Préfixe CIDR invalide");
+        return NULL;
+    }
 
     // Conversion adresse réseau
     if (inet_pton(AF_INET, copie_cidr, &reseau_cidr) != 1) {
@@ -205,8 +209,8 @@ static int parse_cidr(const char *net_cidr, uint32_t *net_out, uint32_t *count_o
     char *slash = strchr(ipbuf, '/');
     if (!slash) return -1;
     *slash = '\0';
-    int prefix = atoi(slash + 1);
-    if (prefix < 0 || prefix > 32) return -1;
+    int prefix = 0;
+    if (cdsm_parse_prefix(slash + 1, &prefix) != 0) return -1;
 
     struct in_addr a;
     if (inet_pton(AF_INET, ipbuf, &a) != 1) return -1;
@@ -253,7 +257,7 @@ static int connect_timeout(int sock, struct sockaddr_in *addr, int timeout_ms) {
 static int probe_ip(const char *ip, int port, int timeout_ms,
                     unsigned char out_iid[CDSM_IID_SIZE]) {
     if (!token) return 0;
-    int sock = socket(AF_INET, SOCK_STREAM, 0);
+    int sock = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sock == -1) {
         snprintf(aux,sizeof(aux),"[scanlan.c] Erreur socket pour %s\n", ip);
         Log(LOG_ERR,aux);
@@ -456,12 +460,20 @@ void* update_ips(void* arg) {
                une iid différente a REDÉMARRÉ, il est donc ré-enfilé. */
             int needs_cnt = 0, any_added = 0;
             char **needs = NULL;
+            char min_copy[16];
+            int have_min = 0;
             CDSM_GLOBALS_WRLOCK();
             int previous_count = cdsm_peer_count;
             needs = cdsm_peers_replace_locked(new_peers, new_count, &needs_cnt, &any_added);
             int cur_count = cdsm_peer_count;
             int cur_has_jeton = has_jeton;
-            const char *min_ip = (cur_count > 0) ? cdsm_peers[0].ip : NULL;
+            /* R-14 : copier l'IP minimale SOUS le verrou. La lire apres
+               WRUNLOCK exposait un pointeur que le prochain scan peut
+               liberer (meme famille que l'UAF de reelection). */
+            if (cur_count > 0) {
+                snprintf(min_copy, sizeof(min_copy), "%s", cdsm_peers[0].ip);
+                have_min = 1;
+            }
             CDSM_GLOBALS_WRUNLOCK();
             /* new_peers appartient désormais à la table globale (pas de free). */
 
@@ -476,10 +488,11 @@ void* update_ips(void* arg) {
                 int eligible_immediate;
                 CDSM_GLOBALS_RDLOCK();
                 eligible_immediate = has_jeton ||
-                    (local_ip_tmp && min_ip && cur_count > 1 && strcmp(min_ip, local_ip_tmp) == 0);
+                    (local_ip_tmp && have_min && cur_count > 1 && strcmp(min_copy, local_ip_tmp) == 0);
                 CDSM_GLOBALS_RDUNLOCK();
 
                 for (int k = 0; k < needs_cnt; k++) {
+                    if (!needs[k]) continue;   /* R-15 : strdup en echec */
                     if (local_ip_tmp && strcmp(needs[k], local_ip_tmp) == 0) { free(needs[k]); continue; }
                     snprintf(aux,sizeof(aux),"[scanlan.c] Pair à initialiser : %s\n", needs[k]);
                     Log(LOG_INFO,aux);

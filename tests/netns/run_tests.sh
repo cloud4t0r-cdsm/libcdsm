@@ -591,7 +591,7 @@ sc_cleanup_shutdown() {
     info "note : /dev/shm est prive par noeud ici, donc l'effet croise de D-6"
     info "       (shm_unlink par un pair local) n'est pas exercible dans ce harnais."
     info "       Ce qui l'est en revanche : les noms portent desormais le port"
-    info "       (cdsm_shm_<token>_<port>), donc deux clusters de meme token"
+    info "       (cdsm_shm_<empreinte-du-secret>_<port>), donc deux clusters de meme token"
     info "       ne se recouvrent plus."
 }
 

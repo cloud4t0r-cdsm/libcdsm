@@ -56,6 +56,33 @@
 #define CDSM_MAX_FRAME_SIZE \
     (CDSM_ZLIB_BOUND(CDSM_MAX_PLAIN_SIZE) + CDSM_AES_TAG_SIZE + CDSM_CRYPTO_HEADER_SIZE)
 
+/* ================================================================
+ * R-11 : encodage explicite little-endian du header crypto
+ * ================================================================
+ * Le format est documenté LE, mais le code copiait les entiers natifs
+ * (`memcpy(&epoch, ...)`), donc big-endian. Ces helpers figent le fil :
+ * un nœud BE et un nœud LE lisent désormais le même header. Le PAYLOAD SHM
+ * reste, lui, dans la disposition mémoire de l'application : les nœuds d'un
+ * cluster doivent toujours partager endianness et layout (documenté). */
+static inline void cdsm_put_le32(unsigned char *p, uint32_t v) {
+    p[0] = (unsigned char)(v & 0xFFu);
+    p[1] = (unsigned char)((v >> 8) & 0xFFu);
+    p[2] = (unsigned char)((v >> 16) & 0xFFu);
+    p[3] = (unsigned char)((v >> 24) & 0xFFu);
+}
+static inline uint32_t cdsm_get_le32(const unsigned char *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+static inline void cdsm_put_le64(unsigned char *p, uint64_t v) {
+    for (int i = 0; i < 8; i++) p[i] = (unsigned char)((v >> (8 * i)) & 0xFFu);
+}
+static inline uint64_t cdsm_get_le64(const unsigned char *p) {
+    uint64_t v = 0;
+    for (int i = 7; i >= 0; i--) v = (v << 8) | (uint64_t)p[i];
+    return v;
+}
+
 /* Type de message futur (pour extension) */
 typedef enum {
     CDSM_MSG_SHM_BLOCK = 1

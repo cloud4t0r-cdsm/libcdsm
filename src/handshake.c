@@ -88,7 +88,7 @@ static int write_exact(int fd, const void *buf, size_t len) {
    `verbose` : journaliser la cause de l'échec (1re tentative seulement,
    pour ne pas noyer le log toutes les secondes). */
 static int open_handshake_listener(int verbose) {
-    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    int sockfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sockfd == -1) {
        if (verbose) {
           snprintf(buff,sizeof(buff),"[handshaker.c] Erreur socket [%s]", strerror(errno));
@@ -189,6 +189,9 @@ void* cdsm_handshake_listener_thread(void *arg) {
             Log(LOG_ERR,buff);
             continue;
         }
+        /* R-21 : pas de fuite du fd accepté dans un exec. */
+        int cfd_flags = fcntl(cfd, F_GETFD);
+        if (cfd_flags >= 0) (void)fcntl(cfd, F_SETFD, cfd_flags | FD_CLOEXEC);
 
         /* Timeout de lecture borne : un client qui se connecte puis se tait ne
            doit pas immobiliser ce thread (il borne la cadence de decouverte). */

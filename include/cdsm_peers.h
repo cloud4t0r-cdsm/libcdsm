@@ -26,8 +26,9 @@ extern int          cdsm_peer_count;
 /* Recherche d'index — l'appelant doit déjà détenir au moins RDLOCK. */
 int cdsm_peer_find_locked(const char *ip);
 
-/* IP lexicographiquement minimale, ou NULL si table vide. Pointeur valable
-   tant que la table n'est pas remplacée (usage immédiat). */
+/* IP lexicographiquement minimale, ou NULL si table vide. La valeur est
+   copiée dans un buffer thread-local : le pointeur reste valable après un
+   remplacement de la table (R-14). */
 const char *cdsm_peer_min_ip(void);
 
 /* Copie de la table (libre de pointeurs partagés). À free() par l'appelant. */

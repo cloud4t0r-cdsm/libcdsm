@@ -9,6 +9,16 @@
 
 static unsigned char *decrypt_and_uncompress(const void *, size_t , size_t *, const unsigned char *, const unsigned char *);
 
+/* R-17 : journaliser via Log() (fichiers) et non perror() (stderr seul,
+   souvent perdu pour un démon). Les erreurs OpenSSL ne renseignent pas
+   errno : le message reste explicite sans lui. */
+extern void Log(unsigned short int mode, char *message);
+static __thread char logbuff[512];
+static void log_uncompress_error(const char *msg) {
+    snprintf(logbuff, sizeof(logbuff), "[uncompress_mem.c] %s", msg);
+    Log(LOG_ERR, logbuff);
+}
+
 // Fonction pour déchiffrer et décompresser une zone mémoire
 static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len, size_t *output_len, const unsigned char *key, const unsigned char *iv) {
     // Étape 1 : Déchiffrement avec AES-256-GCM
@@ -21,22 +31,22 @@ static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len
 
     EVP_CIPHER_CTX *ctx = EVP_CIPHER_CTX_new();
     if (!ctx) {
-        perror("Erreur lors de l'initialisation du contexte AES");
+        log_uncompress_error("Allocation du contexte AES impossible");
         return NULL;
     }
 
     if (EVP_DecryptInit_ex(ctx, EVP_aes_256_gcm(), NULL, key, iv) != 1) {
-        perror("Erreur lors de l'initialisation AES-256-GCM");
+        log_uncompress_error("Echec de l'initialisation AES-256-GCM");
         EVP_CIPHER_CTX_free(ctx);
         return NULL;
     }
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_IVLEN, CDSM_AES_GCM_IV_SIZE, NULL) != 1) {
-        perror("Erreur lors du réglage de la taille IV GCM");
+        log_uncompress_error("Echec du reglage de la taille IV GCM");
         EVP_CIPHER_CTX_free(ctx);
         return NULL;
     }
     if (EVP_CIPHER_CTX_ctrl(ctx, EVP_CTRL_GCM_SET_TAG, CDSM_AES_TAG_SIZE, (void*)tag) != 1) {
-        perror("Erreur lors du réglage du tag GCM");
+        log_uncompress_error("Echec du reglage du tag GCM");
         EVP_CIPHER_CTX_free(ctx);
         return NULL;
     }
@@ -44,14 +54,14 @@ static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len
     size_t decrypted_len = ciphertext_len; // Taille max après déchiffrement
     unsigned char *decrypted_data = malloc(decrypted_len);
     if (!decrypted_data) {
-        perror("Erreur d'allocation mémoire pour le déchiffrement");
+        log_uncompress_error("Allocation memoire pour le dechiffrement impossible");
         EVP_CIPHER_CTX_free(ctx);
         return NULL;
     }
 
     int len = 0;
     if (EVP_DecryptUpdate(ctx, decrypted_data, &len, input, ciphertext_len) != 1) {
-        perror("Erreur lors du déchiffrement des données");
+        log_uncompress_error("Echec du dechiffrement des donnees");
         EVP_CIPHER_CTX_free(ctx);
         free(decrypted_data);
         return NULL;
@@ -59,7 +69,7 @@ static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len
 
     int final_len = 0;
     if (EVP_DecryptFinal_ex(ctx, decrypted_data + len, &final_len) != 1) {
-        perror("Erreur lors de la finalisation du déchiffrement");
+        log_uncompress_error("Echec de la finalisation du dechiffrement (tag GCM invalide ?)");
         EVP_CIPHER_CTX_free(ctx);
         free(decrypted_data);
         return NULL;
@@ -80,12 +90,12 @@ static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len
     uLongf expected = *output_len; /* capacity */
     unsigned char *uncompressed_data = malloc(expected);
     if (!uncompressed_data) {
-        perror("alloc décompression");
+        log_uncompress_error("Allocation memoire pour la decompression impossible");
         free(decrypted_data);
         return NULL;
     }
     if (uncompress(uncompressed_data, &expected, decrypted_data, decrypted_len) != Z_OK) {
-        perror("Erreur lors de la décompression (taille insuffisante?)");
+        log_uncompress_error("Echec de la decompression zlib (taille insuffisante ou flux corrompu)");
         free(decrypted_data); free(uncompressed_data); return NULL;
     }
     free(decrypted_data);

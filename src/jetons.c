@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <unistd.h>
 #include <errno.h>
+#include <fcntl.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
 #include <time.h>
@@ -133,9 +134,9 @@ void cdsm_flush_pending_init() {
                 unsigned char *w = obuf;
                 uint32_t orig_size32 = (uint32_t)inst->shm_size;
                 uint32_t cipher_size32 = (uint32_t)cipher_len;
-                memcpy(w, &epoch, sizeof(unsigned long long)); w += sizeof(unsigned long long);
-                memcpy(w, &orig_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
-                memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
+                cdsm_put_le64(w, (uint64_t)epoch); w += sizeof(unsigned long long);
+                cdsm_put_le32(w, orig_size32); w += sizeof(uint32_t);
+                cdsm_put_le32(w, cipher_size32); w += sizeof(uint32_t);
                 memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
                 memcpy(w, cipher, cipher_len);
             }
@@ -283,7 +284,7 @@ static void wait_passive_for_token() {
    tourne dans le démon de l'appelant, dont stderr n'est pas forcément un
    terminal — un échec muet condamnait le jeton sans laisser de trace. */
 static int open_token_listener(int verbose) {
-    int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    int sockfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (sockfd == -1) {
         if (verbose) {
             snprintf(buff,sizeof(buff),"[jeton.c][listener] Erreur socket [%s]", strerror(errno));
@@ -384,6 +385,9 @@ void* token_listener_thread(void *arg) {
             Log(LOG_ERR,buff);
             continue;
         }
+        /* R-21 : pas de fuite du fd accepté dans un exec. */
+        int cfd_flags = fcntl(cfd, F_GETFD);
+        if (cfd_flags >= 0) (void)fcntl(cfd, F_SETFD, cfd_flags | FD_CLOEXEC);
         /* Timeout de lecture borne : ce listener est un thread UNIQUE. Une
            connexion qui se connecte puis se tait immobiliserait le read()
            pour toujours et gelerait la circulation du jeton dans tout le
@@ -475,7 +479,7 @@ void release_jeton() {
             CDSM_GLOBALS_WRUNLOCK();
             goto cleanup_release;
         }
-        int sockfd = socket(AF_INET, SOCK_STREAM, 0);
+        int sockfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
         if (sockfd == -1) { perror("socket"); attempts++; continue; }
         struct sockaddr_in server_addr; memset(&server_addr,0,sizeof(server_addr));
         server_addr.sin_family = AF_INET;

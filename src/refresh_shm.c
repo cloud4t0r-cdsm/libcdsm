@@ -17,6 +17,7 @@
 extern void Log(unsigned short int mode,char *message);
 extern int establish_connection(connection_info_t* , const char* , int );
 extern char *find_local_ip_in_network_cidr(const char *);
+extern unsigned long calculate_crc32(const void *, size_t);   /* R-10 */
 /* Verrou de la SHM : robuste au crash (D-5), remplace sem_wait/sem_post. */
 extern int cdsm_shm_lock(cdsm_shm_info_t *);
 extern int cdsm_shm_unlock(cdsm_shm_info_t *);
@@ -42,6 +43,7 @@ static int ensure_listener(cdsm_shm_info_t *shm_info) {
     if (shm_info->listener_fd > 0) return 0;
     int server_fd;
     struct sockaddr_in address;
+    memset(&address, 0, sizeof(address));   /* R-19 : sin_zero propre */
     int opt = 1;
     char* local_ip = find_local_ip_in_network_cidr(cidr); // Récupération de l'IP
 
@@ -52,7 +54,7 @@ static int ensure_listener(cdsm_shm_info_t *shm_info) {
     }
 
     // Création du socket
-    if ((server_fd = socket(AF_INET, SOCK_STREAM, 0)) == -1) {
+    if ((server_fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0)) == -1) {
         snprintf(buff,sizeof(buff), "[refresh_shm.c] Error socket : %s",strerror(errno));
         Log(LOG_ERR,buff);
         free(local_ip);
@@ -101,7 +103,12 @@ static int ensure_listener(cdsm_shm_info_t *shm_info) {
     }
 
     int flags = fcntl(server_fd, F_GETFL, 0);
-    fcntl(server_fd, F_SETFL, flags | O_NONBLOCK);
+    if (flags == -1 || fcntl(server_fd, F_SETFL, flags | O_NONBLOCK) == -1) {
+        /* R-19 : select() fonctionne aussi sur un listener bloquant ; on
+           trace l'echec au lieu d'appliquer -1 | O_NONBLOCK. */
+        snprintf(buff,sizeof(buff), "[refresh_shm.c] Passage du listener en non bloquant impossible [%s]", strerror(errno));
+        Log(LOG_WARN,buff);
+    }
     shm_info->listener_fd = server_fd;
     snprintf(buff,sizeof(buff), "[refresh_shm.c] Listener prêt sur %d.",port);
     Log(LOG_INFO,buff);
@@ -142,6 +149,9 @@ void* update_shm(void* arg) {
         struct sockaddr_in addr; socklen_t alen = sizeof(addr);
         int cfd = accept(shm_info->listener_fd, (struct sockaddr*)&addr, &alen);
         if (cfd < 0) continue;
+        /* R-21 : le fd accepté ne doit pas fuir dans un exec du démon. */
+        int cfd_flags = fcntl(cfd, F_GETFD);
+        if (cfd_flags >= 0) (void)fcntl(cfd, F_SETFD, cfd_flags | FD_CLOEXEC);
         /* R-2 : sans ce timeout, un client muet immobilise le thread unique
            de réception et gèle la synchronisation de tout le nœud. */
         struct timeval rtv;
@@ -176,9 +186,9 @@ void* update_shm(void* arg) {
                 Log(LOG_WARN,buff);
             } else {
                 unsigned char *ptr = (unsigned char*)payload;
-                unsigned long long incoming_epoch; memcpy(&incoming_epoch, ptr, sizeof(unsigned long long)); ptr += sizeof(unsigned long long);
-                uint32_t orig_size32; memcpy(&orig_size32, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
-                uint32_t cipher_size32; memcpy(&cipher_size32, ptr, sizeof(uint32_t)); ptr += sizeof(uint32_t);
+                unsigned long long incoming_epoch = cdsm_get_le64(ptr); ptr += sizeof(unsigned long long);
+                uint32_t orig_size32 = cdsm_get_le32(ptr); ptr += sizeof(uint32_t);
+                uint32_t cipher_size32 = cdsm_get_le32(ptr); ptr += sizeof(uint32_t);
                 unsigned char nonce[CDSM_NONCE_WIRE_SIZE]; memcpy(nonce, ptr, CDSM_NONCE_WIRE_SIZE); ptr += CDSM_NONCE_WIRE_SIZE;
                 size_t remaining = (size_t)rlen - min_header;
                 if (remaining != cipher_size32) {
@@ -248,8 +258,15 @@ void* update_shm(void* arg) {
                             size_t copy_len = plain_len < shm_info->shm_size ? plain_len : shm_info->shm_size;
                             memcpy(shm_info->shm_ptr, plain, copy_len);
                             if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
+                            /* R-10 : mémoriser le CRC de l'état appliqué pour
+                               que update_dsm ne le re-diffuse pas comme une
+                               mutation locale. Calculé sous le verrou SHM,
+                               donc sur une image cohérente. */
+                            unsigned long applied_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
                             cdsm_shm_unlock(shm_info);
                             pthread_mutex_lock(&shm_info->lock);
+                            shm_info->remote_crc = applied_crc;
+                            shm_info->remote_crc_valid = 1;
                             if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
                             pthread_mutex_unlock(&shm_info->lock);
                             }

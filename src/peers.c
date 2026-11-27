@@ -30,11 +30,19 @@ int cdsm_peer_find_locked(const char *ip) {
     return -1;
 }
 
+/* IP lexicographiquement minimale, ou NULL si table vide. R-14 : la valeur
+   est copiée dans un buffer thread-local AVANT le déverrouillage. Rendre un
+   pointeur vers la table après RDUNLOCK exposait l'appelant au free() du
+   thread de scan (même famille que l'UAF de réélection, §2k). */
 const char *cdsm_peer_min_ip(void) {
+    static __thread char min_ip[16];
+    min_ip[0] = '\0';
     CDSM_GLOBALS_RDLOCK();
-    const char *r = (cdsm_peer_count > 0) ? cdsm_peers[0].ip : NULL;
+    if (cdsm_peer_count > 0) {
+        snprintf(min_ip, sizeof(min_ip), "%s", cdsm_peers[0].ip);
+    }
     CDSM_GLOBALS_RDUNLOCK();
-    return r;   /* pointeur valide tant que la table n'est pas remplacée */
+    return min_ip[0] ? min_ip : NULL;
 }
 
 /* Copie de la table courante. L'appelant possède le tableau et doit free().
@@ -86,13 +94,15 @@ char **cdsm_peers_replace_locked(cdsm_peer_t *new_peers, int n,
             cdsm_peers[j].token_fail_count = 0;
         }
         if (is_new) {
+            char *dup = strdup(new_peers[i].ip);   /* R-15 : jamais NULL dans needs */
+            if (!dup) continue;
             if (needs_n == cap) {
                 int ncap = cap ? cap * 2 : 8;
                 char **tmp = realloc(needs, (size_t)ncap * sizeof(char *));
-                if (!tmp) break;
+                if (!tmp) { free(dup); break; }
                 needs = tmp; cap = ncap;
             }
-            needs[needs_n++] = strdup(new_peers[i].ip);
+            needs[needs_n++] = dup;
         }
     }
 

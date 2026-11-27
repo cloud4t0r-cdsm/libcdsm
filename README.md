@@ -100,7 +100,8 @@ Sur deux machines réelles, même token / même réseau / même port :
 
 Vérifier dans les logs (`libcdsmlog_<hash>.log`, `libcdsmlog_<hash>.err` dans le
 répertoire courant) que le second nœud reçoit un snapshot et que le handshake
-n'a retenu aucune IP étrangère.
+n'a retenu aucune IP étrangère. Les fichiers tournent à 10 Mio vers `<nom>.1`
+et leur nom dérive du secret, jamais du token.
 
 Écrire dans la SHM : `sample` attend un `Entrée` au clavier puis incrémente son
 compteur — voir `src/sample.c` pour le mécanisme d'écriture.
@@ -199,7 +200,7 @@ après scan).
 
 Trois exécutables de démonstration sont fournis dans `src/` et compilés avec la lib (`build/src/`). Ils utilisent tous le **même token, CIDR, port et la même structure partagée** (`cdsm_test_shared.h`), donc lance-les avec des paramètres cohérents sur tous les nœuds.
 
-> Contrainte de co-location : sur une même machine, un cluster est identifié par le couple **(token, port de base)** — c'est ce que nomme le segment SHM (`/cdsm_shm_<token>_<port>`) ; le port détermine `port`, `port+1` (handshake) et `port+2` (jeton). Deux processus cdsm peuvent donc tourner sur la **même machine** s'ils visent des **clusters distincts** : token différent **et** port de base différent (espacé d'au moins 3). Avec le même token (SHM partagée) ou des ports qui se chevauchent → collision.
+> Contrainte de co-location : sur une même machine, un cluster est identifié par le couple **(token, port de base)** — c'est ce que nomme le segment SHM (`/cdsm_shm_<empreinte-du-secret>_<port>`, R-12 : le token n'apparaît plus dans `/dev/shm`) ; le port détermine `port`, `port+1` (handshake) et `port+2` (jeton). Deux processus cdsm peuvent donc tourner sur la **même machine** s'ils visent des **clusters distincts** : token différent **et** port de base différent (espacé d'au moins 3). Avec le même token (SHM partagée) ou des ports qui se chevauchent → collision.
 >
 > À ne pas confondre avec l'identité **réseau** du cluster : depuis le protocole v4, le secret de cluster dérive du triplet **(token, réseau, port)**. Deux nœuds doivent avoir les trois valeurs alignées pour se reconnaître ; les fichiers de log sont nommés d'après un hash du secret, jamais d'après le token.
 >
@@ -208,6 +209,8 @@ Trois exécutables de démonstration sont fournis dans `src/` et compilés avec 
 > - Les **programmes de test** ci-dessous figent le token (`CDSM_TEST_TOKEN`) : même sur des ports différents, deux d'entre eux sur une même machine partageraient le même segment SHM. Pour les tests tels quels, on lance donc un seul de ces programmes par machine.
 >
 > En cas de conflit de port (autre processus cdsm déjà sur ce port) ou d'absence d'IP locale dans le CIDR, `cdsm_init` **échoue rapidement** en retournant `NULL`, avec un message explicite dans le fichier de log `.err`.
+>
+> **Migration R-12 (nom du segment)** : le nom est dérivé d'une empreinte du secret étiré. Les segments créés par une version antérieure (`/cdsm_shm_<token>_<port>`) ne sont plus reconnus ni supprimés par `cdsm_cleanup` : les retirer manuellement (`rm /dev/shm/cdsm_shm_*`) avant un déploiement, ou redémarrer la machine. Un second `cdsm_init` tant que l'instance vit est refusé : appeler `cdsm_cleanup` d'abord.
 
 ### `sample`
 
@@ -439,6 +442,7 @@ Principes :
 ### Avantages
 
 - Évite la régression de l'état quand un flush d'initialisation arrive après des mises à jour plus récentes.
+- Un snapshot reçu n'est **pas** re-diffusé : son CRC est mémorisé (`remote_crc`) et `update_dsm` ne le traite pas comme une mutation locale (R-10). L'epoch ne gonfle plus d'un broadcast par récepteur.
 - Compatible avec futures optimisations (diffs incrémentaux, compression sélective).
 
 ### Limites actuelles
@@ -447,6 +451,7 @@ Principes :
 - Pas de gestion de rollback ni de saut d'epoch explicite.
 - Intégrité : tag GCM (16 octets) — authentification complète du bloc chiffré.
 - Pas d’anti-rejeu dédié (l’epoch monotonique couvre les cas simples).
+- Le **payload SHM** n'est pas sérialisé : les nœuds doivent partager endianness et layout applicatif, même si le header de trame est LE explicite (R-11).
 
 Blocage dans `cdsm_init` (MISE À JOUR) :
 
@@ -649,6 +654,14 @@ Offset  Taille   Champ           Description
 32      N        EGT             Donnees compressees, chiffrees AES-256-GCM, + tag (16B)
 
 Total header fixe: 32 octets.
+
+Encodage: les champs `epoch`, `orig_size` et `cipher_size` sont écrits en
+**little-endian explicite** (`cdsm_put_le32/64`), indépendamment de
+l'architecture de l'émetteur (R-11). Le **payload SHM** n'est pas sérialisé :
+il conserve la disposition mémoire de l'application, donc tous les nœuds d'un
+cluster doivent partager **endianness et layout** (mêmes structs, mêmes
+tailles/types). Un cluster mixte LE/BE fonctionne pour le header, pas pour les
+données applicatives.
 
 Derivation par transfert (HKDF-SHA256, RFC 5869; IKM = secret de cluster):
    cle AES-256(32B) = HKDF(sel=nonce, IKM=secret, label="cdsm-key-v3")
@@ -937,12 +950,16 @@ Cause possible:
    - shm_size nul ou > CDSM_MAX_PLAIN_SIZE (256 Mio)
    - Un port du cluster (port, port+1 ou port+2) est déjà utilisé sur la machine
      (autre processus cdsm sur le même port)
+   - Une instance cdsm est déjà active dans ce processus (second init sans
+     cdsm_cleanup)
    - Aucune IP locale ne correspond au CIDR fourni
 Action:
    - Lire le fichier de log .err : message [cdsm_init] "Token ...", "CIDR NULL ou
      vide", "Port N invalide...", "shm_size...", "Etirement du token impossible
      (CIDR invalide...)", "Port N déjà utilisé..." ou "Aucune IP locale dans le
      CIDR ..."
+   - Si le message dit qu'une instance est déjà active, appeler cdsm_cleanup()
+     avant le nouveau cdsm_init()
      (les refus antérieurs à l'étirement du secret sont dans
      `libcdsmlog_unknown.log`, les autres dans `libcdsmlog_<hash-du-secret>.log`)
    - Corriger le token / le CIDR / changer de port / arrêter le processus concurrent
@@ -1015,7 +1032,8 @@ Action:
 
 ## Changelog synthetique recent
 
-- **Durcissement 2026-11-27 (hors protocole, v4 inchangé)** : `cdsm_cleanup()` remet `cdsm_current_instance` à `NULL` (plus d'UAF ni de fuite au second init) ; timeout de lecture et borne d'allocation sur le listener de snapshots ; ré-élection réévaluée pendant l'attente du jeton et repli si l'IP locale manque de la table ; epoch capturée sous verrou avant diffusion ; rejets de trame journalisés ; un scan vide ne purge plus la table des pairs ; validation du port et de `shm_size` ; compteur `token_fail_count` journalisé (plus de tableau mort). Tests : 9 programmes `make check`, netns 19/0.
+- **Durcissement 2026-11-27, P0/P1 (hors protocole, v4 inchangé)** : `cdsm_cleanup()` remet `cdsm_current_instance` à `NULL` (plus d'UAF ni de fuite au second init) ; timeout de lecture et borne d'allocation sur le listener de snapshots ; ré-élection réévaluée pendant l'attente du jeton et repli si l'IP locale manque de la table ; epoch capturée sous verrou avant diffusion ; rejets de trame journalisés ; un scan vide ne purge plus la table des pairs ; validation du port et de `shm_size` ; compteur `token_fail_count` journalisé (plus de tableau mort). Tests : 9 programmes `make check`, netns 19/0.
+- **Durcissement 2026-11-27, P2** : plus d'écho de broadcast (CRC de l'état distant mémorisé) ; header crypto en little-endian explicite ; nom de segment dérivé d'une empreinte du secret (le token n'apparaît plus dans `/dev/shm`) ; parsing CIDR strict ; `cdsm_peer_min_ip()` et `min_ip` copiés sous verrou ; OOM `strdup` ; logs sérialisés entre threads, rotation 10 Mio, `O_NOFOLLOW`/`FD_CLOEXEC` ; `cdsm_init` sans fuite sur échec et second init refusé ; `sample.c` verrouillé. Tests : `test_protocol` 47 assertions, netns 19/0.
 - Scan initial synchronisé dans `cdsm_init` (réduction latence de découverte).
 - Suppression de l'auto-initialisation « seul après premier scan » ; initialisation locale seulement après mutation réelle ou snapshot.
 - Incrément de l'epoch désormais effectué aussi en mode solo lors de la première mutation.
@@ -1057,9 +1075,9 @@ Composants actuels:
   `HMAC-SHA256(secret, nonce)` tronque a 16 octets
 - Filtrage cluster: handshake `SHA256(nonce ‖ secret)` sur `port+1`, version de
   protocole verifiee en premier (rejet explicite si incompatible)
-- Isolation logique: noms SHM derives du token et du port
-  (`/cdsm_shm_<token>_<port>`) ; noms de fichiers de log derives d'un hash du
-  **secret** (le token n'y apparaît pas)
+- Isolation logique: noms SHM derives d'une empreinte du **secret** et du port
+  (`/cdsm_shm_<empreinte>_<port>`) ; noms de fichiers de log derives du meme
+  type d'empreinte (le token n'apparaît ni dans `/dev/shm` ni dans les logs)
 - Protection de la SHM : mutex **robust** `PTHREAD_PROCESS_SHARED` pose dans le
   segment (plus de sémaphore POSIX nommé) ; `cdsm_shm_lock()`/`cdsm_shm_unlock()`
   sont l'unique voie supportée
@@ -1104,6 +1122,10 @@ cdsm_shm_info_t* cdsm_init(const char *token, const char *cidr, int port, size_t
 ```
 
 Demarre l'infrastructure (threads, scan initial) et retourne une instance ou NULL.
+
+**Un seul `cdsm_init` actif par processus** : un second appel sans `cdsm_cleanup`
+préalable retourne `NULL` (R-18), pour ne pas remplacer les globales lues par
+les threads de l'instance en cours ni réinitialiser le rwlock.
 
 Retourne `NULL` (sans rien démarrer) si :
 

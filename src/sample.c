@@ -30,18 +30,36 @@ int main(int argc, char *argv[]) {
     /*int* counter = (int*) shm_info->shm_ptr; */
     mem=(SHARED)shm_info->shm_ptr; 
 
-while (mem->count < 10) {
+while (1) {
+    int c = 0;
+    if (cdsm_shm_lock(shm_info) != 0) break;
+    c = mem->count;
+    cdsm_shm_unlock(shm_info);
+    if (c >= 10) break;
+
     // Laisser le thread s'exécuter pendant un moment
     getchar();
 
-    mem->count++;
-    snprintf(mem->text,sizeof(mem->text),"test cloud4t0r ");
-    mem->text[14]=(char)(mem->count + 31);
+    /* R-23 : toute écriture concurrente avec les threads internes passe par
+       le verrou du segment (cdsm_shm_lock), comme le recommandent le README
+       et cdsm_test_shared.h. */
+    if (cdsm_shm_lock(shm_info) == 0) {
+        mem->count++;
+        snprintf(mem->text,sizeof(mem->text),"test cloud4t0r ");
+        mem->text[14]=(char)(mem->count + 31);
+        cdsm_shm_unlock(shm_info);
+    }
 
     getchar();
 
-    printf("[counter=%d]\n",mem->count);
-    printf("[text=%s]\n",mem->text);
+    if (cdsm_shm_lock(shm_info) == 0) {
+        c = mem->count;
+        char text[256];
+        snprintf(text, sizeof(text), "%s", mem->text);
+        cdsm_shm_unlock(shm_info);
+        printf("[counter=%d]\n",c);
+        printf("[text=%s]\n",text);
+    }
 }
     /*getchar();*/
 

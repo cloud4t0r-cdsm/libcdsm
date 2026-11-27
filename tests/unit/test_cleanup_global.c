@@ -12,6 +12,9 @@
  */
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+#include <ctype.h>
+#include <glob.h>
 #include "cdsm_common.h"
 
 extern cdsm_shm_info_t *cdsm_init(const char *, const char *, int, size_t);
@@ -29,6 +32,40 @@ static void run_cycle(const char *token, int port, const char *label) {
     check(h != NULL, label);
     if (!h) return;
 
+    /* R-18 : un second init tant que l'instance vit doit être refusé, sans
+       réinitialiser le rwlock ni remplacer les globales. */
+    check(cdsm_init("CLEANUPGLOBAL-OTHER", "127.0.0.0/24", port + 10, 4096) == NULL,
+          "second cdsm_init sans cleanup refuse");
+
+    /* R-12 : le nom du segment est une empreinte de 64 caractères hexa,
+       pas le token. Le motif à 64 '?' ignore les anciens segments
+       token-* éventuellement laissés dans /dev/shm. */
+    char pattern[128];
+    snprintf(pattern, sizeof(pattern),
+             "/dev/shm/cdsm_shm_"
+             "????????????????????????????????????????????????????????????????"
+             "_%d", port);
+    glob_t g;
+    int grc = glob(pattern, 0, NULL, &g);
+    if (grc == 0) {
+        check(g.gl_pathc >= 1, "segment SHM au nom empreinte (64 hex) cree");
+        int non_hex = 0;
+        for (size_t i = 0; i < g.gl_pathc; i++) {
+            const char *base = strrchr(g.gl_pathv[i], '/');
+            base = base ? base + 1 : g.gl_pathv[i];
+            /* "cdsm_shm_" = 9 caractères, puis 64 hex */
+            for (int k = 0; k < 64; k++) {
+                if (!isxdigit((unsigned char)base[9 + k])) non_hex = 1;
+            }
+        }
+        check(!non_hex, "nom du segment SHM hexadecimal, sans le token (R-12)");
+        globfree(&g);
+    } else if (grc == GLOB_NOMATCH) {
+        check(0, "segment SHM au nom empreinte (64 hex) cree");
+    } else {
+        printf("  SKIP segment SHM non listable (/dev/shm)\n");
+    }
+
     cdsm_cleanup(h);
 
     /* R-1 : plus aucune instance active. */
@@ -45,6 +82,11 @@ int main(void) {
     setenv("CDSM_SCAN_MAX_HOSTS", "1024", 1);
 
     printf("test_cleanup_global : init/cleanup/init (R-1)\n");
+
+    /* R-13/R-18 : un init invalide ne laisse pas le rwlock dans un état
+       réinitialisable de travers ; le cycle valide qui suit doit marcher. */
+    check(cdsm_init("CLEANUPBAD", "127.0.0.0/24abc", 29660, 4096) == NULL,
+          "init avec CIDR invalide refusee (prefixe '24abc')");
 
     run_cycle("CLEANUPGLOBAL1", 29660, "premier cdsm_init");
     /* Second cycle : sans la remise a NULL, le init suivant ne prend pas

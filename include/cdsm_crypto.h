@@ -54,9 +54,18 @@ int cdsm_stretch_secret(const char *tok, const char *net_cidr, int port,
    "10.0.0.1/24" et "10.0.0.0/24" donnent le même sel. */
 int cdsm_normalize_cidr(const char *net_cidr, char out[], size_t outlen);
 
+/* R-13 : parse un préfixe CIDR strict (entier décimal nu dans [0,32]).
+   Retourne 0 si OK, -1 sinon. */
+int cdsm_parse_prefix(const char *s, int *out);
+
 /* D-13/E : heuristique d'entropie. Non nul si le token ressemble à un
    mot de passe humain (court ou peu de classes de caractères). */
 int cdsm_token_is_weak(const char *tok);
+
+/* R-12 : empreinte hexadécimale (64 caractères + NUL) du secret étiré,
+   pour nommer le segment SHM sans exposer le token. Doit être appelée
+   après cdsm_stretch_secret(). */
+int cdsm_secret_fingerprint(char out[65]);
 
 #define CDSM_TOKEN_TAG_SIZE 16
 

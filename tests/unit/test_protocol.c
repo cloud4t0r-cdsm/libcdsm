@@ -418,6 +418,50 @@ static void test_frame_bound(void) {
     }
 }
 
+/* ------------------------------------------------------------------ */
+/* R-11/R-13 : encodage LE du header et parsing CIDR strict.           */
+/* ------------------------------------------------------------------ */
+static void test_wire_le_et_cidr(void) {
+    unsigned char b8[8];
+    cdsm_put_le64(b8, 0x0102030405060708ULL);
+    static const unsigned char want8[8] = {
+        0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01
+    };
+    check(memcmp(b8, want8, sizeof(want8)) == 0,
+          "R-11 : put_le64 ecrit little-endian", NULL);
+    check(cdsm_get_le64(b8) == 0x0102030405060708ULL,
+          "R-11 : get_le64 relit la valeur", NULL);
+
+    unsigned char b4[4];
+    cdsm_put_le32(b4, 0xA1B2C3D4u);
+    static const unsigned char want4[4] = { 0xD4, 0xC3, 0xB2, 0xA1 };
+    check(memcmp(b4, want4, sizeof(want4)) == 0,
+          "R-11 : put_le32 ecrit little-endian", NULL);
+    check(cdsm_get_le32(b4) == 0xA1B2C3D4u,
+          "R-11 : get_le32 relit la valeur", NULL);
+
+    int p = -1;
+    check(cdsm_parse_prefix("24", &p) == 0 && p == 24,
+          "R-13 : prefixe 24 accepte", NULL);
+    check(cdsm_parse_prefix("24abc", &p) == -1,
+          "R-13 : prefixe '24abc' refuse", NULL);
+    check(cdsm_parse_prefix("", &p) == -1,
+          "R-13 : prefixe vide refuse", NULL);
+    check(cdsm_parse_prefix("+24", &p) == -1,
+          "R-13 : prefixe '+24' refuse", NULL);
+    check(cdsm_parse_prefix("33", &p) == -1,
+          "R-13 : prefixe 33 refuse", NULL);
+
+    char out[64];
+    check(cdsm_normalize_cidr("10.0.0.1/24", out, sizeof(out)) == 0 &&
+          strcmp(out, "10.0.0.0/24") == 0,
+          "R-13 : CIDR normalise (bits hote masques)", NULL);
+    check(cdsm_normalize_cidr("10.0.0.0/24abc", out, sizeof(out)) == -1,
+          "R-13 : CIDR '10.0.0.0/24abc' refuse", NULL);
+    check(cdsm_normalize_cidr("10.0.0.0/", out, sizeof(out)) == -1,
+          "R-13 : CIDR sans prefixe refuse", NULL);
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "verbose") == 0) verbose = 1;
 
@@ -427,6 +471,7 @@ int main(int argc, char **argv) {
     test_header_rejete();
     test_crc_corrompu();
     test_frame_bound();
+    test_wire_le_et_cidr();
     test_derivation_d12();
     test_derivation_d13();
 

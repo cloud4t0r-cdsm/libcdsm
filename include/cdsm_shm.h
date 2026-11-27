@@ -72,6 +72,11 @@ typedef struct {
     int initial_populate_done;    // flag: envoi initial aux pairs déjà présents effectué
     int shm_initialized;          // flag: contenu significatif déjà appliqué (local ou distant)
     int first_scan_done; /* marque la complétion du premier scan réseau */
+    /* R-10 : CRC du dernier snapshot distant appliqué. update_dsm compare le
+       CRC local à cette valeur pour ne pas re-diffuser un état reçu (écho).
+       Protégés par `lock`. */
+    unsigned long remote_crc;
+    int remote_crc_valid;
 } cdsm_shm_info_t;
 
 /* ================================================================

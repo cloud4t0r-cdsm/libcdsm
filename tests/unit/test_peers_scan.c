@@ -61,7 +61,17 @@ int main(void) {
     check(table_count() == 1 && table_has("10.0.0.1") && !table_has("10.0.0.2"),
           "scan non vide : pair absent purge, pair vu conserve");
 
+    /* R-14 : cdsm_peer_min_ip() rend une copie thread-local, pas un pointeur
+       dans la table. On lit le pointeur APRÈS la libération de la table :
+       l'ancienne implémentation rendait un pointeur pendulaire (UAF, fatal
+       sous ASan). */
+    const char *minp = cdsm_peer_min_ip();
     cdsm_peers_free();
+    char min_copy[16];
+    snprintf(min_copy, sizeof(min_copy), "%s", minp ? minp : "");
+    check(strcmp(min_copy, "10.0.0.1") == 0,
+          "peer_min_ip rend une copie valable apres liberation de la table");
+
     printf("  ---- %d FAIL ----\n", fails);
     return fails == 0 ? 0 : 1;
 }

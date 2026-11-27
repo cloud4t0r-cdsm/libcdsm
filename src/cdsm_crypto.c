@@ -3,6 +3,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
+#include <errno.h>
 #include <arpa/inet.h>
 #include <openssl/sha.h>
 #include <openssl/opensslv.h>
@@ -41,6 +42,21 @@ int cdsm_generate_random_u64(uint64_t *out) {
  * SHA-256 par candidat : il faut refaire le PBKDF2 par candidat.
  * ================================================================ */
 
+/* R-13 : parse un préfixe CIDR de façon stricte. `atoi` acceptait
+   "24abc" comme 24 et "" comme 0, alors que le README promet un refus des
+   CIDR invalides. Retourne 0 si le préfixe est un entier décimal nu dans
+   [0,32], -1 sinon. */
+int cdsm_parse_prefix(const char *s, int *out) {
+    if (!s || !*s || !out) return -1;
+    if (!isdigit((unsigned char)s[0])) return -1;   /* rejette +, -, espaces */
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(s, &end, 10);
+    if (end == s || *end != '\0' || errno == ERANGE || v < 0 || v > 32) return -1;
+    *out = (int)v;
+    return 0;
+}
+
 int cdsm_normalize_cidr(const char *net_cidr, char out[], size_t outlen) {
     if (!net_cidr || !out || outlen < 9) return -1;
     char copie[64];
@@ -48,8 +64,8 @@ int cdsm_normalize_cidr(const char *net_cidr, char out[], size_t outlen) {
     char *barre = strchr(copie, '/');
     if (!barre) return -1;
     *barre = '\0';
-    int prefix = atoi(barre + 1);
-    if (prefix < 0 || prefix > 32) return -1;
+    int prefix = 0;
+    if (cdsm_parse_prefix(barre + 1, &prefix) != 0) return -1;
     struct in_addr a;
     if (inet_pton(AF_INET, copie, &a) != 1) return -1;
     uint32_t ip = ntohl(a.s_addr);
@@ -76,6 +92,21 @@ int cdsm_stretch_secret(const char *tok, const char *net_cidr, int port,
                           CDSM_KDF_ITERATIONS, EVP_sha256(),
                           CDSM_SECRET_SIZE, out) != 1)
         return -1;
+    return 0;
+}
+
+/* R-12 : empreinte hexadécimale du secret étiré, utilisée pour nommer le
+   segment SHM. Le token n'apparaît plus dans /dev/shm (lisible par tout
+   utilisateur local via `ls`), et l'empreinte n'est pas un oracle rapide :
+   la retrouver depuis un candidat coûte le PBKDF2 complet. */
+int cdsm_secret_fingerprint(char out[65]) {
+    if (!out) return -1;
+    static const unsigned char nonce[8] = {'c','d','s','m','-','s','h','m'};
+    unsigned char h[32];
+    if (cdsm_hash_nonce_secret(nonce, sizeof(nonce), cdsm_secret, CDSM_SECRET_SIZE, h) != 0)
+        return -1;
+    for (int i = 0; i < 32; i++) snprintf(out + i * 2, 3, "%02x", h[i]);
+    memset(h, 0, sizeof(h));
     return 0;
 }
 

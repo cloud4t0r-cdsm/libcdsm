@@ -32,7 +32,7 @@ static int connect_timeout_ms(void) {
 
 // Fonction pour établir une connexion avec un nœud distant
 int establish_connection(connection_info_t* conn_info, const char* ip, int port) {
-    conn_info->sockfd = socket(AF_INET, SOCK_STREAM, 0);
+    conn_info->sockfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (conn_info->sockfd == -1) {
         snprintf(buff,sizeof(buff),"[connect.c] Erreur socket [%s]", strerror(errno));
         Log(LOG_ERR,buff);

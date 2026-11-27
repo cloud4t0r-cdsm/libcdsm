@@ -80,11 +80,11 @@ static void broadcast_shm_to_cluster(void* data, size_t size, unsigned long long
     obuf = malloc(total);
     if (!obuf) { if (local) free(local); free(cipher); goto cleanup_ips; }
     unsigned char *w = obuf;
-    memcpy(w, &epoch, sizeof(unsigned long long)); w += sizeof(unsigned long long);
+    cdsm_put_le64(w, (uint64_t)epoch); w += sizeof(unsigned long long);
     uint32_t orig_size32 = (uint32_t)size;
     uint32_t cipher_size32 = (uint32_t)cipher_len;
-    memcpy(w, &orig_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
-    memcpy(w, &cipher_size32, sizeof(uint32_t)); w += sizeof(uint32_t);
+    cdsm_put_le32(w, orig_size32); w += sizeof(uint32_t);
+    cdsm_put_le32(w, cipher_size32); w += sizeof(uint32_t);
     memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
     memcpy(w, cipher, cipher_len);
     for (int i = 0; i < local_count; ++i) {
@@ -143,7 +143,22 @@ void* update_dsm(void* arg) {
             cdsm_shm_unlock(shm_info);
         }
 
-        int changed = verrou_ok && (current_crc != previous_crc);
+        /* R-10 : si le CRC courant est celui du dernier snapshot distant
+           appliqué, ce n'est pas une mutation locale : on réaligne la
+           référence et on ne rediffuse pas (sinon chaque réception
+           déclenche un broadcast en cascade et fait gonfler l'epoch). */
+        int current_remote = 0;
+        if (verrou_ok) {
+            pthread_mutex_lock(&shm_info->lock);
+            if (shm_info->remote_crc_valid && shm_info->remote_crc == current_crc) {
+                current_remote = 1;
+                shm_info->remote_crc_valid = 0;
+            }
+            pthread_mutex_unlock(&shm_info->lock);
+            if (current_remote) previous_crc = current_crc;
+        }
+
+        int changed = verrou_ok && !current_remote && (current_crc != previous_crc);
         /*if (changed) {
             printf("Changement détecté dans la mémoire partagée !\n");
             if (shm_info->shm_size > 0) {
@@ -206,16 +221,35 @@ void* update_dsm(void* arg) {
                                 Log(LOG_ERR,buff);
                             }
                             if (copie_ok) {
-                                // Incrémenter epoch avant diffusion, et capturer
-                                // la valeur SOUS le verrou (R-4).
-                                unsigned long long new_epoch;
+                                /* R-10 : décider sur le CRC de l'image
+                                   effectivement copiée, pas sur celui lu au
+                                   début du tour. Un snapshot distant peut
+                                   être appliqué pendant wait_for_jeton() :
+                                   sans cette vérification, sa copie serait
+                                   rediffusée comme mutation locale. */
+                                unsigned long snapshot_crc = calculate_crc32(snapshot, shm_info->shm_size);
+                                int snapshot_remote = 0;
+                                unsigned long long new_epoch = 0;
                                 pthread_mutex_lock(&shm_info->lock);
-                                shm_info->shm_epoch++;
-                                shm_info->shm_initialized = 1;
-                                new_epoch = shm_info->shm_epoch;
+                                if (shm_info->remote_crc_valid && shm_info->remote_crc == snapshot_crc) {
+                                    snapshot_remote = 1;
+                                    shm_info->remote_crc_valid = 0;
+                                } else {
+                                    shm_info->shm_epoch++;
+                                    shm_info->shm_initialized = 1;
+                                    new_epoch = shm_info->shm_epoch;
+                                }
                                 pthread_mutex_unlock(&shm_info->lock);
 
-                                broadcast_shm_to_cluster(snapshot, shm_info->shm_size, new_epoch);
+                                if (snapshot_remote) {
+                                    /* État déjà reçu : pas de diffusion. */
+                                    snprintf(buff,sizeof(buff),"[refresh_dsm.c][update_dsm] Etat distant applique — pas de re-diffusion (epoch=%llu, crc=0x%08lx)\n", (unsigned long long)cdsm_get_epoch(), snapshot_crc);
+                                    Log(LOG_INFO,buff);
+                                    previous_crc = snapshot_crc;
+                                } else {
+                                    broadcast_shm_to_cluster(snapshot, shm_info->shm_size, new_epoch);
+                                    previous_crc = snapshot_crc;
+                                }
                             }
                             free(snapshot);
                         } else {
@@ -224,11 +258,9 @@ void* update_dsm(void* arg) {
                                      shm_info->shm_size);
                             Log(LOG_ERR,buff);
                         }
-                        /* previous_crc n'avance que si l'image a vraiment ete
-                           capturee sous verrou. Sinon la mutation paraitrait «
-                           deja diffusee » et ne partirait jamais : le tour
-                           suivant la reverra et la diffusera. */
-                        if (copie_ok) previous_crc = current_crc;
+                        /* previous_crc est avancé dans le bloc ci-dessus, sur
+                           le CRC de l'image copiée. En cas d'échec de copie,
+                           il ne bouge pas : le tour suivant rediffusera. */
                     }
                     release_jeton();
                 }

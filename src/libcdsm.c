@@ -135,7 +135,7 @@ cdsm_shm_info_t* cdsm_init(const char *, const char *, int, size_t );
 /* Tente un bind temporaire sur (bind_ip|INADDR_ANY):p pour vérifier la dispo
    du port. Retourne 0 si libre, -1 sinon (errno préservé). */
 static int cdsm_try_bind(const char *bind_ip, int p) {
-    int fd = socket(AF_INET, SOCK_STREAM, 0);
+    int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (fd == -1) return -1;
     int opt = 1; setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
     struct sockaddr_in a; memset(&a, 0, sizeof(a));
@@ -179,14 +179,44 @@ static int cdsm_preflight_ports(const char *cl_cidr, int base_port) {
     return rc;
 }
 
+/* R-18 : le rwlock global est initialisé statiquement. On ne le réinitialise
+   qu'après un cdsm_cleanup qui l'a détruit — réinitialiser un rwlock déjà
+   initialisé (cas d'un init qui échoue puis est retenté) est indéfini. */
+static int cdsm_rwlock_live = 1;
+
+/* R-18 : libère les copies possédées de token/cidr et détache les globales
+   qui les désignent. Utilisé par cdsm_cleanup et par tous les chemins
+   d'échec de cdsm_init postérieurs à l'allocation. */
+static void cdsm_release_owned_strings(void) {
+    CDSM_GLOBALS_WRLOCK();
+    if (token == cdsm_token_owned) token = NULL;
+    if (cidr == cdsm_cidr_owned) cidr = NULL;
+    free(cdsm_token_owned); cdsm_token_owned = NULL;
+    free(cdsm_cidr_owned); cdsm_cidr_owned = NULL;
+    CDSM_GLOBALS_WRUNLOCK();
+}
+
 // Fonction pour initialiser la mémoire partagée et démarrer le thread
 cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_port,size_t size) {
     char shm_name[BUFLEN1];
-    char sem_name[BUFLEN1];
+    char shm_fp[65];
 
-    /* Initialiser le rwlock global (PTHREAD_RWLOCK_INITIALIZER suffit pour les statiques,
-       mais on le réinitialise proprement au cas où cdsm_cleanup aurait été appelé avant) */
-    pthread_rwlock_init(&cdsm_globals_rwlock, NULL);
+    /* R-18 : un seul cluster par processus. Refuser un second init tant que
+       le premier n'a pas été nettoyé évite de réinitialiser le rwlock en
+       cours d'usage et de laisser les threads de l'ancienne instance lire des
+       globales remplacées. */
+    if (cdsm_current_instance) {
+        Log(LOG_ERR, "[libcdsm.c][cdsm_init] Une instance est déjà active — appeler cdsm_cleanup() avant un nouveau cdsm_init().");
+        return NULL;
+    }
+
+    if (!cdsm_rwlock_live) {
+        if (pthread_rwlock_init(&cdsm_globals_rwlock, NULL) != 0) {
+            Log(LOG_ERR, "[libcdsm.c][cdsm_init] Initialisation du rwlock global impossible — initialisation refusée.");
+            return NULL;
+        }
+        cdsm_rwlock_live = 1;
+    }
 
     /* Identité d'instance : régénérée à chaque init pour que deux processus
        ne puissent jamais être confondus (détection de redémarrage). */
@@ -195,40 +225,10 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
-    /* 8b : les chaines recues sont copiees (voir cdsm_token_owned). La copie
-       precede l'assignation des globales parce que les validations
-       ci-dessous loggent dans le fichier derive du token — il doit donc deja
-       designer la bonne chaine, y compris quand l'une d'elles va echouer.
-       strdup(NULL) etant indefini, un NULL est propage tel quel et refuse
-       deux lignes plus bas. */
-    char *copy_token = cl_token ? strdup(cl_token) : NULL;
-    char *copy_cidr  = cl_network ? strdup(cl_network) : NULL;
-    if ((cl_token && !copy_token) || (cl_network && !copy_cidr)) {
-        free(copy_token);
-        free(copy_cidr);
-        Log(LOG_ERR, "[libcdsm.c][cdsm_init] Allocation des chaines du cluster impossible — initialisation refusée.");
-        return NULL;
-    }
-
-    CDSM_GLOBALS_WRLOCK();
-    /* La copie precedente n'est liberee que si aucune instance n'est
-       active : les threads de l'instance en cours lisent token/cidr sous le
-       rwlock et leur retirer la chaine sous le pied serait un
-       use-after-free. Un second cdsm_init sans cdsm_cleanup n'est pas un
-       usage supporte — on fuit alors les chaines precedentes. Apres un
-       cdsm_cleanup correct, les pointeurs possedes sont deja a NULL et ce
-       free est sans effet. */
-    if (!cdsm_current_instance) {
-        free(cdsm_token_owned);
-        free(cdsm_cidr_owned);
-        cdsm_token_owned = copy_token;
-        cdsm_cidr_owned = copy_cidr;
-    }
-    token=copy_token;
-    cidr=copy_cidr;
-    port=cl_port;
-    has_jeton=0;
-    CDSM_GLOBALS_WRUNLOCK();
+    /* R-18 : valider AVANT de copier/assigner les globales. Un refus ne
+       laisse alors ni copie allouée ni globale pointant sur une chaîne qui
+       va être libérée. Les logs de validation précèdent l'étirement du
+       secret et atterrissent donc dans libcdsmlog_unknown.log (documenté). */
 
     /* Validation du token : non vide et <= CDSM_TOKEN_MAXLEN caractères.
        Le token nomme SHM/sémaphore/logs et dérive la clé/IV ; une longueur
@@ -275,6 +275,29 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
+    /* 8b : les chaines recues sont copiees (voir cdsm_token_owned). Une seule
+       instance etant active (garde ci-dessus), cette copie remplace celle de
+       l'instance precedente, deja liberee par cdsm_cleanup(). */
+    char *copy_token = strdup(cl_token);
+    char *copy_cidr  = strdup(cl_network);
+    if (!copy_token || !copy_cidr) {
+        free(copy_token);
+        free(copy_cidr);
+        Log(LOG_ERR, "[libcdsm.c][cdsm_init] Allocation des chaines du cluster impossible — initialisation refusée.");
+        return NULL;
+    }
+
+    CDSM_GLOBALS_WRLOCK();
+    free(cdsm_token_owned);
+    free(cdsm_cidr_owned);
+    cdsm_token_owned = copy_token;
+    cdsm_cidr_owned = copy_cidr;
+    token=copy_token;
+    cidr=copy_cidr;
+    port=cl_port;
+    has_jeton=0;
+    CDSM_GLOBALS_WRUNLOCK();
+
     /* D-13/A : étirement du token en secret de cluster (PBKDF2-HMAC-SHA256,
        sel = CIDR normalisé + port). Placé ici : après les validations (le sel
        doit être valide) et AVANT le premier Log de la voie normale (le nom des
@@ -288,6 +311,15 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     if (cdsm_stretch_secret(cl_token, cl_network, cl_port, cdsm_secret) != 0) {
         snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] Etirement du token impossible (CIDR invalide ou PBKDF2 en echec) — initialisation refusee.\n");
         Log(LOG_ERR, buff);
+        cdsm_release_owned_strings();
+        return NULL;
+    }
+
+    /* R-12 : le nom du segment est dérivé du secret étiré, plus du token.
+       /dev/shm est listable : le token ne doit pas y être lisible. */
+    if (cdsm_secret_fingerprint(shm_fp) != 0) {
+        Log(LOG_ERR, "[libcdsm.c][cdsm_init] Empreinte du secret indisponible — initialisation refusée.");
+        cdsm_release_owned_strings();
         return NULL;
     }
 
@@ -306,14 +338,15 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
        Échec rapide et explicite si aucune IP locale n'est dans le CIDR ou si les
        ports du cluster (port, port+1, port+2) sont déjà pris sur cette machine. */
     if (cdsm_preflight_ports(cl_network, cl_port) != 0) {
+        cdsm_release_owned_strings();
         return NULL;
     }
 
-    /* Nomsderivés du couple (token, port) : c'est l'identité d'un cluster.
-       Le port les distingue, donc deux clusters de même token mais de ports
-       différents ne se recouvrent plus sur la même machine. */
-    snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s_%d",token,cl_port);
-    snprintf(sem_name,sizeof(sem_name),"/cdsm_sem_%s_%d",token,cl_port);
+    /* Nom dérivé du secret (token + CIDR + port) et du port (R-12). Le token
+       n'y apparaît plus ; deux clusters de même token mais de ports distincts
+       restent séparés, et l'identité de co-location (même secret + même port)
+       est inchangée pour les nœuds correctement configurés. */
+    snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s_%d",shm_fp,cl_port);
 
     /* calloc et non malloc : les champs pthread_t des threads non encore
        crees doivent valoir 0, sinon le label err_init appelle
@@ -323,6 +356,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     cdsm_shm_info_t* shm_info = calloc(1, sizeof(cdsm_shm_info_t));
     if (!shm_info) {
         perror("malloc");
+        cdsm_release_owned_strings();
         return NULL;
     }
 
@@ -332,10 +366,11 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     size_t total = size + CDSM_SHM_HEADER_SIZE;
 
     // Création de la mémoire partagée (0600 : accès propriétaire uniquement)
-    int shm_fd = shm_open(shm_name, O_RDWR | O_CREAT, 0600);
+    int shm_fd = shm_open(shm_name, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     if (shm_fd == -1) {
         perror("shm_open");
         free(shm_info);
+        cdsm_release_owned_strings();
         return NULL;
     }
 
@@ -357,6 +392,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
             shm_unlink(shm_name);
             close(shm_fd);
             free(shm_info);
+            cdsm_release_owned_strings();
             return NULL;
         }
     }
@@ -368,6 +404,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         shm_unlink(shm_name);
         close(shm_fd);
         free(shm_info);
+        cdsm_release_owned_strings();
         return NULL;
     }
 
@@ -410,6 +447,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         shm_unlink(shm_name);
         close(shm_fd);
         free(shm_info);
+        cdsm_release_owned_strings();
         return NULL;
     }
     pthread_mutexattr_destroy(&mattr);
@@ -461,6 +499,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         shm_unlink(shm_name);
         if (shm_fd >= 0) close(shm_fd);
         free(shm_info);
+        cdsm_release_owned_strings();
         return NULL;
     }
     shm_info->initial_populate_done = 0;
@@ -473,6 +512,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         munmap((unsigned char *)shm_info->shm_ptr - CDSM_SHM_HEADER_SIZE, total);
         shm_unlink(shm_name);
         free(shm_info);
+        cdsm_release_owned_strings();
         return NULL;
     }
 
@@ -620,17 +660,22 @@ err_init:
     shm_unlink(shm_name);
     if (shm_fd >= 0) close(shm_fd);
     free(shm_info);
+    cdsm_release_owned_strings();
     return NULL;
 }
 
 // Fonction pour arrêter le thread et nettoyer les ressources
 void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     char shm_name[BUFLEN1];
-    /* Les noms portent le token ET le port : l'identité d'un cluster est le
-       couple (token, port) (cf. README). Sans le port, deux clusters distincts
-       partageant le même token s'écrasent mutuellement (le memset de cdsm_init
-       effacerait l'état de l'autre processus local). */
-    snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s_%d",token,port);
+    char shm_fp[65];
+    int have_shm_name = 0;
+    /* R-12 : nom dérivé du secret étiré (pas du token) + port. Le secret est
+       encore disponible ici : il n'est effacé qu'en fin de cleanup.
+       R-20 : ne rien construire si l'instance est absente. */
+    if (shm_info && cdsm_secret_fingerprint(shm_fp) == 0) {
+        snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s_%d",shm_fp,port);
+        have_shm_name = 1;
+    }
 
     if (shm_info) {
     cdsm_global_stop = 1;
@@ -663,7 +708,7 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
            désmapper la totalité mmapée. */
         munmap((unsigned char *)shm_info->shm_ptr - CDSM_SHM_HEADER_SIZE,
                shm_info->shm_size + CDSM_SHM_HEADER_SIZE);
-        shm_unlink(shm_name);
+        if (have_shm_name) shm_unlink(shm_name);
         if (shm_info->pending_init) {
             for (int i=0;i<shm_info->pending_init_count;i++) free(shm_info->pending_init[i]);
             free(shm_info->pending_init);
@@ -683,19 +728,21 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     /* 8b : les 5 threads sont joints, plus personne ne lit token/cidr. On
        ne detache que ce qui designe nos propres copies — un appelant (ou un
        test) a pu y affecter entre-temps une chaine qui ne nous appartient
-       pas : la liberer serait un free() sur de la memoire d'autrui. */
-    CDSM_GLOBALS_WRLOCK();
-    if (token == cdsm_token_owned) token = NULL;
-    if (cidr == cdsm_cidr_owned) cidr = NULL;
-    free(cdsm_token_owned); cdsm_token_owned = NULL;
-    free(cdsm_cidr_owned); cdsm_cidr_owned = NULL;
-    CDSM_GLOBALS_WRUNLOCK();
-    /* D-13 : effacer le secret étiré quand le cluster se ferme. Depuis 8b
-       la bibliotheque possede une copie du token (liberee au-dessus) ; la
-       chaine d'origine reste la propriete de l'appelant et n'est pas
-       nettoyee. */
-    OPENSSL_cleanse(cdsm_secret, sizeof(cdsm_secret));
-    pthread_rwlock_destroy(&cdsm_globals_rwlock);
+       pas : la liberer serait un free() sur de la memoire d'autrui.
+       Si une instance est encore active (cdsm_cleanup(NULL) sur un cluster
+       vivant), on ne touche ni aux chaines ni au rwlock ni au secret. */
+    if (cdsm_rwlock_live && !cdsm_current_instance) {
+        cdsm_release_owned_strings();
+        /* D-13 : effacer le secret étiré quand le cluster se ferme. Depuis 8b
+           la bibliotheque possede une copie du token (liberee au-dessus) ; la
+           chaine d'origine reste la propriete de l'appelant et n'est pas
+           nettoyee. */
+        OPENSSL_cleanse(cdsm_secret, sizeof(cdsm_secret));
+        /* R-18 : destroy une seule fois ; un second cdsm_cleanup(NULL) ne doit
+           pas détruire un rwlock déjà détruit (UB). */
+        pthread_rwlock_destroy(&cdsm_globals_rwlock);
+        cdsm_rwlock_live = 0;
+    }
 }
 
 /*int main() {
