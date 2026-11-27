@@ -39,7 +39,9 @@ static int recv_all(int fd, void *buf, size_t len) {
     while (off < len) {
         r = recv(fd, p+off, len-off, 0);
         if (r < 0) { if (errno==EINTR) continue; return -1; }
-        if (r == 0) return -1; /* EOF */
+        /* EOF : renseigner errno, sinon l'appelant journalise un errno
+           périmé (souvent 0, donc « Success ») sur une connexion coupée. */
+        if (r == 0) { errno = ECONNRESET; return -1; }
         off += (size_t)r;
     }
     return 0;
@@ -58,14 +60,20 @@ int cdsm_send_block(int sockfd, const void *data, size_t len) {
     return 0;
 }
 
-ssize_t cdsm_recv_block(int sockfd, void **out_data) {
+ssize_t cdsm_recv_block_max(int sockfd, void **out_data, size_t max_len) {
     cdsm_msg_header_t hdr;
     if (recv_all(sockfd, &hdr, sizeof(hdr)) < 0) return -1;
     if (ntohl(hdr.magic) != CDSM_PROTO_MAGIC) { errno = EPROTO; return -1; }
     if (ntohs(hdr.version) != CDSM_PROTO_VERSION) { errno = EPROTO; return -1; }
     if (!msg_type_known(ntohs(hdr.type))) { errno = EPROTO; return -1; }
     uint32_t payload_len = ntohl(hdr.payload_len);
-    if (payload_len == 0 || payload_len > (64*1024*1024)) { errno = EINVAL; return -1; }
+    /* La borne n'est plus un 64 Mio codé en dur : elle doit couvrir ce qu'un
+       pair légitime peut émettre pour CDSM_MAX_PLAIN_SIZE (voir
+       CDSM_MAX_FRAME_SIZE dans cdsm_proto.h). */
+    if (payload_len == 0 || (uint64_t)payload_len > (uint64_t)max_len) {
+        errno = EINVAL;
+        return -1;
+    }
     void *buf = malloc(payload_len);
     if (!buf) return -1;
     if (recv_all(sockfd, buf, payload_len) < 0) { free(buf); return -1; }
@@ -74,4 +82,8 @@ ssize_t cdsm_recv_block(int sockfd, void **out_data) {
     if (expected_crc != actual_crc) { free(buf); errno = EBADMSG; return -1; }
     *out_data = buf;
     return (ssize_t)payload_len;
+}
+
+ssize_t cdsm_recv_block(int sockfd, void **out_data) {
+    return cdsm_recv_block_max(sockfd, out_data, (size_t)CDSM_MAX_FRAME_SIZE);
 }

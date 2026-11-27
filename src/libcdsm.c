@@ -251,6 +251,30 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
+    /* R-7 : le cluster utilise port, port+1 et port+2. Un port hors
+       [1, 65533] déborde en 16 bits dans htons() (65534 -> +2 = 65536 -> 0)
+       et les listeners/connect viseraient alors un port différent de celui
+       annoncé. Refus explicite avant l'étirement PBKDF2 (coût inutile). */
+    if (cl_port < 1 || cl_port > 65533) {
+        snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] Port %d invalide (attendu 1..65533 pour que port+1 et port+2 tiennent dans [1,65535]) — initialisation refusée.\n", cl_port);
+        Log(LOG_ERR, buff);
+        return NULL;
+    }
+
+    /* R-8 : une SHM nulle ne peut pas être décompressée (destLen=0) et une
+       SHM au-delà de CDSM_MAX_PLAIN_SIZE est refusée par la couche crypto à
+       chaque diffusion : le nœud semblerait démarrer mais ne convergerait
+       jamais. On refuse à l'init plutôt que de le découvrir en production. */
+    if (size == 0) {
+        Log(LOG_ERR, "[libcdsm.c][cdsm_init] shm_size nul — initialisation refusée.");
+        return NULL;
+    }
+    if (size > (size_t)CDSM_MAX_PLAIN_SIZE) {
+        snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] shm_size trop grand (%zu > %llu octets, CDSM_MAX_PLAIN_SIZE) — initialisation refusée.\n", size, (unsigned long long)CDSM_MAX_PLAIN_SIZE);
+        Log(LOG_ERR, buff);
+        return NULL;
+    }
+
     /* D-13/A : étirement du token en secret de cluster (PBKDF2-HMAC-SHA256,
        sel = CIDR normalisé + port). Placé ici : après les validations (le sel
        doit être valide) et AVANT le premier Log de la voie normale (le nom des
@@ -644,7 +668,17 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
             for (int i=0;i<shm_info->pending_init_count;i++) free(shm_info->pending_init[i]);
             free(shm_info->pending_init);
         }
+        /* R-1 : la globale ne doit pas survivre a l'instance. Sans cela,
+           cdsm_get_epoch()/cdsm_enqueue_pending_init() apres cleanup
+           dereferencent de la memoire liberee, et un second cdsm_init ne
+           reprend pas possession des copies token/cidr (fuite + dangling). */
+        if (cdsm_current_instance == shm_info) cdsm_current_instance = NULL;
         free(shm_info); // Libérer le tableau des ips du cluster
+        /* R-1 (hygiène) : aucun état de jeton d'une instance morte ne doit
+           influencer la suivante (réélection immédiate sur un timestamp périmé). */
+        has_jeton = 0;
+        cdsm_last_token_sent = 0;
+        cdsm_last_token_recv = 0;
         }
     /* 8b : les 5 threads sont joints, plus personne ne lit token/cidr. On
        ne detache que ce qui designe nos propres copies — un appelant (ou un

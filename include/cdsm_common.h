@@ -89,8 +89,9 @@ extern unsigned char cdsm_secret[CDSM_SECRET_SIZE];
    détecter un redémarrage, même si son IP n'a jamais quitté la table. */
 extern unsigned char cdsm_local_iid[CDSM_IID_SIZE];
 
-/* Suivi des échecs d'envoi de jeton par IP */
-extern int *cdsm_token_fail_counts;
+/* Suivi des échecs d'envoi de jeton : porté par cdsm_peer_t.token_fail_count
+   (voir cdsm_peers.h) et journalisé par release_jeton(). Plus de tableau
+   parallèle cdsm_token_fail_counts (R-9). */
 extern time_t cdsm_last_token_sent;
 extern time_t cdsm_last_token_recv;
 extern int cdsm_relection_in_progress;

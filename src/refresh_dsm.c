@@ -23,7 +23,7 @@ extern char *find_local_ip_in_network_cidr(const char *);
 /* Verrou de la SHM : robuste au crash (D-5), remplace sem_wait/sem_post. */
 extern int cdsm_shm_lock(cdsm_shm_info_t *);
 extern int cdsm_shm_unlock(cdsm_shm_info_t *);
-static void broadcast_shm_to_cluster(void* data, size_t size);
+static void broadcast_shm_to_cluster(void* data, size_t size, unsigned long long epoch);
 /* La gestion des échecs par IP est désormais portée par cdsm_peer_t (voir
    peers.c) : un seul tableau structuré au lieu de trois tableaux parallèles
    qui se désynchronisaient (open_ips / ip_infos / cdsm_token_fail_counts). */
@@ -32,14 +32,17 @@ void cdsm_flush_pending_init();
 unsigned long calculate_crc32(const void *, size_t );
 void* update_dsm(void* );
 
-extern cdsm_shm_info_t* cdsm_current_instance;
 //
 // Globales
 static __thread char buff[4096]; /* buffer de Logging thread-local */
 extern volatile int cdsm_global_stop;
 
 // Nouvelle fonction : diffusion à tous les noeuds connus sauf soi
-static void broadcast_shm_to_cluster(void* data, size_t size) {
+/* `epoch` est capturée par l'appelant SOUS le verrou qui l'a incrémentée
+   (R-4). La relire ici serait une course avec update_shm, qui peut adopter
+   une epoch plus haute entre-temps : la frame partirait alors avec l'epoch
+   d'un autre état que ses données. */
+static void broadcast_shm_to_cluster(void* data, size_t size, unsigned long long epoch) {
     /*
      * 1️⃣ Purge des IP injoignables
      * -----------------------------
@@ -64,8 +67,6 @@ static void broadcast_shm_to_cluster(void* data, size_t size) {
     unsigned char *cipher = NULL;
     unsigned char *obuf = NULL;
     char *local = find_local_ip_in_network_cidr(cidr);
-    cdsm_shm_info_t *inst = cdsm_current_instance; // utiliser epoch
-    unsigned long long epoch = inst ? inst->shm_epoch : 0ULL;
     /* Dérivation clé+IV (nonce aléatoire transmis inline dans le header) */
     unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE], nonce[CDSM_NONCE_WIRE_SIZE];
     if (cdsm_generate_nonce(nonce) != 0 || cdsm_derive_key(nonce, CDSM_NONCE_WIRE_SIZE, key) != 0 ||
@@ -205,13 +206,16 @@ void* update_dsm(void* arg) {
                                 Log(LOG_ERR,buff);
                             }
                             if (copie_ok) {
-                                // Incrémenter epoch avant diffusion
+                                // Incrémenter epoch avant diffusion, et capturer
+                                // la valeur SOUS le verrou (R-4).
+                                unsigned long long new_epoch;
                                 pthread_mutex_lock(&shm_info->lock);
                                 shm_info->shm_epoch++;
                                 shm_info->shm_initialized = 1;
+                                new_epoch = shm_info->shm_epoch;
                                 pthread_mutex_unlock(&shm_info->lock);
 
-                                broadcast_shm_to_cluster(snapshot, shm_info->shm_size);
+                                broadcast_shm_to_cluster(snapshot, shm_info->shm_size, new_epoch);
                             }
                             free(snapshot);
                         } else {

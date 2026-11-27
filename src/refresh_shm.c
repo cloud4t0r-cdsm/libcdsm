@@ -25,6 +25,18 @@ void* update_shm(void* );
 //Globales
 static __thread char buff[4096]; /* buffer de Logging thread-local */
 
+/* R-2 : ce thread est UNIQUE. Un client qui se connecte puis se tait ne doit
+   pas geler la réception de snapshots de tout le nœud (même défaut que le
+   listener de jeton, cf. tests/unit/test_token_listener). SO_RCVTIMEO borne
+   chaque lecture ; un transfert légitime qui progresse le réinitialise. */
+#define CDSM_DATA_RECV_TIMEOUT_MS 5000
+
+/* R-2 : borne d'allocation dérivée de la SHM locale. Un pair légitime
+   n'émet jamais plus que compressBound(shm_size) + tag + header. Le slack
+   permet de lire et de diagnostiquer un désaccord de taille SHM modéré
+   (D-14) ; au-delà, la trame est refusée sans allocation. */
+#define CDSM_FRAME_SIZE_SLACK (64u * 1024u)
+
 // Prépare le socket d'écoute s'il n'est pas déjà créé
 static int ensure_listener(cdsm_shm_info_t *shm_info) {
     if (shm_info->listener_fd > 0) return 0;
@@ -130,12 +142,38 @@ void* update_shm(void* arg) {
         struct sockaddr_in addr; socklen_t alen = sizeof(addr);
         int cfd = accept(shm_info->listener_fd, (struct sockaddr*)&addr, &alen);
         if (cfd < 0) continue;
-        void *payload = NULL; ssize_t rlen = cdsm_recv_block(cfd, &payload);
+        /* R-2 : sans ce timeout, un client muet immobilise le thread unique
+           de réception et gèle la synchronisation de tout le nœud. */
+        struct timeval rtv;
+        rtv.tv_sec  = CDSM_DATA_RECV_TIMEOUT_MS / 1000;
+        rtv.tv_usec = (CDSM_DATA_RECV_TIMEOUT_MS % 1000) * 1000;
+        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
+        /* R-2 : borne l'allocation au pire cas d'un pair de MÊME taille SHM
+           (+ slack pour diagnostiquer un écart modéré, cf. D-14). */
+        size_t frame_max = (size_t)CDSM_CRYPTO_HEADER_SIZE
+                         + (size_t)CDSM_ZLIB_BOUND(shm_info->shm_size)
+                         + (size_t)CDSM_AES_TAG_SIZE
+                         + (size_t)CDSM_FRAME_SIZE_SLACK;
+        void *payload = NULL;
+        ssize_t rlen = cdsm_recv_block_max(cfd, &payload, frame_max);
+        int recv_errno = errno;
         close(cfd);
-        if (rlen > 0) {
+        if (rlen < 0) {
+            /* R-5 : ne pas avaler l'erreur. EOF (ECONNRESET), CRC invalide
+               (EBADMSG), protocole incompatible (EPROTO) ou trame hors borne
+               (EINVAL) doivent laisser une trace exploitable. */
+            if (recv_errno == EINVAL) {
+                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Reception du snapshot refusee: trame hors borne (max %zu octets pour shm_size=%zu) — verifier la taille SHM sur les noeuds (D-14)\n", frame_max, shm_info->shm_size);
+            } else {
+                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Reception du snapshot echouee [%s]\n", strerror(recv_errno));
+            }
+            Log(LOG_ERR,buff);
+        } else if (rlen > 0) {
             size_t min_header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
             if (rlen <= (ssize_t)min_header) {
-                // trop court
+                /* R-5 : paquet trop court pour contenir le header crypto. */
+                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Paquet rejete: trop court (%zd octets, minimum %zu)\n", rlen, min_header);
+                Log(LOG_WARN,buff);
             } else {
                 unsigned char *ptr = (unsigned char*)payload;
                 unsigned long long incoming_epoch; memcpy(&incoming_epoch, ptr, sizeof(unsigned long long)); ptr += sizeof(unsigned long long);
@@ -144,9 +182,14 @@ void* update_shm(void* arg) {
                 unsigned char nonce[CDSM_NONCE_WIRE_SIZE]; memcpy(nonce, ptr, CDSM_NONCE_WIRE_SIZE); ptr += CDSM_NONCE_WIRE_SIZE;
                 size_t remaining = (size_t)rlen - min_header;
                 if (remaining != cipher_size32) {
-                    // corruption taille
+                    /* R-5 : taille de corps incohérente = trame corrompue ou
+                       tronquée ; le tag GCM n'est même pas atteint. */
+                    snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Paquet rejete: taille de corps incoherente (recue=%zu, annoncee=%u)\n", remaining, cipher_size32);
+                    Log(LOG_WARN,buff);
                 } else if (cipher_size32 < CDSM_AES_TAG_SIZE) {
-                    // trop court pour contenir un tag GCM
+                    /* R-5 : trop court pour contenir un tag GCM. */
+                    snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Paquet rejete: corps trop court pour un tag GCM (%u < %d)\n", cipher_size32, CDSM_AES_TAG_SIZE);
+                    Log(LOG_WARN,buff);
                 } else if ((uint64_t)orig_size32 != (uint64_t)shm_info->shm_size) {
                     /* D-14 : orig_size est la taille SHM de l'emetteur. Taille
                        differente = structures applicatives differentes : la copie
@@ -161,7 +204,9 @@ void* update_shm(void* arg) {
                 } else {
                     unsigned char *cipher_ptr = ptr;
                     int accept = 0;
+                    unsigned long long local_epoch = 0;
                     pthread_mutex_lock(&shm_info->lock);
+                    local_epoch = shm_info->shm_epoch;
                     if (incoming_epoch > shm_info->shm_epoch) {
                         shm_info->shm_epoch = incoming_epoch; accept = 1;
                     } else if (incoming_epoch == shm_info->shm_epoch && !shm_info->shm_initialized) {
@@ -221,9 +266,12 @@ void* update_shm(void* arg) {
                         }
                         if (plain) free(plain);
                         }
-                    } /*else {
-                        sprintf(buff,"[refresh_shm.c][recv] SHM ignorée: epoch obsolète ou égale (reçue=%llu, locale=%llu)", (unsigned long long)incoming_epoch, (unsigned long long)shm_info->shm_epoch);
-                    }*/
+                    } else {
+                        /* R-5 : un snapshot obsolète est normal (doublon, écho),
+                           mais il doit être traçable au niveau INFO. */
+                        snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot ignore: epoch %llu <= locale %llu (deja initialise)\n", (unsigned long long)incoming_epoch, local_epoch);
+                        Log(LOG_INFO,buff);
+                    }
                 }
             }
         }

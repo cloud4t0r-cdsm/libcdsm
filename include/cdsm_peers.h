@@ -46,11 +46,16 @@ int cdsm_peers_purge_locked(const char *ip);
 /* Compteurs d'échecs (prennent le verrou eux-mêmes). */
 int  cdsm_peers_record_failure(const char *ip);        /* 1 si purgé */
 void cdsm_peers_record_success(const char *ip);
-void cdsm_peers_record_token_failure(const char *ip);
+int  cdsm_peers_record_token_failure(const char *ip);  /* nouveau compteur */
 void cdsm_peers_record_token_success(const char *ip);
 
 /* Retire les pairs absents du scan courant. */
 void cdsm_peers_prune_absent(cdsm_peer_t *seen, int n_seen);
+
+/* R-6 : purge après scan. Un scan vide (n_seen == 0) est traité comme
+   transitoire : la table est conservée, sinon un hoquet réseau ferait
+   basculer le nœud en mode solo et purgerait tous ses pairs. */
+void cdsm_peers_prune_after_scan(cdsm_peer_t *seen, int n_seen);
 
 /* Libération totale (cdsm_cleanup). */
 void cdsm_peers_free(void);

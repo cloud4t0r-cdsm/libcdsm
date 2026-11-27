@@ -139,11 +139,19 @@ void cdsm_peers_record_success(const char *ip) {
     CDSM_GLOBALS_WRUNLOCK();
 }
 
-void cdsm_peers_record_token_failure(const char *ip) {
+/* Compteur d'échecs de passage du jeton. Retourne le nouveau compteur
+   (0 si le pair a disparu de la table). Le compteur est journalisé par
+   l'appelant : il n'entre pas dans la décision de sauter un pair, qui reste
+   fondée sur l'échec de connexion courant. */
+int cdsm_peers_record_token_failure(const char *ip) {
+    int count = 0;
     CDSM_GLOBALS_WRLOCK();
     int idx = cdsm_peer_find_locked(ip);
-    if (idx >= 0) cdsm_peers[idx].token_fail_count++;
+    if (idx >= 0) {
+        count = ++cdsm_peers[idx].token_fail_count;
+    }
     CDSM_GLOBALS_WRUNLOCK();
+    return count;
 }
 
 void cdsm_peers_record_token_success(const char *ip) {
@@ -164,6 +172,15 @@ void cdsm_peers_prune_absent(cdsm_peer_t *seen, int n_seen) {
         if (!found) cdsm_peers_purge_locked(cdsm_peers[i].ip);
     }
     CDSM_GLOBALS_WRUNLOCK();
+}
+
+/* R-6 : un scan vide ne prouve pas que les pairs ont disparu — il peut
+   signifier que la sonde locale a échoué (interface en cours de
+   configuration, hoquet réseau). Purger sur cette seule base ferait passer
+   le nœud en mode solo et écraserait l'état du cluster au retour. */
+void cdsm_peers_prune_after_scan(cdsm_peer_t *seen, int n_seen) {
+    if (n_seen <= 0) return;
+    cdsm_peers_prune_absent(seen, n_seen);
 }
 
 void cdsm_peers_free(void) {

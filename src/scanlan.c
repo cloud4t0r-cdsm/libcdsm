@@ -175,7 +175,16 @@ char *find_local_ip_in_network_cidr(const char *lan_cidr)
         uint32_t partie_interface = adresse->sin_addr.s_addr & masque_reseau;
 
         if (partie_interface == partie_reseau) {
-            ip_trouvee = strdup(inet_ntoa(adresse->sin_addr));
+            /* inet_ntop et non inet_ntoa : cette fonction est appelee par
+               plusieurs threads (scan, diffusion, init) et inet_ntoa rend un
+               buffer statique partage — POSIX ne la garantit pas reentrante.
+               On formate dans un buffer local, puis on en possede une copie. */
+            char ipbuf[INET_ADDRSTRLEN];
+            if (!inet_ntop(AF_INET, &adresse->sin_addr, ipbuf, sizeof(ipbuf))) {
+                Log(LOG_ERR, "[scanlan.c] inet_ntop a echoue pour l'IP locale");
+                break;
+            }
+            ip_trouvee = strdup(ipbuf);
             if (!ip_trouvee) {
                 Log(LOG_ERR, "[scanlan.c] strdup echoue pour IP locale");
             }
@@ -434,8 +443,13 @@ void* update_ips(void* arg) {
 
             /* Retire les pairs que le scan ne voit plus (partis). Fait avant le
                remplacement pour que la purge n'efface pas les compteurs
-               d'echec enregistres sur les pairs restants. */
-            cdsm_peers_prune_absent(new_peers, new_count);
+               d'echec enregistres sur les pairs restants.
+               R-6 : un scan vide est transitoire (aucune sonde n'a abouti,
+               y compris la sonde locale) — ne pas purger toute la table. */
+            cdsm_peers_prune_after_scan(new_peers, new_count);
+            if (new_count == 0) {
+                Log(LOG_WARN, "[scanlan.c] Scan vide — purge des pairs ignoree (transitoire)");
+            }
 
             /* Remplacement atomique + calcul des IP à ré-initialiser.
                cdsm_peers_replace_locked compare les iid : un pair présent avec

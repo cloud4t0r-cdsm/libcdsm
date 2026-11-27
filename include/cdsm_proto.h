@@ -3,6 +3,13 @@
 #include <stdint.h>
 #include <stddef.h>
 
+/* Dépendances explicites : ce header utilise CDSM_NONCE_WIRE_SIZE,
+ * CDSM_AES_TAG_SIZE et CDSM_MAX_PLAIN_SIZE (cdsm_crypto.h) ainsi que
+ * CDSM_IID_SIZE (cdsm_peers.h). Sans ces includes il ne compilait que grâce
+ * à l'ordre d'inclusion choisi par les .c. */
+#include "cdsm_crypto.h"
+#include "cdsm_peers.h"
+
 /* Version du protocole de transport (header de frame + handshake).
  *
  * 2 : ajout de l'identité d'instance (iid) au handshake de découverte.
@@ -26,6 +33,28 @@
 
 /* 'CDSM' */
 #define CDSM_PROTO_MAGIC 0x4344534d
+
+/* ================================================================
+ * Borne de taille d'une trame de transport
+ * ================================================================
+ * Une trame légitime = header crypto (epoch 8 + orig 4 + cipher 4 + nonce 16)
+ * + corps compressé (pire cas zlib : compressBound) + tag GCM.
+ *
+ * L'ancienne borne de 64 Mio dans cdsm_recv_block() contredisait
+ * CDSM_MAX_PLAIN_SIZE (256 Mio) : une SHM incompressible au-delà de ~64 Mio
+ * était rejetée à la réception alors que l'émetteur, lui, la compressait et
+ * la chiffrait sans erreur. La borne est désormais dérivée du pire cas
+ * réellement émissible.
+ *
+ * Garde : si CDSM_MAX_PLAIN_SIZE change, cette expression suit. Le test
+ * tests/unit/test_protocol.c vérifie que la borne couvre l'ancien plafond.
+ */
+#define CDSM_CRYPTO_HEADER_SIZE 32u
+#define CDSM_ZLIB_BOUND(n) \
+    ((uint64_t)(n) + ((uint64_t)(n) >> 12) + ((uint64_t)(n) >> 14) + \
+     ((uint64_t)(n) >> 25) + 13u)
+#define CDSM_MAX_FRAME_SIZE \
+    (CDSM_ZLIB_BOUND(CDSM_MAX_PLAIN_SIZE) + CDSM_AES_TAG_SIZE + CDSM_CRYPTO_HEADER_SIZE)
 
 /* Type de message futur (pour extension) */
 typedef enum {
@@ -62,7 +91,12 @@ typedef struct {
 
 /* Encode et envoie un bloc (header + payload) sur un socket connecté */
 int cdsm_send_block(int sockfd, const void *data, size_t len);
-/* Reçoit un bloc complet (alloue *out via malloc). Retourne longueur ou -1 */
+/* Reçoit un bloc complet (alloue *out via malloc) en refusant tout payload
+   supérieur à CDSM_MAX_FRAME_SIZE. Retourne longueur ou -1. */
 ssize_t cdsm_recv_block(int sockfd, void **out_data);
+/* Variante à borne explicite (utilisée par les tests : permet d'exercer le
+   rejet d'une trame trop grande sans allouer 256 Mio). Retourne longueur ou
+   -1 ; errno = EINVAL si payload_len vaut 0 ou dépasse max_len. */
+ssize_t cdsm_recv_block_max(int sockfd, void **out_data, size_t max_len);
 
 #endif /* CDSM_PROTO_H */

@@ -249,11 +249,20 @@ static void wait_passive_for_token() {
     int got_it = has_jeton;
     CDSM_GLOBALS_RDUNLOCK();
     if (got_it) return;
+    int ticks = 0;
     while (!cdsm_global_stop) {
         CDSM_GLOBALS_RDLOCK();
         got_it = has_jeton;
         CDSM_GLOBALS_RDUNLOCK();
         if (got_it) break;
+        /* R-3 : ré-évaluer l'élection périodiquement (1 s). Sans cela, un
+           nœud non minimal bloqué ici ne voit jamais la mort du détenteur :
+           le scan peut le promouvoir IP minimale, mais il ne rappelle plus
+           elect_initial_token_holder() et le cluster reste figé. */
+        if (++ticks >= 20) { /* 20 x 50 ms = 1 s */
+            ticks = 0;
+            if (elect_initial_token_holder()) break;
+        }
         usleep(50000); // 50ms
     }
 }
@@ -433,12 +442,6 @@ void release_jeton() {
         return;
     }
     int my_index = find_local_index();
-    if (my_index < 0) {
-        CDSM_GLOBALS_RDUNLOCK();
-	snprintf(buff,sizeof(buff), "[jeton.c] Impossible de déterminer l'index local\n");
-        Log(LOG_INFO,buff);
-	return;
-    }
     /* Copie de la table sous rdlock : I/O réseau hors verrou. */
     int local_count = cdsm_peer_count;
     cdsm_peer_t *peers_copy = malloc((size_t)local_count * sizeof(cdsm_peer_t));
@@ -450,6 +453,16 @@ void release_jeton() {
     }
     memcpy(peers_copy, cdsm_peers, (size_t)local_count * sizeof(cdsm_peer_t));
     CDSM_GLOBALS_RDUNLOCK();
+
+    /* R-3 : si l'IP locale n'est pas dans la table (scan raté, interface
+       changeante), l'anneau ne peut pas être parcouru depuis notre index.
+       Plutôt que de garder le jeton indéfiniment, on propose le jeton à TOUS
+       les pairs en partant de l'index 0 (next = -1 ci-dessous). Le jeton
+       n'est conservé que si aucun pair ne répond. */
+    if (my_index < 0) {
+        snprintf(buff,sizeof(buff), "[jeton.c] IP locale absente de la table des pairs — le jeton sera propose a tous les pairs\n");
+        Log(LOG_WARN,buff);
+    }
 
     int attempts = 0;
     int next = my_index;
@@ -473,7 +486,10 @@ void release_jeton() {
         setsockopt(sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
         setsockopt(sockfd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
         if (connect(sockfd, (struct sockaddr*) &server_addr, sizeof(server_addr)) == -1) {
-            cdsm_peers_record_token_failure(next_ip);
+            int tf = cdsm_peers_record_token_failure(next_ip);
+            snprintf(buff,sizeof(buff),"[jeton.c] Echec connexion jeton vers %s [%s] (%d echecs consecutifs)\n",
+                     next_ip, strerror(errno), tf);
+            Log(LOG_ERR,buff);
             close(sockfd); attempts++; continue;
         }
         /* Protocole v4 : '1' || nonce[16] || HMAC-SHA256(secret_etire, nonce) tronque sur 16 octets */
@@ -500,8 +516,11 @@ void release_jeton() {
             close(sockfd);
             goto cleanup_release;
         } else {
-            perror("send");
-            cdsm_peers_record_token_failure(next_ip);
+            int send_errno = errno;
+            int tf = cdsm_peers_record_token_failure(next_ip);
+            snprintf(buff,sizeof(buff),"[jeton.c] Echec envoi jeton vers %s [%s] (%d echecs consecutifs)\n",
+                     next_ip, strerror(send_errno), tf);
+            Log(LOG_ERR,buff);
             close(sockfd); attempts++; continue;
         }
     }

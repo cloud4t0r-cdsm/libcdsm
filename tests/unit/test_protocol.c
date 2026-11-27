@@ -332,6 +332,92 @@ static void test_derivation_d13(void) {
           "D-13/E : token aleatoire juge correct", NULL);
 }
 
+/* ------------------------------------------------------------------ */
+/* Borne de trame : couvrir ce qu'un pair légitime peut émettre.        */
+/* L'ancien plafond de 64 Mio était inférieur au pire cas d'une SHM de  */
+/* CDSM_MAX_PLAIN_SIZE, donc une grosse SHM incompressible se faisait   */
+/* rejeter à la réception après avoir été envoyée sans erreur.          */
+/* ------------------------------------------------------------------ */
+static void test_frame_bound(void) {
+    check(CDSM_MAX_FRAME_SIZE > (uint64_t)(64ULL * 1024 * 1024),
+          "borne trame : couvre plus que l'ancien plafond de 64 Mio", NULL);
+    check(CDSM_MAX_FRAME_SIZE >= CDSM_ZLIB_BOUND(CDSM_MAX_PLAIN_SIZE) +
+                                 CDSM_AES_TAG_SIZE + CDSM_CRYPTO_HEADER_SIZE,
+          "borne trame : >= pire cas zlib + tag GCM + header crypto", NULL);
+
+    /* Borne explicite testable sans allouer 256 Mio. Le corps est réellement
+       présent sur le socket : si le contrôle de borne disparaît, l'appel
+       réussit et l'assertion tombe. L'ancien test (payload_len=0xFFFFFFFF)
+       ne distinguait pas « borne refusée » de « lecture EOF ». */
+    unsigned char payload[128];
+    for (size_t i = 0; i < sizeof(payload); i++) payload[i] = (unsigned char)(i ^ 0x5A);
+
+    {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+            fail++; printf("  FAIL socketpair borne: %s\n", strerror(errno)); return;
+        }
+        if (cdsm_send_block(sv[0], payload, sizeof(payload)) != 0) {
+            fail++; printf("  FAIL send borne: %s\n", strerror(errno));
+            close(sv[0]); close(sv[1]); return;
+        }
+        void *out = NULL;
+        errno = 0;
+        ssize_t r = cdsm_recv_block_max(sv[1], &out, 64);
+        check(r == -1 && errno == EINVAL,
+              "borne trame : payload 128 > max_len 64 rejete (EINVAL)", NULL);
+        free(out);
+        close(sv[0]); close(sv[1]);
+    }
+    {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+            fail++; printf("  FAIL socketpair borne 2: %s\n", strerror(errno)); return;
+        }
+        if (cdsm_send_block(sv[0], payload, sizeof(payload)) != 0) {
+            fail++; printf("  FAIL send borne 2: %s\n", strerror(errno));
+            close(sv[0]); close(sv[1]); return;
+        }
+        void *out = NULL;
+        ssize_t r = cdsm_recv_block_max(sv[1], &out, sizeof(payload));
+        check(r == (ssize_t)sizeof(payload) && out &&
+              memcmp(out, payload, sizeof(payload)) == 0,
+              "borne trame : payload 128 accepte avec max_len 128", NULL);
+        free(out);
+        close(sv[0]); close(sv[1]);
+    }
+
+    /* Contre-preuve sur l'entrée de production cdsm_recv_block() (pas la
+       variante à borne explicite). On annonce 65 Mio — au-dessus de l'ancien
+       plafond de 64 Mio — puis on ferme sans envoyer le corps.
+       - ancien code : rejet immédiat par la borne, errno = EINVAL ;
+       - code corrigé : la borne passe, malloc réussit, recv voit EOF et rend
+         -1 avec ECONNRESET (depuis R-5 : EOF renseigne errno).
+       Coût : une allocation transitoire de 65 Mio, pas d'écriture réseau. */
+    {
+        int sv[2];
+        if (socketpair(AF_UNIX, SOCK_STREAM, 0, sv) != 0) {
+            fail++; printf("  FAIL socketpair borne prod: %s\n", strerror(errno)); return;
+        }
+        cdsm_msg_header_t h;
+        h.magic = htonl(CDSM_PROTO_MAGIC);
+        h.version = htons((uint16_t)CDSM_PROTO_VERSION);
+        h.type = htons((uint16_t)CDSM_MSG_SHM_BLOCK);
+        h.payload_len = htonl(65u * 1024u * 1024u);
+        h.crc32 = 0;
+        ssize_t w = send(sv[0], &h, sizeof(h), MSG_NOSIGNAL);
+        close(sv[0]);   /* EOF : le corps ne viendra jamais */
+        void *out = NULL;
+        errno = 0;
+        ssize_t r = cdsm_recv_block(sv[1], &out);
+        check(w == (ssize_t)sizeof(h) && r == -1 && errno == ECONNRESET,
+              "borne trame : cdsm_recv_block accepte la borne 65 Mio (ancien plafond 64 Mio)",
+              errno == EINVAL ? "rejete par l'ancien plafond de 64 Mio" : NULL);
+        free(out);
+        close(sv[1]);
+    }
+}
+
 int main(int argc, char **argv) {
     if (argc > 1 && strcmp(argv[1], "verbose") == 0) verbose = 1;
 
@@ -340,6 +426,7 @@ int main(int argc, char **argv) {
     test_roundtrip();
     test_header_rejete();
     test_crc_corrompu();
+    test_frame_bound();
     test_derivation_d12();
     test_derivation_d13();
 
