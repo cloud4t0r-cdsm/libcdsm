@@ -6,7 +6,7 @@ reste à faire.
 
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
 > INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12,
-> D-13 A+E, R-1 à R-34, ASan/TSan, INSTALL/PKG-CONFIG — FAITS, COMMITÉS,
+> D-13 A+E, R-1 à R-35, ASan/TSan, INSTALL/PKG-CONFIG — FAITS, COMMITÉS,
 > VALIDÉS.**
 > Baseline courante : build `-Werror` **0 warning** ; `make check`
 > **9 PASS / 0 FAIL** ; **ASan 9/0** ; **TSan 9/0 sans rapport** ; netns
@@ -14,6 +14,9 @@ reste à faire.
 > (Rejouée le 2026-12-11 : ASan 3× d'affilée 9/0 ; boucle ASan S1+S3
 > **3 runs / 0 rapport** ; CI ASan/TSan/install rejouée depuis un clone frais
 > simulé — les trois scripts RC=0.)
+> **Pipeline 275 enfin observé (2026-12-11)** : runner réparé par Cloud4t0r,
+> `build-job` et `install-check-job` **success** ; quatre jobs de test rouges
+> (unit, netns, ASan, TSan). Causes exactes et correctifs : §2y.
 > **Les correctifs du 2026-11-27 sont regroupés ci-dessous** : §2t (inet_ntoa,
 > borne de trame, doc CRC) et P0/P1 R-1 à R-9 (§2u) ont été commités dans
 > `d8c4fef` ; les P2 R-10 à R-23 (§2v) dans `f5670c9` ; les quick wins
@@ -37,8 +40,9 @@ reste à faire.
 > reproductibles, aucun ne demande de conception), puis le volet **restant** de
 > D-13 (§3 : débit du handshake, absence de secret transitoire, séparation de
 > domaine des 4 usages du secret) — celui-là est à concevoir avant de coder.
-> Vérifier au passage si le pipeline GitLab a tourné vert (nombreux pushes,
-> aucun pipeline observé à ce jour).**
+> Le pipeline GitLab est désormais observé (§2x, §2y) : build/install verts,
+> tests rouges corrigés dans le lot courant ; surveiller le pipeline suivant
+> jusqu'au vert complet.**
 >
 > **Fil ouvert non élucidé : un heap-UAF ASan intermittent dans S3.1, observé
 > une fois sur trois au run de la session D-13 (§3, « core dump non reproduit »).**
@@ -1017,6 +1021,63 @@ validés localement et en clone frais. Prochain geste d'infra : remettre le
 démon Docker joignable (`192.168.0.183:2375`) ou corriger `docker_host` dans la
 config du runner, puis relancer le pipeline.
 
+### y) Pipeline 275 observé : quatre jobs rouges, causes et correctifs (R-35)
+
+Cloud4t0r a réparé le runner (`192.168.0.183:2375` joignable) ; le pipeline
+**275** (`114c13a`) a enfin exécuté les jobs. Résultat vérifié par l'API :
+`build-job` (377) et `install-check-job` (382) **success** ; `unit-test-job`
+(378), `netns-test-job` (379), `sanitizer-asan-job` (380) et
+`sanitizer-tsan-job` (381) **failed**. Trois causes distinctes, toutes
+reproduites localement.
+
+**R-35 — course réelle sur `first_scan_done` (révélée par TSan en CI).**
+`src/scanlan.c` (`update_ips`) testait le champ **hors verrou**, puis le
+re-testait sous le verrou de `shm_info->lock` ; `cdsm_init` (`libcdsm.c:565`)
+l'écrit sous ce même verrou. TSan :
+`WARNING: ThreadSanitizer: data race`, `update_ips` (scanlan.c:506) contre
+`cdsm_init` (libcdsm.c:565), révélée par `test_cleanup_global`.
+Correctif : la première lecture passe **aussi** sous `lock` ; le log final de
+`cdsm_init` utilise la valeur capturée sous verrou (`initialized`) au lieu de
+relire `shm_info->shm_initialized` après la boucle d'attente (même course,
+`update_dsm`/`refresh_shm` peuvent l'écrire en parallèle). Validation : TSan
+**9/0 sans rapport** après correctif.
+
+**Cause des FAIL unit/ASan/TSan : `test_init_fail_threads` dépendait de
+`RLIMIT_NPROC`.** Vérifié par sonde : `RLIMIT_NPROC=1` donne `pthread_create
+rc=11` en uid 1000, mais `rc=0` en uid 0. Le conteneur CI
+(`cloud4t0r/buildenv:fc44-v04`) tourne en **root**, donc la limite n'est
+jamais appliquée : le test « réussit » l'init et échoue à l'oracle (8 PASS /
+1 FAIL en unit ; 1 FAIL en ASan et TSan).
+Correctif : le test **interpose `pthread_create`** dans son propre binaire
+(retour `EAGAIN`) ; `-rdynamic` (`tests/unit/Makefile.am`,
+`test_init_fail_threads_LDFLAGS`) fait gagner la résolution PLT sur
+`libcdsm.so`, vérifié par un essai isolé (`lib_create=11`). `RLIMIT_NPROC`
+retiré ; l'interposition de `close()` et le comptage `EBADF` (double close du
+label `err_init`) restent. Validation : PASS en uid 1000 **et** en root, en
+build normal, ASan et TSan, y compris sous `sudo`.
+
+**Cause du FAIL netns : mauvais nom de paquet et userns indisponibles.**
+`dnf install … iproute2 unshare` → `Failed to resolve the transaction: No
+match for argument: iproute2` : Fedora fournit `/usr/bin/ip` par le paquet
+**`iproute`** (vérifié dans l'image, `iproute-6.17.0-2.fc44`), pas `iproute2`.
+`unshare` (util-linux) était déjà présent, `ping` (`iputils`) absent.
+Correctif : nouveau script **`ci/netns.sh`** qui installe les outils absents
+par distro (`iproute`/`iputils`/`util-linux` via dnf ; `iproute2`/
+`iputils-ping`/`util-linux` via apt/apk), vérifie `ip`, `ping`, `unshare`,
+`nsenter`, puis **préflight** des user namespaces. Le runner Docker standard
+refuse `unshare(CLONE_NEWUSER)` (profil seccomp par défaut ; vérifié dans
+l'image : `Operation not permitted`, même en root ou en uid 65534) : dans ce
+cas le job affiche **SKIP** explicite et sort 0 au lieu d'échouer sur un
+prerequis d'infrastructure. `.gitlab-ci.yml` appelle ce script au lieu du
+bloc `dnf install` erroné. Validation locale (userns disponibles sur l'hôte) :
+netns **25 PASS / 0 FAIL**.
+
+**Validation du lot (2026-12-11)** : build normal `-Werror` **0 warning** ;
+`make check` **9/0** ; ASan **9/0** ; TSan (clang) **9/0 sans rapport** ;
+netns **25/0** ; `ci/install_check.sh` **RC=0** ; `shellcheck` des scripts
+`ci/` **RC=0** ; YAML `.gitlab-ci.yml` parse. Pipeline à rejouer après ce
+commit.**
+
 ---
 
 ## 3. Défauts encore ouverts
@@ -1202,12 +1263,15 @@ A servi à reproduire le heap-UAF S3.1 sur `d8c4fef` (R-14) et à vérifier
 | `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **9 PASS / 0 FAIL** |
 | `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **9/0, aucun rapport** |
 | `ci/install_check.sh` | `make install DESTDIR=` staging + `pkg-config`, deux formes d'inclusion | **RC=0**, versions consommées |
+| `ci/netns.sh` | prerequis netns par distro (`ip`/`ping`/`unshare`/`nsenter`), préflight userns, puis harnais netns | **25/0** local ; **SKIP** explicite sur runner sans userns |
 
 Jobs `.gitlab-ci.yml` : `sanitizer-asan-job`, `sanitizer-tsan-job`
 (installe clang si absent) et `install-check-job`, stage `test`, main + MR.
 Les scripts sont dans le dépôt et rejouables à la main ; ils régénèrent
 `configure` s'il est absent (clone frais). Validation 2026-12-11 dans l'arbre
-**et** en clone frais simulé, les trois RC=0 ; pipeline GitLab non observé (§2x).
+**et** en clone frais simulé, les trois RC=0 ; pipeline GitLab observé (§2x,
+§2y) : `build`/`install-check` verts, les quatre jobs de test rouges corrigés
+dans le lot courant.
 
 ### Contre-preuves : chaque test échoue sans son correctif
 
