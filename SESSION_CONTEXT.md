@@ -20,8 +20,8 @@ reste à faire.
 > R-24 à R-28 (§2w) dans `5464f59` ; R-29/R-30 dans `4250ba8` ; l'UAF S3.1
 > (R-14) et sa boucle ASan dans `98ec262`.
 > **Lot 2026-12-11** : CI GitLab étendue (jobs ASan/TSan/install), scripts
-> `ci/`, et six courses TSan de la lib corrigées en atomiques C11 — §2x,
-> findings R-31 à R-34.
+> `ci/`, et les six rapports TSan fermés (trois courses internes en atomiques
+> C11, plus deux lectures de harnais) — §2x, findings R-31 à R-34.
 
 > ⚠️ **Proto à v5** (D-12 en v3, D-13 en v4, AAD GCM en v5) : la montée doit
 > être coordonnée sur tout le cluster — deux nœuds de versions différentes se
@@ -73,7 +73,7 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `5464f59` | Quick wins : R-24 à R-28 (tri IP, AAD/v5, backoff, compteurs) |
 | `4250ba8` | Fuzzing + netns : R-29/R-30 (S9 client muet, S10 mort du détenteur, écho R-10) |
 | `98ec262` | UAF S3.1 : cause R-14, harnais S3.1 corrigé, boucle ASan |
-| (ce commit) | CI réelle : jobs ASan/TSan/install, scripts `ci/`, atomiques TSan R-31 à R-34 |
+| `5f4d1d4` | CI réelle : jobs ASan/TSan/install, scripts `ci/`, atomiques TSan R-31 à R-34 |
 
 ---
 
@@ -1001,10 +1001,14 @@ Portée à **15 s**. Ce n'est pas un correctif de la lib.
 netns **25/0** ; boucle ASan S1+S3 **3 runs / 0 rapport** ; les trois scripts
 `ci/` **RC=0** dans l'arbre et dans un **clone frais simulé** (`configure`
 absent → `autoregenere.sh`, puis chaque build sanctifié).
-**Pipeline GitLab réel non observé** : le 2026-12-11, `https://gitlab.cloud4t0r.freeddns.org`
-(2.13.174.137) refuse la connexion 443 (`git ls-remote` et `curl` échouent) —
-cause réseau/hôte, pas le dépôt. Les jobs restent donc validés localement et en
-clone frais, **pas par un pipeline vert**.
+**Pipeline GitLab réel non observé** : le 2026-12-11, l'hôte
+`https://gitlab.cloud4t0r.freeddns.org` (2.13.174.137) a d'abord **refusé la
+connexion 443** (`git ls-remote` et `curl` échouaient) ; en fin de session il
+répond de nouveau et le commit `5f4d1d4` a été **poussé avec succès**. Le statut
+du pipeline reste toutefois inaccessible : l'UI `/cdsm/libcdsm/-/pipelines`
+redirige en **302 vers sign-in**, et l'API `/pipelines` rend **401** avec les
+identifiants que git utilise (ce n'est pas un PAT). Les jobs restent donc
+validés localement et en clone frais, **pas par un pipeline vert observé**.
 
 ---
 
@@ -1288,8 +1292,9 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
    33 runs ASan propres après correction. Script `run_asan_loop.sh`.
 10. **Observer le pipeline GitLab réel** — jobs `sanitizer-asan`,
     `sanitizer-tsan` et `install-check` écrits et validés localement et en clone
-    frais (§2x), mais **aucun pipeline vert observé** : le 2026-12-11 l'hôte
-    GitLab refuse la connexion 443. À retenter quand l'hôte répond.
+    frais (§2x) ; `5f4d1d4` est **poussé**. **Aucun pipeline vert observé** :
+    l'UI renvoie 302 vers sign-in et l'API 401 avec les identifiants git (pas un
+    PAT). À retenter avec un token d'accès API.
 11. ~~**Job CI sous ASan**~~ — **fait** (§2x) : `ci/asan.sh` + job dédié
     (`test_peers_race` est un oracle fort sous ASan) ; TSan ajouté dans le même
     lot, six courses fermées (R-31 à R-34), 9/0 sous les deux sanitizers.
