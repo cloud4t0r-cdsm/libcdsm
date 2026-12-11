@@ -1002,9 +1002,9 @@ netns **25/0** ; boucle ASan S1+S3 **3 runs / 0 rapport** ; les trois scripts
 `ci/` **RC=0** dans l'arbre et dans un **clone frais simulé** (`configure`
 absent → `autoregenere.sh`, puis chaque build sanctifié).
 **Pipeline GitLab enfin observé (2026-12-11, via un PAT temporaire)** :
-- pipelines **271** (`5f4d1d4`) et **272** (`164c703`) : statut **failed** ;
-  tous les jobs de test sont **skipped**.
-- les traces des `build-job` **352** et **358** montrent un
+- pipelines **271** (`5f4d1d4`), **272** (`164c703`) et **273** (`b1bb44e`) :
+  statut **failed** ; tous les jobs de test sont **skipped**.
+- les traces des `build-job` **352**, **358** et **364** montrent un
   **`runner_system_failure` avant toute exécution** : le runner `runner2`
   (executor docker, `online`, `idle`) ne joint pas le démon Docker
   `192.168.0.183:2375` (`dial tcp ... connect: no route to host`) ; la sonde
@@ -1298,11 +1298,11 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
    pile capturée sur `d8c4fef`, cause = R-14 (`min_ip` après `WRUNLOCK`),
    33 runs ASan propres après correction. Script `run_asan_loop.sh`.
 10. **Observer le pipeline GitLab réel** — **observé le 2026-12-11** : 271
-    (`5f4d1d4`) et 272 (`164c703`) sont **failed** ; `build-job` échoue en
-    `runner_system_failure` avant tout job (docker `192.168.0.183:2375` non
-    joignable), tous les jobs de test sont **skipped**. Scripts validés
-    localement/clone frais. Prochain geste : réparer le démon Docker du runner,
-    puis relancer.
+    (`5f4d1d4`), 272 (`164c703`) et 273 (`b1bb44e`) sont **failed** ;
+    `build-job` échoue en `runner_system_failure` avant tout job (docker
+    `192.168.0.183:2375` non joignable), tous les jobs de test sont **skipped**.
+    Scripts validés localement/clone frais. Prochain geste : réparer le démon
+    Docker du runner, puis relancer.
 11. ~~**Job CI sous ASan**~~ — **fait** (§2x) : `ci/asan.sh` + job dédié
     (`test_peers_race` est un oracle fort sous ASan) ; TSan ajouté dans le même
     lot, six courses fermées (R-31 à R-34), 9/0 sous les deux sanitizers.
