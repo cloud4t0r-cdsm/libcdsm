@@ -24,7 +24,7 @@ extern void Log(unsigned short int mode,char *message);
 /* ================================================================
  * Définition unique des variables globales (déclarées extern dans cdsm_common.h)
  * ================================================================ */
-volatile int cdsm_global_stop = 0;
+atomic_int cdsm_global_stop = 0;
 int has_jeton = 0;
 const char *token = NULL;
 const char *cidr = NULL;
@@ -689,11 +689,11 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
         pthread_mutex_unlock(&shm_info->lock);
 
         shm_info->stop_thread = 1; // Signaler l'arrêt du thread
-        /* Fermeture directe du listener pour réveiller select */
-        if (shm_info->listener_fd > 0) {
-            close(shm_info->listener_fd);
-            shm_info->listener_fd = -1;
-        }
+        /* Fermeture directe du listener pour réveiller select.
+           R-33 : échange atomique — update_shm() peut être dans select/accept
+           sur ce fd ; un seul des deux threads doit le fermer (course TSan). */
+        int lfd = atomic_exchange(&shm_info->listener_fd, -1);
+        if (lfd > 0) close(lfd);
     pthread_join(shm_info->shm_thread, NULL);  // Attendre la fin du thread 1
     pthread_join(shm_info->shm_thread2, NULL); // Attendre la fin du thread 2
     pthread_join(shm_info->shm_thread3, NULL); // Attendre la fin du thread 3

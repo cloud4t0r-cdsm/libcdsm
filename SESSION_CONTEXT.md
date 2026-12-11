@@ -1,21 +1,27 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-11-27 (6e session).** Document de reprise pour une
+**Mis à jour le 2026-12-11 (7e session).** Document de reprise pour une
 session future. État du travail, décisions prises, ce qui est vérifié, ce qui
 reste à faire.
 
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
 > INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12,
-> D-13 A+E — FAITS, COMMITÉS, VALIDÉS.**
-> Baseline courante : `make check` **9 PASS / 0 FAIL** ; netns **25 PASS / 0 FAIL**.
-> (Rejouée le 2026-11-27 : build 0 warning, `test_protocol` 48 PASS / 0 FAIL,
-> `test_scan_local` 7 contrôles / 0 FAIL, netns 25/0 — compteurs d'exécution,
-> pas de mémoire.)
+> D-13 A+E, R-1 à R-34, ASan/TSan, INSTALL/PKG-CONFIG — FAITS, COMMITÉS,
+> VALIDÉS.**
+> Baseline courante : build `-Werror` **0 warning** ; `make check`
+> **9 PASS / 0 FAIL** ; **ASan 9/0** ; **TSan 9/0 sans rapport** ; netns
+> **25 PASS / 0 FAIL**.
+> (Rejouée le 2026-12-11 : ASan 3× d'affilée 9/0 ; boucle ASan S1+S3
+> **3 runs / 0 rapport** ; CI ASan/TSan/install rejouée depuis un clone frais
+> simulé — les trois scripts RC=0.)
 > **Les correctifs du 2026-11-27 sont regroupés ci-dessous** : §2t (inet_ntoa,
 > borne de trame, doc CRC) et P0/P1 R-1 à R-9 (§2u) ont été commités dans
 > `d8c4fef` ; les P2 R-10 à R-23 (§2v) dans `f5670c9` ; les quick wins
-> R-24 à R-30 (§2w : AAD/v5, tri numérique, backoff, compteurs, fuzzing,
-> scénarios netns S9/S10/écho) sont appliqués et validés, pas encore commités.
+> R-24 à R-28 (§2w) dans `5464f59` ; R-29/R-30 dans `4250ba8` ; l'UAF S3.1
+> (R-14) et sa boucle ASan dans `98ec262`.
+> **Lot 2026-12-11** : CI GitLab étendue (jobs ASan/TSan/install), scripts
+> `ci/`, et six courses TSan de la lib corrigées en atomiques C11 — §2x,
+> findings R-31 à R-34.
 
 > ⚠️ **Proto à v5** (D-12 en v3, D-13 en v4, AAD GCM en v5) : la montée doit
 > être coordonnée sur tout le cluster — deux nœuds de versions différentes se
@@ -62,6 +68,12 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `63687f7` | D-14 : rejet des snapshots de taille SHM différente + scénario S8 — baseline 18/0 |
 | `9406455` | D-12 : dérivation HKDF-SHA256 deux labels, proto bumpé à v3 |
 | `3187e9a` | D-13 A+E : PBKDF2 au démarrage, le token n'est plus jamais le matériau de vérification, proto v4 |
+| `d8c4fef` | P0/P1 de la revue : R-1 à R-9 (cleanup, listeners, réélection, epoch, port, shm_size…) |
+| `f5670c9` | P2 de la revue : R-10 à R-23 (écho, LE explicite, nom de segment, CIDR strict, logs…) |
+| `5464f59` | Quick wins : R-24 à R-28 (tri IP, AAD/v5, backoff, compteurs) |
+| `4250ba8` | Fuzzing + netns : R-29/R-30 (S9 client muet, S10 mort du détenteur, écho R-10) |
+| `98ec262` | UAF S3.1 : cause R-14, harnais S3.1 corrigé, boucle ASan |
+| (ce commit) | CI réelle : jobs ASan/TSan/install, scripts `ci/`, atomiques TSan R-31 à R-34 |
 
 ---
 
@@ -927,6 +939,73 @@ S10 mort du détenteur, écho R-10) ; fuzzing 194 105 runs sans crash.
 Contre-preuves mesurées pour R-24, R-25, R-26, R-2 (S9), R-3 (S10), R-10 (S6) ;
 R-27/R-28 sans oracle complet.
 
+### x) CI réelle, jobs ASan/TSan/install et atomiques TSan (R-31 à R-34)
+
+Lot du 2026-12-11 : rendre la CI observatrice (ASan/UBSan, TSan, exercice de
+`make install` + `pkg-config`) et fermer les courses que TSan révèle.
+
+**R-31 — `cdsm_global_stop` en `atomic_int`.** `include/cdsm_common.h`,
+`src/libcdsm.c` ; les `extern volatile int` locaux de `handshake.c`,
+`jetons.c`, `refresh_dsm.c` sont retirés (l'`extern` du header public suffit).
+Ce flag est lu **sans verrou** par les cinq threads internes et écrit par
+`cdsm_cleanup()` : `volatile` seul ne garantissait ni l'atomicité ni l'absence
+de course (TSan : `libcdsm.c` vs `jetons.c:378`). `atomic_int` a la même
+disposition qu'`int` : **pas de changement d'ABI ni de layout SHM**.
+
+**R-32 — `stop_thread` en `atomic_int`.** `include/cdsm_shm.h`. Même schéma :
+lectures sans verrou dans `scanlan.c`, `refresh_dsm.c`, `refresh_shm.c`,
+`jetons.c`, `handshake.c`, écriture au cleanup (TSan : cleanup vs
+`scanlan.c:515`). *Constat au passage, laissé tel quel* : `cdsm_cleanup()`
+affecte `stop_thread = 1` **deux fois** (l.688 sous verrou, l.691 hors verrou) ;
+redondant mais sans effet, désormais atomique des deux côtés.
+
+**R-33 — `listener_fd` en `atomic_int` + `atomic_exchange`.** `include/cdsm_shm.h`,
+`src/libcdsm.c` (cleanup), `src/refresh_shm.c` (`close_listener`, `update_shm`).
+Le cleanup fermait le fd pendant que `update_shm()` pouvait être dans
+`select()`/`accept()` sur le même fd (TSan : `libcdsm.c:695` vs
+`refresh_shm.c:119`) ; un double `close()` pouvait fermer un fd réutilisé par
+l'application. Seul l'appel qui échange une valeur > 0 ferme ; `update_shm`
+capture `lfd` **une fois** par itération et n'utilise que cette valeur.
+
+**R-34 — lectures non verrouillées des harnais.** `tests/unit/test_token_listener.c`
+lit `has_jeton` sous `CDSM_GLOBALS_RDLOCK()` ; `tests/unit/test_peers_race.c`
+passe son `stop` en `atomic_int` ; `tests/netns/cdsm_lab.c` lit `has_jeton`
+sous rdlock. Courses de **test-only**, pas de la bibliothèque.
+
+**Fléche latérale — attente du test jeton.** `test_token_listener` attendait
+7 s ; sous ASan en charge, le timeout de 2 s du client silencieux plus la file
+d'attente dépassait 7 s (flake observé en concurrence de deux `make check`).
+Portée à **15 s**. Ce n'est pas un correctif de la lib.
+
+**CI (`ci/`, commits dans ce lot).**
+- `ci/asan.sh` : configure `build-asan` avec
+  `-fsanitize=address,undefined -g -O1 -fno-omit-frame-pointer`, puis
+  `ASAN_OPTIONS=detect_leaks=0:abort_on_error=1 make check`.
+- `ci/tsan.sh` : choisit **clang** (son runtime embarqué) puis gcc en repli ;
+  sonde de **liaison** (`-fsanitize=thread` sur un `main` vide) avant de
+  configurer `build-tsan` ; lance
+  `TSAN_OPTIONS=halt_on_error=1:abort_on_error=1:detect_leaks=0 make check`.
+  Échec explicite si aucun runtime ne se lie (gcc Fedora sans `libtsan`).
+- `ci/install_check.sh` : `make install DESTDIR=` staging temporaire, vérifie
+  `libcdsm.pc` et `include/cdsm/libcdsm.h`, valide `pkg-config` avec
+  `PKG_CONFIG_SYSROOT_DIR`, compile **les deux formes d'inclusion**
+  (`<libcdsm.h>` et `<cdsm/libcdsm.h>`), puis exécute les deux binaires
+  (`cdsm_version()` non vide).
+- `.gitlab-ci.yml` : jobs `sanitizer-asan-job`, `sanitizer-tsan-job`
+  (installe clang via dnf/apt/apk si absent) et `install-check-job`, tous en
+  stage `test`, sur main et MR. Les scripts sont dans le dépôt (pas seulement
+  dans le YAML) et rejouables à la main.
+
+**Validation (2026-12-11)** : build normal `-Werror` **0 warning**, `make check`
+**9/0** ; ASan **9/0** (rejoué 3×) ; **TSan (clang) 9/0 sans rapport** ;
+netns **25/0** ; boucle ASan S1+S3 **3 runs / 0 rapport** ; les trois scripts
+`ci/` **RC=0** dans l'arbre et dans un **clone frais simulé** (`configure`
+absent → `autoregenere.sh`, puis chaque build sanctifié).
+**Pipeline GitLab réel non observé** : le 2026-12-11, `https://gitlab.cloud4t0r.freeddns.org`
+(2.13.174.137) refuse la connexion 443 (`git ls-remote` et `curl` échouent) —
+cause réseau/hôte, pas le dépôt. Les jobs restent donc validés localement et en
+clone frais, **pas par un pipeline vert**.
+
 ---
 
 ## 3. Défauts encore ouverts
@@ -974,6 +1053,10 @@ segment token-* ne sont plus reconnus (R-12).
 | **R-21** | Aucun `FD_CLOEXEC` sur sockets/fichiers ; une application qui `exec` hérite des fds. Corrigé : `SOCK_CLOEXEC`, `O_CLOEXEC`, `FD_CLOEXEC` sur `accept`/`fopen`. | divers | ✅ P2 |
 | **R-22** | README contradictoire : la réélection est décrite comme implémentée ailleurs, mais le schéma du cycle dit « non implémenté ». | `README.md` | ✅ P2 (doc) |
 | **R-23** | `sample.c` écrivait sans `cdsm_shm_lock` : la démo de référence pouvait produire des snapshots déchirés. Corrigé : lecture/écriture sous verrou. | `src/sample.c` | ✅ P2 |
+| **R-31** | `cdsm_global_stop` en `volatile int` : lu sans verrou par 5 threads internes, écrit par cleanup → course TSan. Corrigé : `atomic_int` (même ABI). | `include/cdsm_common.h`, `src/libcdsm.c` | ✅ P2 |
+| **R-32** | `shm_info->stop_thread` en `volatile int` : course cleanup vs lecture sans verrou (`scanlan.c:515`), TSan. Corrigé : `atomic_int`. | `include/cdsm_shm.h` | ✅ P2 |
+| **R-33** | `shm_info->listener_fd` : cleanup et `update_shm()` pouvaient fermer le même fd (double close, fd réutilisé par l'app). Corrigé : `atomic_int` + `atomic_exchange`, copie locale `lfd` par itération. | `include/cdsm_shm.h`, `src/libcdsm.c`, `src/refresh_shm.c` | ✅ P2 |
+| **R-34** | Harnais : `test_token_listener` lisait `has_jeton` sans rdlock, `test_peers_race` avait `stop` en `volatile`. Corrigé : rdlock / `atomic_int` ; attente jeton portée à 15 s (flake ASan). | `tests/unit/*`, `tests/netns/cdsm_lab.c` | ✅ P2 (tests) |
 
 ### Heap-UAF S3.1 : élucidé — R-14
 
@@ -1029,6 +1112,10 @@ des epochs.
 ```sh
 cd build && make check        # 9 PASS / 0 FAIL attendu
 ```
+
+Le même jeu de 9 tests est rejoué sous ASan (`ci/asan.sh`, **9/0**) et sous
+TSan (`ci/tsan.sh`, **9/0 sans rapport**) — c'est l'oracle des courses
+inter-threads ; voir §2x.
 
 Neuf programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
 un benchmark non lancé par check :
@@ -1094,7 +1181,22 @@ Session de validation : **194 105 runs en 31 s**, aucune trace ASan/UBSan.
 `tests/netns/run_asan_loop.sh [N] [outdir]` compile le lab ASan+UBSan et rejoue
 S1+S3 (S3.1 incluse) en gardant les workdirs et les rapports `asan.<pid>`.
 A servi à reproduire le heap-UAF S3.1 sur `d8c4fef` (R-14) et à vérifier
-33 runs propres après correction.
+33 runs propres après correction. Rejouée sur la base atomique le 2026-12-11 :
+**3 runs / 0 rapport**.
+
+### Sanitizers et CI (`ci/`)
+
+| Script | Oracle | Baseline |
+|---|---|---|
+| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **9 PASS / 0 FAIL** |
+| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **9/0, aucun rapport** |
+| `ci/install_check.sh` | `make install DESTDIR=` staging + `pkg-config`, deux formes d'inclusion | **RC=0**, versions consommées |
+
+Jobs `.gitlab-ci.yml` : `sanitizer-asan-job`, `sanitizer-tsan-job`
+(installe clang si absent) et `install-check-job`, stage `test`, main + MR.
+Les scripts sont dans le dépôt et rejouables à la main ; ils régénèrent
+`configure` s'il est absent (clone frais). Validation 2026-12-11 dans l'arbre
+**et** en clone frais simulé, les trois RC=0 ; pipeline GitLab non observé (§2x).
 
 ### Contre-preuves : chaque test échoue sans son correctif
 
@@ -1184,16 +1286,17 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 9. ~~**Faire devenir le heap-UAF de S3.1 un oracle**~~ — **fait** (voir §3) :
    pile capturée sur `d8c4fef`, cause = R-14 (`min_ip` après `WRUNLOCK`),
    33 runs ASan propres après correction. Script `run_asan_loop.sh`.
-10. **Observer le pipeline GitLab réel** — les séquences de jobs ont été
-    rejouées localement mais aucun pipeline n'a encore été vu vert.
-11. Option : job CI sous ASan (`test_peers_race` y deviendrait un oracle fort,
-    et c'est aussi le véhicule naturel de l'item 9).
-12. **Exercer `make install` quelque part** (CI ou `make check`) : c'est comme ça
-    que le `Cflags` incomplet de `libcdsm.pc` a pu survivre depuis l'industrialisation
-    (§2j) sans être vu. Un job qui fait `make install DESTDIR=… prefix=/usr/local`,
-    puis compile un programme minimal avec `$(pkg-config --cflags --libs libcdsm)`
-    dans les deux formes d'inclusion, couvre d'un coup le `.pc`, l'emplacement des
-    en-têtes et la liste des bibliothèques à lier.
+10. **Observer le pipeline GitLab réel** — jobs `sanitizer-asan`,
+    `sanitizer-tsan` et `install-check` écrits et validés localement et en clone
+    frais (§2x), mais **aucun pipeline vert observé** : le 2026-12-11 l'hôte
+    GitLab refuse la connexion 443. À retenter quand l'hôte répond.
+11. ~~**Job CI sous ASan**~~ — **fait** (§2x) : `ci/asan.sh` + job dédié
+    (`test_peers_race` est un oracle fort sous ASan) ; TSan ajouté dans le même
+    lot, six courses fermées (R-31 à R-34), 9/0 sous les deux sanitizers.
+12. ~~**Exercer `make install` quelque part**~~ — **fait** (§2x) :
+    `ci/install_check.sh` + job `install-check-job`, `DESTDIR` temporaire,
+    `pkg-config` avec les deux formes d'inclusion, compilation et exécution des
+    deux consommateurs — RC=0 dans l'arbre et en clone frais.
 13. **F-1 — projet bash à variables cluster** (voir §8) : objectif à moyen
     terme. Les trois gaps architecturaux (mono-processus par machine,
     last-writer-wins sur le blob, taille fixe) se traitent après le catalogue
@@ -1225,6 +1328,10 @@ make clean-build 2>/dev/null      # repartir de zéro si build/ existe
 ./autoregenere.sh                 # autoreconf + configure + make dans build/
 cd build && make check            # 9 PASS / 0 FAIL attendu
 cd tests/netns && ./run_tests.sh  # 25 PASS / 0 FAIL attendu
+cd /home/brunets/BUILD/CDSM/libcdsm
+./ci/asan.sh                      # ASan+UBSan, 9/0 attendu
+./ci/tsan.sh                      # TSan (clang), 9/0 sans rapport
+./ci/install_check.sh             # make install + pkg-config, RC=0 attendu
 ```
 
 Si `configure` râle (« source directory already configured »), c'est qu'un
@@ -1277,8 +1384,10 @@ ou dossier de ce nom`). `Cflags` publie maintenant les deux chemins
 prefix temporaire, `pkg-config --validate`, puis compilation **et édition de
 lien** des deux formes (`<libcdsm.h>` et `<cdsm/libcdsm.h>`). Le point était
 resté ouvert depuis la bascule autotools de l'industrialisation (§2j) sans
-qu'aucun test ne le couvre : **`make install` n'est exercé par personne**, ni
-dans `make check` ni dans la CI — c'est la vraie leçon, pas la ligne de `Cflags`.
+qu'aucun test ne le couvre. **Depuis le 2026-12-11**, `make install` est exercé
+par `ci/install_check.sh` et le job `install-check-job` (§2x) : les deux formes
+d'inclusion sont compilées **et exécutées**, c'est désormais un oracle CI, pas
+une vérification manuelle.
 
 **Leçon de process (session 5)** : `3187e9a` (D-13 A+E, proto v4) a été commité
 **sans** mise à jour du présent document, qui annonçait encore v3 et D-13 à

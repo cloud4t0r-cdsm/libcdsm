@@ -28,7 +28,6 @@ extern int cdsm_shm_unlock(cdsm_shm_info_t *);
 extern int has_jeton;
 extern const char *cidr;
 extern const char *token;
-extern volatile int cdsm_global_stop;
 extern char *find_local_ip_in_network_cidr(const char *);
 static __thread char buff[4096]; /* buffer de Logging thread-local */
 /* Les compteurs d'échec d'envoi du jeton sont portés par cdsm_peer_t.token_fail_count

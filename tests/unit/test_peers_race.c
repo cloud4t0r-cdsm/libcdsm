@@ -28,12 +28,15 @@
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
+#include <stdatomic.h>
 #include "cdsm_common.h"
 #include "cdsm_peers.h"
 
 extern void cdsm_maybe_trigger_reelection(void);
 
-static volatile int stop = 0;
+/* atomic_int : `volatile` ne garantissait pas la visibilité de l'arrêt
+   entre le thread principal et les deux threads de stress (TSan). */
+static atomic_int stop = 0;
 
 /* Thread A : force la branche de re-election a chaque iteration. */
 static void *reelection_loop(void *arg) {

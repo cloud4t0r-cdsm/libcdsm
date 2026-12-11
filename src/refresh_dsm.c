@@ -35,7 +35,6 @@ void* update_dsm(void* );
 //
 // Globales
 static __thread char buff[4096]; /* buffer de Logging thread-local */
-extern volatile int cdsm_global_stop;
 
 // Nouvelle fonction : diffusion à tous les noeuds connus sauf soi
 /* `epoch` est capturée par l'appelant SOUS le verrou qui l'a incrémentée

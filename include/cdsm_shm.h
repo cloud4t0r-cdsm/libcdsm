@@ -4,6 +4,7 @@
 #include <pthread.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdatomic.h>
 
 /* ================================================================
  *  VERROU DE LA SHM — rupture d'ABI (v2)
@@ -60,8 +61,14 @@ typedef struct {
     pthread_t token_thread; // Thread listener jeton
     pthread_t handshake_thread; // Thread listener handshake token discovery
     pthread_mutex_t lock;
-    volatile int stop_thread;       // Flag pour arrêter le thread
-    int listener_fd;       // Socket d'écoute pour réception SHM
+    /* atomic_int : lu sans verrou par les threads internes (scanlan,
+       refresh_dsm, refresh_shm, jetons, handshake) et écrit par cleanup.
+       `volatile` laissait une course (TSan, cleanup vs scanlan:515). */
+    atomic_int stop_thread;         // Flag pour arrêter le thread
+    /* atomic_int : cleanup ferme/réinitialise ce fd pendant que update_shm
+       l'utilise dans select/accept (course TSan, libcdsm.c vs refresh_shm.c).
+       L'échange atomique garantit qu'un seul des deux threads ferme le fd. */
+    atomic_int listener_fd; // Socket d'écoute pour réception SHM
     int token_listener_fd; // Socket d'écoute pour jeton
     int handshake_listener_fd; // Socket d'écoute pour handshake (validation token)
     /* File d'attente d'initialisation des nouveaux noeuds (SHM à pousser) */

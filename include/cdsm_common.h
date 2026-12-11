@@ -9,6 +9,7 @@
 #include <arpa/inet.h>
 #include <pthread.h>
 #include <time.h>
+#include <stdatomic.h>
 
 /* Structure SHM */
 #include "cdsm_shm.h"
@@ -99,8 +100,12 @@ extern time_t cdsm_last_token_sent;
 extern time_t cdsm_last_token_recv;
 extern int cdsm_relection_in_progress;
 
-/* Drapeau d'arrêt global pour threads blocants */
-extern volatile int cdsm_global_stop;
+/* Drapeau d'arrêt global pour threads blocants.
+   `atomic_int` : il est lu dans les boucles des 5 threads internes sans
+   verrou et écrit par cdsm_cleanup(). `volatile` seul ne garantissait ni
+   l'atomicité ni l'absence de course (détectée par TSan sur
+   jetons.c/scanlan.c). Même taille qu'un int : disposition ABI inchangée. */
+extern atomic_int cdsm_global_stop;
 
 /* R-29 : coupe-circuit de journalisation pour les harnais (fuzzing,
    benchmarks). Vaut 0 en usage normal ; mis à 1, Log() rend immédiatement. */

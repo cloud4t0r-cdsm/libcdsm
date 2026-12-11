@@ -45,6 +45,7 @@
 #include <unistd.h>
 #include <sys/select.h>
 #include "libcdsm.h"
+#include "cdsm_common.h"   /* rwlock global + macros d'accès */
 
 #define PAT_N    8
 #define PAD_SIZE (1024 * 1024)
@@ -211,13 +212,19 @@ int main(int argc, char **argv) {
                 case 'r':
                     observe(&cur); emit("r", &cur); prev = cur;
                     break;
-                case 't':
+                case 't': {
+                    /* has_jeton est protégé par le rwlock global : lecture
+                       sous rdlock, pas en extern nu (TSan). */
+                    CDSM_GLOBALS_RDLOCK();
+                    int token_holder = has_jeton;
+                    CDSM_GLOBALS_RDUNLOCK();
                     printf("LAB %s stats sent=%lu recv=%lu rej=%lu dec=%lu echo=%lu token=%d\n",
                            LBL, H->stat_snapshots_sent, H->stat_snapshots_recv,
                            H->stat_frames_rejected, H->stat_decrypt_fail,
-                           H->stat_echo_skipped, has_jeton);
+                           H->stat_echo_skipped, token_holder);
                     fflush(stdout);
                     break;
+                }
                 case 's': {
                     int ms = 0;
                     if (sscanf(args, "%d", &ms) == 1 && ms > 0) {

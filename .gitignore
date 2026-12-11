@@ -50,6 +50,8 @@ src/cdsm_node
 
 # Dossiers de build
 build/
+build-asan/
+build-tsan/
 autotools/
 
 # Binaires des tests

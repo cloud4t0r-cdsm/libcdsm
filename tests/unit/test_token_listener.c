@@ -92,8 +92,15 @@ int main(void) {
 
     /* Le listener doit delaisser C1 (timeout ~2 s) puis traiter C2. */
     int got = 0;
-    for (int i = 0; i < 70 && !got; i++) {   /* jusqu'a 7 s */
+    /* 15 s : sous ASan et en charge CI, le timeout 2 s du client silencieux
+       plus la file d'attente peuvent depasser 7 s (flake observe en
+       concurrence de deux make check). */
+    for (int i = 0; i < 150 && !got; i++) {   /* jusqu'a 15 s */
+        /* has_jeton est protégé par le rwlock global : lecture sous rdlock
+           (TSan signalait la lecture nue). */
+        CDSM_GLOBALS_RDLOCK();
         got = has_jeton;
+        CDSM_GLOBALS_RDUNLOCK();
         if (!got) usleep(100000);
     }
 

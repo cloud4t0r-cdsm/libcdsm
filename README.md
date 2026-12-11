@@ -95,6 +95,13 @@ Fuzzing du parseur de trame (transport, header crypto/GCM, aller-retour) :
 voir `tests/fuzz/README.md` (build libFuzzer + mode fichier). Boucle
 ASan+UBSan S1+S3 : `tests/netns/run_asan_loop.sh`.
 
+Sanitizers et installation, rejouables à la main et dans la CI (stage `test`) :
+`ci/asan.sh` (ASan/UBSan sur la suite unitaire, **9 PASS attendu**),
+`ci/tsan.sh` (TSan via clang — échoue explicitement si le runtime ne se lie pas,
+**9 PASS sans rapport attendu**) et `ci/install_check.sh` (`make install` dans
+un staging temporaire + `pkg-config`, compilations **et exécutions** des deux
+formes d'inclusion `<libcdsm.h>` / `<cdsm/libcdsm.h>`).
+
 Sur deux machines réelles, même token / même réseau / même port :
 
 ```sh
@@ -1045,6 +1052,7 @@ Action:
 - **Durcissement 2026-11-27, P0/P1 (hors protocole, v4 inchangé)** : `cdsm_cleanup()` remet `cdsm_current_instance` à `NULL` (plus d'UAF ni de fuite au second init) ; timeout de lecture et borne d'allocation sur le listener de snapshots ; ré-élection réévaluée pendant l'attente du jeton et repli si l'IP locale manque de la table ; epoch capturée sous verrou avant diffusion ; rejets de trame journalisés ; un scan vide ne purge plus la table des pairs ; validation du port et de `shm_size` ; compteur `token_fail_count` journalisé (plus de tableau mort). Tests : 9 programmes `make check`, netns 19/0.
 - **Durcissement 2026-11-27, P2** : plus d'écho de broadcast (CRC de l'état distant mémorisé) ; header crypto en little-endian explicite ; nom de segment dérivé d'une empreinte du secret (le token n'apparaît plus dans `/dev/shm`) ; parsing CIDR strict ; `cdsm_peer_min_ip()` et `min_ip` copiés sous verrou ; OOM `strdup` ; logs sérialisés entre threads, rotation 10 Mio, `O_NOFOLLOW`/`FD_CLOEXEC` ; `cdsm_init` sans fuite sur échec et second init refusé ; `sample.c` verrouillé. Tests : `test_protocol` 47 assertions, netns 19/0.
 - **Quick wins 2026-11-27** : tri IP **numérique** (plus lexicographique) ; header `epoch`/`orig_size` authentifié en **AAD GCM** → **protocole v5**, montée coordonnée requise ; `perror` restants remplacés par `Log` ; backoff de jeton (pairs en échec sautés, `connect()` non bloquant, `fail_count` préservé entre scans) ; compteurs d'observabilité (snapshots envoyés/reçus, trames rejetées, échecs GCM, échos évités) journalisés au cleanup ; scénarios netns S9 (client muet, R-2) et contrôle d'écho R-10 dans S6 ; harnais de fuzzing `tests/fuzz`. Tests : `test_protocol` 48 assertions, `test_peers_scan` tri/backoff, netns 25/0.
+- **CI réelle 2026-12-11** : jobs `sanitizer-asan`, `sanitizer-tsan` (clang) et `install-check` en stage `test` ; scripts `ci/` (ASan, TSan, `make install` + pkg-config) ; six courses TSan fermées par des atomiques C11 (`cdsm_global_stop`, `stop_thread` et `listener_fd` en `atomic_int`, échange atomique du fd listener). Baselines : ASan **9/0**, TSan **9/0 sans rapport**, `make check` **9/0**, netns **25/0**, boucle ASan S1+S3 **3 runs propres**. Pipeline GitLab **non observé** (hôte en 443 refusé le 2026-12-11) : validation locale et en clone frais, pas par un pipeline vert.
 - Scan initial synchronisé dans `cdsm_init` (réduction latence de découverte).
 - Suppression de l'auto-initialisation « seul après premier scan » ; initialisation locale seulement après mutation réelle ou snapshot.
 - Incrément de l'epoch désormais effectué aussi en mode solo lors de la première mutation.

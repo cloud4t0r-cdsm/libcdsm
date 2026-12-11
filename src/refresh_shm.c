@@ -116,10 +116,10 @@ static int ensure_listener(cdsm_shm_info_t *shm_info) {
 }
 
 static void close_listener(cdsm_shm_info_t *shm_info) {
-    if (shm_info->listener_fd > 0) {
-        close(shm_info->listener_fd);
-        shm_info->listener_fd = -1;
-    }
+    /* atomic_exchange : cleanup peut fermer le même fd en parallèle. Seul
+       l'appel qui obtient l'ancienne valeur > 0 le ferme ; l'autre voit -1. */
+    int fd = atomic_exchange(&shm_info->listener_fd, -1);
+    if (fd > 0) close(fd);
 }
 
 
@@ -141,13 +141,18 @@ void* update_shm(void* arg) {
             sleep(1);
             continue;
         }
-        fd_set rfds; FD_ZERO(&rfds); FD_SET(shm_info->listener_fd, &rfds);
+        /* Copie locale atomique : cleanup peut remplacer listener_fd par -1
+           pendant cette itération. Toutes les opérations sur le fd utilisent
+           donc cette même valeur, jamais un relais entre deux états. */
+        int lfd = atomic_load(&shm_info->listener_fd);
+        if (lfd <= 0) { sleep(1); continue; }
+        fd_set rfds; FD_ZERO(&rfds); FD_SET(lfd, &rfds);
         struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0; // réactivité rapide à l'arrêt
-        int sel = select(shm_info->listener_fd + 1, &rfds, NULL, NULL, &tv);
+        int sel = select(lfd + 1, &rfds, NULL, NULL, &tv);
         if (sel <= 0) continue; // timeout ou erreur (ignorée ici)
-        if (shm_info->stop_thread) break;
+        if (atomic_load(&shm_info->stop_thread)) break;
         struct sockaddr_in addr; socklen_t alen = sizeof(addr);
-        int cfd = accept(shm_info->listener_fd, (struct sockaddr*)&addr, &alen);
+        int cfd = accept(lfd, (struct sockaddr*)&addr, &alen);
         if (cfd < 0) continue;
         /* R-21 : le fd accepté ne doit pas fuir dans un exec du démon. */
         int cfd_flags = fcntl(cfd, F_GETFD);
