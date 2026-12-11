@@ -503,11 +503,13 @@ void* update_ips(void* arg) {
             free(needs);
 
             if (local_ip_tmp) free(local_ip_tmp);
-            if (!shm_info->first_scan_done) {
-                pthread_mutex_lock(&shm_info->lock);
-                if (!shm_info->first_scan_done) shm_info->first_scan_done = 1;
-                pthread_mutex_unlock(&shm_info->lock);
-            }
+            /* R-35 : la premiere lecture doit aussi etre sous `lock`.
+               Sinon update_ips (ce thread) lit le champ pendant que
+               cdsm_init l'ecrit sous le meme verrou : course TSan revelee
+               par test_cleanup_global (scanlan.c:506 vs libcdsm.c:565). */
+            pthread_mutex_lock(&shm_info->lock);
+            if (!shm_info->first_scan_done) shm_info->first_scan_done = 1;
+            pthread_mutex_unlock(&shm_info->lock);
         }
 
         // Pause avant la prochaine mise à jour

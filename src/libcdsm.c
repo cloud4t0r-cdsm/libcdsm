@@ -592,8 +592,12 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         if (end != tv_env && v > 0 && v <= 3600000L) init_timeout_ms = (unsigned long)v;
     }
 
+    /* R-35 : le log final doit utiliser une valeur capturee sous verrou,
+       pas relire shm_initialized apres la boucle : update_dsm/refresh_shm
+       peuvent l'ecrire en parallele (course TSan). */
+    int initialized = 0;
+    int first_scan_local = 0;
     while (1) {
-        int initialized, first_scan_local;
         pthread_mutex_lock(&shm_info->lock);
         initialized = shm_info->shm_initialized;
         first_scan_local = shm_info->first_scan_done;
@@ -636,7 +640,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         usleep(100000); /* 100 ms */
         spin_ms += 100;
     }
-    if (shm_info->shm_initialized){
+    if (initialized){
         snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Initialisation SHM confirmée (epoch=%llu).\n", (unsigned long long)cdsm_get_epoch());
 	Log(LOG_INFO,buff);
     }

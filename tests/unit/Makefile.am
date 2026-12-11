@@ -41,6 +41,11 @@ test_token_listener_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
 
 test_init_fail_threads_SOURCES = test_init_fail_threads.c
 test_init_fail_threads_CPPFLAGS = -I$(top_srcdir)/include
+# -rdynamic : le test interpose pthread_create() (et close()) pour forcer
+# l'echec de cdsm_init sans dependre de RLIMIT_NPROC, non applique sous root
+# dans le conteneur CI. Sans export des symboles de l'executable, la
+# bibliotheque lierait ceux de libc.
+test_init_fail_threads_LDFLAGS = -rdynamic
 test_init_fail_threads_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
 
 test_scan_local_SOURCES = test_scan_local.c
