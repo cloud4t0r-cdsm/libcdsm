@@ -17,6 +17,9 @@ reste à faire.
 > **Pipeline 275 enfin observé (2026-12-11)** : runner réparé par Cloud4t0r,
 > `build-job` et `install-check-job` **success** ; quatre jobs de test rouges
 > (unit, netns, ASan, TSan). Causes exactes et correctifs : §2y.
+> **Pipeline 276 (`2f09468`) : VERT**, 6/6 jobs `success` ; netns en **SKIP**
+> explicite (seccomp du runner refuse les user namespaces), donc 25 scénarios
+> netns validés en local seulement.
 > **Les correctifs du 2026-11-27 sont regroupés ci-dessous** : §2t (inet_ntoa,
 > borne de trame, doc CRC) et P0/P1 R-1 à R-9 (§2u) ont été commités dans
 > `d8c4fef` ; les P2 R-10 à R-23 (§2v) dans `f5670c9` ; les quick wins
@@ -1075,8 +1078,19 @@ netns **25 PASS / 0 FAIL**.
 **Validation du lot (2026-12-11)** : build normal `-Werror` **0 warning** ;
 `make check` **9/0** ; ASan **9/0** ; TSan (clang) **9/0 sans rapport** ;
 netns **25/0** ; `ci/install_check.sh` **RC=0** ; `shellcheck` des scripts
-`ci/` **RC=0** ; YAML `.gitlab-ci.yml` parse. Pipeline à rejouer après ce
-commit.**
+`ci/` **RC=0** ; YAML `.gitlab-ci.yml` parse.
+
+**Pipeline 276 (`2f09468`) : VERT, observé via l'API.** Les **6 jobs** sont
+`success` : `build-job` (383), `unit-test-job` (384), `netns-test-job` (385),
+`sanitizer-asan-job` (386), `sanitizer-tsan-job` (387), `install-check-job`
+(388). Traces vérifiées : unit **9/0**, ASan **9/0**, TSan **9/0** sans
+`ThreadSanitizer` rapporté, `install` OK. **Réserve explicite** : le job netns
+est vert parce que `ci/netns.sh` détecte que le profil seccomp Docker du runner
+refuse `unshare(CLONE_NEWUSER)` et affiche **NETNS: SKIP** (sortie 0) ; les
+**25 scénarios netns n'ont donc pas tourné en CI**, seulement en local. Pour
+les faire tourner, le runner doit être configuré avec `privileged = true` ou
+`security_opt = ["seccomp=unconfined"]` (choix d'infrastructure, non appliqué
+ici).
 
 ---
 
