@@ -1001,14 +1001,21 @@ Portée à **15 s**. Ce n'est pas un correctif de la lib.
 netns **25/0** ; boucle ASan S1+S3 **3 runs / 0 rapport** ; les trois scripts
 `ci/` **RC=0** dans l'arbre et dans un **clone frais simulé** (`configure`
 absent → `autoregenere.sh`, puis chaque build sanctifié).
-**Pipeline GitLab réel non observé** : le 2026-12-11, l'hôte
-`https://gitlab.cloud4t0r.freeddns.org` (2.13.174.137) a d'abord **refusé la
-connexion 443** (`git ls-remote` et `curl` échouaient) ; en fin de session il
-répond de nouveau et le commit `5f4d1d4` a été **poussé avec succès**. Le statut
-du pipeline reste toutefois inaccessible : l'UI `/cdsm/libcdsm/-/pipelines`
-redirige en **302 vers sign-in**, et l'API `/pipelines` rend **401** avec les
-identifiants que git utilise (ce n'est pas un PAT). Les jobs restent donc
-validés localement et en clone frais, **pas par un pipeline vert observé**.
+**Pipeline GitLab enfin observé (2026-12-11, via un PAT temporaire)** :
+- pipelines **271** (`5f4d1d4`) et **272** (`164c703`) : statut **failed** ;
+  tous les jobs de test sont **skipped**.
+- les traces des `build-job` **352** et **358** montrent un
+  **`runner_system_failure` avant toute exécution** : le runner `runner2`
+  (executor docker, `online`, `idle`) ne joint pas le démon Docker
+  `192.168.0.183:2375` (`dial tcp ... connect: no route to host`) ; la sonde
+  locale `curl http://192.168.0.183:2375/v1.56/info` échoue de même (curl
+  rc=7). **La cause est l'hôte du runner/docker, pas le YAML ni les scripts.**
+- l'UI redirige toujours en 302 vers sign-in ; l'API `/pipelines` répond **200**
+  avec le PAT temporaire, 401 avec les identifiants que git utilise.
+Conséquence : **aucun job du lot n'a tourné en CI**. Les scripts restent
+validés localement et en clone frais. Prochain geste d'infra : remettre le
+démon Docker joignable (`192.168.0.183:2375`) ou corriger `docker_host` dans la
+config du runner, puis relancer le pipeline.
 
 ---
 
@@ -1290,11 +1297,12 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 9. ~~**Faire devenir le heap-UAF de S3.1 un oracle**~~ — **fait** (voir §3) :
    pile capturée sur `d8c4fef`, cause = R-14 (`min_ip` après `WRUNLOCK`),
    33 runs ASan propres après correction. Script `run_asan_loop.sh`.
-10. **Observer le pipeline GitLab réel** — jobs `sanitizer-asan`,
-    `sanitizer-tsan` et `install-check` écrits et validés localement et en clone
-    frais (§2x) ; `5f4d1d4` est **poussé**. **Aucun pipeline vert observé** :
-    l'UI renvoie 302 vers sign-in et l'API 401 avec les identifiants git (pas un
-    PAT). À retenter avec un token d'accès API.
+10. **Observer le pipeline GitLab réel** — **observé le 2026-12-11** : 271
+    (`5f4d1d4`) et 272 (`164c703`) sont **failed** ; `build-job` échoue en
+    `runner_system_failure` avant tout job (docker `192.168.0.183:2375` non
+    joignable), tous les jobs de test sont **skipped**. Scripts validés
+    localement/clone frais. Prochain geste : réparer le démon Docker du runner,
+    puis relancer.
 11. ~~**Job CI sous ASan**~~ — **fait** (§2x) : `ci/asan.sh` + job dédié
     (`test_peers_race` est un oracle fort sous ASan) ; TSan ajouté dans le même
     lot, six courses fermées (R-31 à R-34), 9/0 sous les deux sanitizers.
