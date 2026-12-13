@@ -28,14 +28,22 @@ int cdsm_generate_random_u64(uint64_t *out);
  * Le token est le matériau racine du cluster (handshake, clé/IV, HMAC
  * jeton, noms de logs). Vérifié par des primitives rapides, c'est une
  * oracle de brute-force hors-ligne pour quiconque capture un échantillon.
- * cdsm_stretch_secret applique PBKDF2-HMAC-SHA256 (CDSM_KDF_ITERATIONS)
- * avec un sel dérivé du CIDR normalisé + port : identique sur tous les
- * nœuds, propre à chaque cluster. Appelé UNE fois au cdsm_init — coût
- * unique au démarrage, zéro par handshake (le scan sonde chaque IP du
+ * cdsm_stretch_secret applique Argon2id depuis v7 (PBKDF2-HMAC-SHA256
+ * jusqu'à v6) avec un sel dérivé du CIDR normalisé + port : identique sur
+ * tous les nœuds, propre à chaque cluster. Appelé UNE fois au cdsm_init —
+ * coût unique au démarrage, zéro par handshake (le scan sonde chaque IP du
  * CIDR, un KDF lent par handshake casserait la découverte).
  * ================================================================ */
 #define CDSM_SECRET_SIZE 32
-#define CDSM_KDF_ITERATIONS 600000
+
+/* Proto v7 (D-13) : etirement du token par Argon2id (OpenSSL >= 3.2,
+   provider par defaut). Parametres choisis pour un cout ~0,1-0,2 s au
+   demarrage, une seule fois par processus :
+     m = 64 MiB, t = 3 passes, p = 1 lane, threads = 1.
+   Argon2id combine resistance GPU/ASIC (memoire) et cote canal auxiliaire. */
+#define CDSM_ARGON2_MEM_KIB 65536u   /* 64 MiB */
+#define CDSM_ARGON2_ITER    3u
+#define CDSM_ARGON2_LANES   1u
 
 /* Etire token+cidr+port dans out (32 o). Retourne 0 si OK, -1 sinon
    (CIDR invalide, PBKDF2 en échec). */

@@ -52,7 +52,7 @@ else
     AC_MSG_ERROR([OpenSSL and/or zlib not found])
 fi
 
-# Proto v6 : handshake ECDHE-PSK (X25519). OpenSSL >= 1.1.1 requis.
+# Proto v6 : handshake ECDHE-PSK (X25519). Proto v7 : Argon2id.
 AC_MSG_CHECKING([for X25519 support in OpenSSL])
 AC_COMPILE_IFELSE(
     [AC_LANG_PROGRAM([[#include <openssl/evp.h>]],
@@ -60,6 +60,20 @@ AC_COMPILE_IFELSE(
                        (void)k;]])],
     [AC_MSG_RESULT([yes])],
     [AC_MSG_ERROR([OpenSSL >= 1.1.1 with X25519 support is required])])
+
+# Argon2id (protocole v7) est fourni par le provider par defaut depuis
+# OpenSSL 3.2. Verification a l'execution : le fetch peut echouer meme si
+# les symboles existent (provider absent/desactive).
+AC_MSG_CHECKING([for Argon2id support in OpenSSL])
+AC_RUN_IFELSE(
+    [AC_LANG_PROGRAM([[#include <openssl/kdf.h>]],
+                     [[EVP_KDF *k = EVP_KDF_fetch(NULL, "ARGON2ID", NULL);
+                       int ok = (k != NULL);
+                       EVP_KDF_free(k);
+                       return ok ? 0 : 1;]])],
+    [AC_MSG_RESULT([yes])],
+    [AC_MSG_ERROR([OpenSSL >= 3.2 with the Argon2id KDF is required])],
+    [AC_MSG_ERROR([cannot check Argon2id support when cross-compiling])])
 
 # pkg-config file
 AC_CONFIG_FILES([Makefile src/Makefile tests/Makefile tests/unit/Makefile tests/netns/Makefile libcdsm.pc])

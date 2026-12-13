@@ -1,14 +1,14 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-12-13 (8e session, protocole v6).** Document de reprise pour une
+**Mis à jour le 2026-12-13 (8e session, protocole v7).** Document de reprise pour une
 session future. État du travail, décisions prises, ce qui est vérifié, ce qui
 reste à faire.
 
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
 > INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12,
 > D-13 A+E + LIMITE DE DÉBIT + **PROTO V6** (arbre de clés, handshake
-> ECDHE-PSK, snapshots par session), R-1 à R-35, ASan/TSan,
-> INSTALL/PKG-CONFIG — FAITS, COMMITÉS, VALIDÉS.**
+> ECDHE-PSK, snapshots par session) + **PROTO V7** (Argon2id), R-1 à R-35,
+> ASan/TSan, INSTALL/PKG-CONFIG — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : build `-Werror` **0 warning** ; `make check`
 > **12 PASS / 0 FAIL** ; **ASan 12/0** ; **TSan 12/0 sans rapport** ; netns
 > **25 PASS / 0 FAIL**.
@@ -30,21 +30,21 @@ reste à faire.
 > `ci/`, et les six rapports TSan fermés (trois courses internes en atomiques
 > C11, plus deux lectures de harnais) — §2x, findings R-31 à R-34.
 
-> ⚠️ **Proto à v6** (D-12 en v3, D-13 en v4, AAD GCM en v5, arbre de clés +
-> ECDHE-PSK en v6) : la montée doit être coordonnée sur tout le cluster — deux
-> nœuds de versions différentes se rejettent au handshake (log explicite). Un
-> cluster v5 est sur un cran de retard, un cluster v4 sur deux. **OpenSSL
-> ≥ 1.1.1 requis** (X25519). Conception : `DESIGN_PROTO_V6.md`.
+> ⚠️ **Proto à v7** (D-12 en v3, D-13 en v4, AAD GCM en v5, arbre de clés +
+> ECDHE-PSK en v6, Argon2id en v7) : la montée doit être coordonnée sur tout le
+> cluster — deux nœuds de versions différentes se rejettent au handshake (log
+> explicite). **OpenSSL ≥ 3.2 requis** (X25519 et Argon2id). Conception v6 :
+> `DESIGN_PROTO_V6.md`.
 >
 > **Heap-UAF S3.1 : ÉLUCIDÉ (R-14).** Reproduit sous ASan sur `d8c4fef` :
 > `strcmp(min_ip, ...)` dans `update_ips` après `WRUNLOCK`, table libérée par
 > `cdsm_peers_replace_locked`. Correctif R-14 (copie sous verrou) : 33 runs
 > ASan S1+S3 propres. Voir §3 et `tests/netns/run_asan_loop.sh`.
 >
-> **Reprise convenue : D-13 est clos (v6, §2aa). Restent Argon2id et/ou mTLS
-> (identité par nœud) comme fermetures ultérieures. Prochaine grande
-> fonctionnalité : F-1 (bash à variables cluster), avec ses trois gaps
-> architecturaux (§8).**
+> **Reprise convenue : D-13 est clos (v6 + Argon2id v7, §2aa/§2ab). Restent
+> mTLS/identité par nœud et la relecture du handshake maison comme fermetures
+> ultérieures. Prochaine grande fonctionnalité : F-1 (bash à variables
+> cluster), avec ses trois gaps architecturaux (§8).**
 >
 > **Fil ouvert non élucidé : un heap-UAF ASan intermittent dans S3.1, observé
 > une fois sur trois au run de la session D-13 (§3, « core dump non reproduit »).**
@@ -81,7 +81,8 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `98ec262` | UAF S3.1 : cause R-14, harnais S3.1 corrigé, boucle ASan |
 | `5f4d1d4` | CI réelle : jobs ASan/TSan/install, scripts `ci/`, atomiques TSan R-31 à R-34 |
 | `b71ce70` | D-13 limite de débit : quota handshake par IP source, oracle `test_handshake_ratelimit` |
-| ce commit (branche `v6`) | **Proto v6** : arbre de clés HKDF, handshake ECDHE-PSK X25519, snapshots chiffrés par session, oracles `test_keys` / `test_sessions` |
+| `1e01263` | **Proto v6** : arbre de clés HKDF, handshake ECDHE-PSK X25519, snapshots chiffrés par session, oracles `test_keys` / `test_sessions` |
+| ce commit | **Proto v7** : étirement Argon2id (64 MiB, t=3, p=1), sel KDF v2, KATs rebasés |
 
 ---
 
@@ -1180,8 +1181,8 @@ deux clés candidates sont essayées ; échec = rejet journalisé
 
 **5. Conséquences.** Forward secrecy des snapshots (compromission ultérieure du
 token ≠ déchiffrement rétroactif), séparation de domaine réelle, plus d'oracle
-handshake pour un non-membre. Restent ouverts : Argon2id, mTLS/identité par
-nœud, relecture formelle du handshake maison.
+handshake pour un non-membre. Restent ouverts : mTLS/identité par nœud,
+relecture formelle du handshake maison. (Argon2id : fait en v7, §2ab.)
 
 **Oracles.** `test_keys` (KAT de l'arbre, des noms, de la clé/IV de trame, de la
 session, X25519 RFC 7748, sensibilité des tags au transcript) et
@@ -1201,6 +1202,30 @@ rapport ASan/UBSan.
 
 ---
 
+### ab) Proto v7 — étirement Argon2id
+
+PBKDF2-HMAC-SHA256 (600 000 tours) est remplacé par **Argon2id** via le
+provider par défaut d'OpenSSL (≥ 3.2), sans dépendance supplémentaire :
+`m = 64 MiB`, `t = 3`, `p = 1`, `threads = 1`, sortie 32 octets. Le sel passe
+de `cdsm-kdf-salt:v1:` à `cdsm-kdf-salt:v2:` (génération du schéma). Coût
+mesuré ≈ 0,2 s au démarrage, une seule fois ; `configure` vérifie à
+l'exécution que `EVP_KDF_fetch(NULL, "ARGON2ID")` aboutit.
+
+Conséquence : **`CDSM_PROTO_VERSION` 6 → 7** (toutes les clés dérivées
+changent), montée coordonnée. OpenSSL **≥ 3.2** requis. Les labels HKDF de
+trame (`cdsm-frame-*-v6`) ne changent pas : la construction est identique, seul
+le KDF racine change.
+
+**Oracles** : KAT du secret (test_protocol) et de l'arbre/noms (test_keys)
+rebasés sur le vecteur Argon2id
+`c534c5117f780b5fb1cab5540c9e770baff80846b29e86eff1d4ef2d162360d1` (vérifié
+identique à `openssl kdf ... ARGON2ID`). `test_keys` fige les sous-clés.
+
+**Validation (2026-12-13)** : build `-Werror` 0 warning ; `make check` 12/0 ;
+ASan 12/0 ; TSan (clang) 12/0 ; netns 25/0.
+
+---
+
 ## 3. Défauts encore ouverts
 
 | # | Défaut | Fichier | Priorité |
@@ -1212,7 +1237,7 @@ rapport ASan/UBSan.
 | **D-11** | **CORRIGÉ** (voir §2i) — permissions 0600, `umask(0)` retiré, token hashé dans les noms de fichiers. | `src/logs.c`, `src/libcdsm.c` | ✅ P1 |
 | **D-14** | **CORRIGÉ** (voir §2p) — rejet journalisé des snapshots de taille différente (avant epoch/déchiffrement) ; `ftruncate` conditionnel + tracé ; `data_size` enfin vérifié. Oracle : scénario S8. | `src/refresh_shm.c`, `src/libcdsm.c` | ✅ P2 |
 | **D-12** | **CORRIGÉ** (voir §2q) — HKDF-SHA256 deux labels, IV indépendant de la clé ; proto bumpé à v3 (montée coordonnée, rejet handshake sinon). | `src/cdsm_crypto.c` | ✅ P2 |
-| **D-13** | **CORRIGÉ (v6)** — voir §2r, §2z et §2aa : PBKDF2 (v4), quota handshake par IP (v5), arbre de clés + handshake ECDHE-PSK X25519 + snapshots par session (v6). Restent hors D-13, comme limites assumées : Argon2id, mTLS/identité par nœud, relecture formelle du handshake maison. | `src/handshake.c`, `src/cdsm_crypto.c`, `src/sessions.c` | ✅ P2 |
+| **D-13** | **CORRIGÉ (v6 + v7)** — voir §2r, §2z, §2aa et §2ab : Argon2id (v7), quota handshake par IP (v5), arbre de clés + handshake ECDHE-PSK X25519 + snapshots par session (v6). Restent hors D-13, comme limites assumées : mTLS/identité par nœud, relecture formelle du handshake maison. | `src/handshake.c`, `src/cdsm_crypto.c`, `src/sessions.c` | ✅ P2 |
 
 ### Findings de la revue du 2026-11-27 (hors catalogue D-*)
 
@@ -1465,7 +1490,8 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
    ~~**Reste de D-13 : forward secrecy et séparation de domaine**~~ —
    **faits en v6** (voir §2aa et `DESIGN_PROTO_V6.md`) : arbre HKDF à trois
    sous-clés, handshake ECDHE-PSK X25519, snapshots chiffrés par session,
-   montée coordonnée v5 → v6. Les fermetures ultérieures (Argon2id, mTLS)
+   montée coordonnée v5 → v6. ~~**Argon2id**~~ — **fait en v7** (§2ab).
+   Les fermetures ultérieures (mTLS/identité par nœud, relecture formelle)
    sont hors D-13.
 8. ~~**Restes de la review (relecture de septembre)**~~ — **traités** (voir §2s) :
    - **8a.** ~~`cdsm_shm_lock()` : retour ignoré aux 4 points d'appel
@@ -1507,7 +1533,7 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
     terme. Les trois gaps architecturaux (mono-processus par machine,
     last-writer-wins sur le blob, taille fixe) sont désormais le **prochain
     chantier** : le catalogue de sécurité est clos (D-13 v6). Restent, hors
-    blocage : Argon2id, mTLS/identité par nœud, relecture du handshake maison.
+    blocage : mTLS/identité par nœud, relecture du handshake maison.
 14. ~~**Findings P2 R-10 à R-23**~~ — **faits** (voir §2v) : écho de
     broadcast, header LE explicite, nom de segment sans token, CIDR strict,
     pointeurs sous verrou, OOM `strdup`, logs durcis/rotationnés, init sans

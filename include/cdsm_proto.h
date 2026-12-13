@@ -39,8 +39,11 @@
  *     s'authentifie par des tags HMAC sur tout le transcript : le serveur ne
  *     répond plus à un client qui ne prouve pas la PSK, et chaque paire de
  *     nœuds dérive une clé de session éphémère. Cluster mixe v5/v6 : rejet
- *     handshake (le serveur lit la version avant tout le reste). */
-#define CDSM_PROTO_VERSION 6
+ *     handshake (le serveur lit la version avant tout le reste).
+ * 7 : etirement du token par Argon2id (m=64 MiB, t=3, p=1) au lieu de
+ *     PBKDF2, et sel de KDF passe a "cdsm-kdf-salt:v2". Toutes les cles
+ *     derivees changent : bump obligatoire, cluster mixte rejete. */
+#define CDSM_PROTO_VERSION 7
 
 /* 'CDSM' */
 #define CDSM_PROTO_MAGIC 0x4344534d

@@ -370,7 +370,8 @@ Les cinq points ont été arbitrés par Cloud4t0r :
    réponse. Le diagnostic d'un token faux devient « silence » au lieu d'une
    réponse invalide ; c'est le comportement voulu, à documenter.
 5. **Argon2id** : **après v6**. v6 ferme la forward secrecy et la séparation de
-   domaine ; Argon2id ne change que le coût du PBKDF2.
+   domaine ; Argon2id ne change que le coût du PBKDF2. **Fait en v7**
+   (2026-12-13) : Argon2id 64 MiB / t=3 / p=1, sel KDF v2, proto bumpé à 7.
 
 Conséquence de plan : les étapes A, B et C atterrissent sur une **branche
 dédiée**, et ne sont poussées qu'une fois v6 complet et vert — une étape

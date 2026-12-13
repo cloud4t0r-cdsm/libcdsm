@@ -12,6 +12,8 @@
 #include <openssl/evp.h>
 #include <openssl/rand.h>
 #include <openssl/hmac.h>
+#include <openssl/kdf.h>
+#include <openssl/core_names.h>
 
 extern unsigned char cdsm_secret[CDSM_SECRET_SIZE];
 
@@ -84,16 +86,41 @@ int cdsm_stretch_secret(const char *tok, const char *net_cidr, int port,
     if (!tok || tok[0] == '\0' || !net_cidr) return -1;
     char cidr_norm[64];
     if (cdsm_normalize_cidr(net_cidr, cidr_norm, sizeof(cidr_norm)) != 0) return -1;
-    /* Sel public, déterministe, propre au cluster : le préfixe assure la
-       séparation de domaine si le schéma évolue. */
+    /* Sel public, déterministe, propre au cluster : le préfixe (v2 depuis
+       le passage à Argon2id) assure la séparation de domaine si le schéma
+       évolue. */
     char salt[128];
-    int salt_len = snprintf(salt, sizeof(salt), "cdsm-kdf-salt:v1:%s:%d", cidr_norm, port);
+    int salt_len = snprintf(salt, sizeof(salt), "cdsm-kdf-salt:v2:%s:%d", cidr_norm, port);
     if (salt_len <= 0 || (size_t)salt_len >= sizeof(salt)) return -1;
-    if (PKCS5_PBKDF2_HMAC(tok, (int)strlen(tok),
-                          (const unsigned char *)salt, salt_len,
-                          CDSM_KDF_ITERATIONS, EVP_sha256(),
-                          CDSM_SECRET_SIZE, out) != 1)
-        return -1;
+
+    /* Proto v7 : Argon2id via le provider par défaut d'OpenSSL (>= 3.2).
+       m = 64 MiB, t = 3, p = 1, threads = 1. Paramètres passés par
+       OSSL_PARAM — pas de dépendance externe, libcrypto seulement. */
+    EVP_KDF *kdf = EVP_KDF_fetch(NULL, "ARGON2ID", NULL);
+    if (!kdf) return -1;
+    EVP_KDF_CTX *kctx = EVP_KDF_CTX_new(kdf);
+    EVP_KDF_free(kdf);
+    if (!kctx) return -1;
+
+    unsigned int iter = CDSM_ARGON2_ITER;
+    unsigned int lanes = CDSM_ARGON2_LANES;
+    unsigned int threads = 1;
+    uint64_t mem_kib = CDSM_ARGON2_MEM_KIB;
+    OSSL_PARAM params[8];
+    int i = 0;
+    params[i++] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_PASSWORD,
+                                                    (void *)tok, strlen(tok));
+    params[i++] = OSSL_PARAM_construct_octet_string(OSSL_KDF_PARAM_SALT,
+                                                    salt, (size_t)salt_len);
+    params[i++] = OSSL_PARAM_construct_uint(OSSL_KDF_PARAM_ITER, &iter);
+    params[i++] = OSSL_PARAM_construct_uint(OSSL_KDF_PARAM_ARGON2_LANES, &lanes);
+    params[i++] = OSSL_PARAM_construct_uint(OSSL_KDF_PARAM_THREADS, &threads);
+    params[i++] = OSSL_PARAM_construct_uint64(OSSL_KDF_PARAM_ARGON2_MEMCOST, &mem_kib);
+    params[i++] = OSSL_PARAM_construct_end();
+
+    int ok = EVP_KDF_derive(kctx, out, CDSM_SECRET_SIZE, params) == 1;
+    EVP_KDF_CTX_free(kctx);
+    if (!ok) { OPENSSL_cleanse(out, CDSM_SECRET_SIZE); return -1; }
     return 0;
 }
 

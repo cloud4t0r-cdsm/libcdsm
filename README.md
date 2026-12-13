@@ -173,7 +173,7 @@ gcc -I/usr/local/include -I/usr/local/include/cdsm mon_programme.c -o mon_progra
 Les deux formes d'inclusion fonctionnent : `#include <libcdsm.h>` (avec le second
 `-I`) comme `#include <cdsm/libcdsm.h>`.
 
-`cdsm_init` prend ~0,4 s (étirement PBKDF2 du token) et retourne `NULL` en
+`cdsm_init` prend ~0,3 s (étirement Argon2id du token) et retourne `NULL` en
 laissant le motif dans le fichier `.err`.
 
 ## Architecture
@@ -213,7 +213,7 @@ Trois exécutables de démonstration sont fournis dans `src/` et compilés avec 
 
 > Contrainte de co-location : sur une même machine, un cluster est identifié par le couple **(token, port de base)** — c'est ce que nomme le segment SHM (`/cdsm_shm_<empreinte-du-secret>_<port>`, R-12 : le token n'apparaît plus dans `/dev/shm`) ; le port détermine `port`, `port+1` (handshake) et `port+2` (jeton). Deux processus cdsm peuvent donc tourner sur la **même machine** s'ils visent des **clusters distincts** : token différent **et** port de base différent (espacé d'au moins 3). Avec le même token (SHM partagée) ou des ports qui se chevauchent → collision.
 >
-> À ne pas confondre avec l'identité **réseau** du cluster : depuis le protocole v4 (secret étiré ; v5 ajoute l'AAD du header ; v6 l'arbre de clés et les sessions éphémères), le secret de cluster dérive du triplet **(token, réseau, port)**. Deux nœuds doivent avoir les trois valeurs alignées pour se reconnaître ; les fichiers de log sont nommés d'après un hash du secret, jamais d'après le token.
+> À ne pas confondre avec l'identité **réseau** du cluster : depuis le protocole v4 (secret étiré ; v5 ajoute l'AAD du header ; v6 l'arbre de clés et les sessions éphémères ; v7 l'étirement Argon2id), le secret de cluster dérive du triplet **(token, réseau, port)**. Deux nœuds doivent avoir les trois valeurs alignées pour se reconnaître ; les fichiers de log sont nommés d'après un hash du secret, jamais d'après le token.
 >
 > Deux limites à connaître :
 > - Un **même processus ne pilote qu'un seul cluster** : la lib utilise des variables globales (`token`, `port`, `cdsm_peers`, `cdsm_current_instance`…), donc un seul `cdsm_init` actif par processus.
@@ -293,7 +293,7 @@ Parametres principaux a l'initialisation (`cdsm_init(token, cidr, port, shm_size
 
 | Parametre | Description | Exemple |
 |-----------|-------------|---------|
-| token | Secret logique du cluster. **N'est jamais lui-même un matériau de vérification** : il est étiré au `cdsm_init` en un secret de 32 octets (`PBKDF2-HMAC-SHA256`, 600 000 itérations) dont dérivent handshake, clé/IV et HMAC du jeton. Sert aussi à nommer la SHM. Non vide, **200 caractères max** (sinon `cdsm_init` retourne `NULL`). | `MyClusterSecret42!` |
+| token | Secret logique du cluster. **N'est jamais lui-même un matériau de vérification** : il est étiré au `cdsm_init` en un secret de 32 octets (`Argon2id`, m=64 MiB, t=3, p=1) dont dérivent handshake, clé/IV et HMAC du jeton. Sert aussi à nommer la SHM. Non vide, **200 caractères max** (sinon `cdsm_init` retourne `NULL`). | `MyClusterSecret42!` |
 | cidr | Plage reseau scannee pour decouvrir les pairs. **Entre dans le sel du KDF** (réseau normalisé, masque inclus) : le `cidr` doit désigner le même réseau sur tous les nœuds, sinon les secrets diffèrent et le handshake rejette. | `192.168.1.0/24` |
 | port | Port principal des snapshots SHM. Le handshake ecoute sur `port+1`, le jeton sur `port+2`. **Entre aussi dans le sel du KDF** : même token mais port différent = clusters distincts. Doit être dans **[1, 65533]** pour que `port+1` et `port+2` tiennent dans `[1, 65535]` (sinon `cdsm_init` retourne `NULL`). | `9000` |
 | shm_size | Taille du segment partage (octets). Doit être dans **[1, `CDSM_MAX_PLAIN_SIZE`]** (256 Mio par défaut) : une taille nulle ne se décompresse pas, et au-delà la couche crypto refuse chaque diffusion. Hors bornes, `cdsm_init` retourne `NULL`. | `sizeof(struct memvars)` |
@@ -307,8 +307,8 @@ Ports utilises:
 Derivation du secret de cluster (au `cdsm_init`, une seule fois) :
 
 ```
-secret = PBKDF2-HMAC-SHA256(token, sel, 600000)      # 32 octets
-sel    = "cdsm-kdf-salt:v1:" + CIDR normalise + ":" + port
+secret = Argon2id(token, sel, m=64 MiB, t=3, p=1)   # 32 octets
+sel    = "cdsm-kdf-salt:v2:" + CIDR normalise + ":" + port
 ```
 
 Le sel est **public et déterministe** (identique sur tous les nœuds, propre à
@@ -320,7 +320,8 @@ moins de 24 avec moins de 3 classes de caractères), `cdsm_init` journalise un
 `LOG_WARN` — l'étirement ralentit le brute-force, il ne rend pas un token faible
 sûr.
 
-Chiffrement des données (AES-256-GCM, protocole v6):
+Chiffrement des données (AES-256-GCM, protocoles v6/v7 — les labels HKDF
+restent `cdsm-frame-*-v6`, la construction n'a pas changé en v7) :
 
 - A chaque transfert, un nonce aleatoire de 16 octets est genere (RAND_bytes)
 - Les materiaux cle et IV sont derives du nonce par **HKDF-SHA256** (RFC 5869),
@@ -366,7 +367,7 @@ Bonnes pratiques:
 
 - Choisir un token **aleatoire** : `openssl rand -hex 32`. En dessous de 16
   caracteres (ou de 24 avec moins de 3 classes de caracteres), `cdsm_init`
-  emet un `LOG_WARN` : l'etirement PBKDF2 ralentit le brute-force hors-ligne,
+  emet un `LOG_WARN` : l'etirement Argon2id ralentit le brute-force hors-ligne,
   il ne rend pas un mot de passe humain sur.
 - Longueur du token bornée à 200 caractères (au-delà, `cdsm_init` refuse l'initialisation).
 - Eviter de partager le meme token entre environnements (prod vs test) — le sel
@@ -511,7 +512,7 @@ restauration applicative.
 
 - Élection initiale : l'IP minimale (**ordre numérique**, plus lexicographique) obtient le jeton si plusieurs pairs sont présents.
 - Rotation : envoi point-à-point sur le port `port+2` TCP.
-- Authentification : le passage du jeton est signé. Le détenteur envoie `nonce[16] + HMAC-SHA256(clé = secret de cluster, msg = nonce)` tronqué à 16 octets (33 octets au total avec l'octet de type `'1'`). Le receveur recalcule le HMAC et compare en temps constant (`CRYPTO_memcmp`) ; un jeton mal signé est rejeté sans être acquis. La clé est le secret étiré (32 o), **jamais le token brut** : le HMAC capturé ne se teste plus qu'au prix d'un PBKDF2 par candidat.
+- Authentification : le passage du jeton est signé. Le détenteur envoie `nonce[16] + HMAC-SHA256(clé = K_token, msg = nonce)` tronqué à 16 octets (33 octets au total avec l'octet de type `'1'`). Le receveur recalcule le HMAC et compare en temps constant (`CRYPTO_memcmp`) ; un jeton mal signé est rejeté sans être acquis. La clé est une sous-clé du secret étiré, **jamais le token brut** : le HMAC capturé ne se teste plus qu'au prix d'un Argon2id par candidat.
 - Utilisation : sérialise les flushs et diffusions.
 - Tri numérique des IP en place (10.0.0.9 avant 10.0.0.10), pour une élection intuitive.
 - Saut IP morte : lors de l'envoi, si la connexion échoue, on essaie l'IP suivante jusqu'à un tour complet. Le `connect()` est non bloquant et borné par `CDSM_CONNECT_TIMEOUT_MS` (plus de connect bloquant avec `SO_SNDTIMEO`).
@@ -531,7 +532,7 @@ Principe (port découverte sécurisé = `port+1`):
    contrainte que le listener de snapshots. Voir [Auto-enregistrement sur
    alias](#auto-enregistrement-sur-alias-locaux).
 2. Le nœud scanne en se connectant sur `(port+1)` (au lieu de l'ancien simple connect sur `port`).
-3. Le client envoie, en protocole v6 :
+3. Le client envoie, en protocole v6/v7 (format inchangé en v7) :
    `[u32 version=6][eph_c 32][nonce_c 16][iid_c 16][tag_c 32]` (100 o), où
    `eph_c` est une clé publique X25519 éphémère et
    `tag_c = HMAC-SHA256(K_hs, "cdsm-hs-c6" ‖ LE32(version) ‖ eph_c ‖ nonce_c ‖ iid_c)`.
@@ -560,8 +561,8 @@ Avantages:
 - Le token ne transite jamais, en clair ni en digest directement testable : ce qui
   circule est un hash du secret étiré.
 - Un échantillon capturé (handshake, frame, HMAC du jeton, nom de fichier de log)
-  ne se vérifie plus en un SHA-256 par candidat : **un PBKDF2 de 600 000 tours par
-  candidat**. Un dictionnaire qui tombait en quelques secondes sur GPU est devenu
+  ne se vérifie plus en un SHA-256 par candidat : **un Argon2id (64 MiB, 3 passes)
+  par candidat**. Un dictionnaire qui tombait en quelques secondes sur GPU est devenu
   impraticable sur un token correct.
 
 Limitations / Securite:
@@ -592,7 +593,7 @@ Recommandations:
   brute-force, il ne répare pas un token faible.
 - Evolution future : KDF à mémoire dure (Argon2id) et/ou TLS mutuel (identité
   par nœud, révocation). La forward secrecy des snapshots est en place depuis
-  v6 ; l'authentification reste une PSK partagée.
+  v6 ; l'authentification reste une PSK partagée. Argon2id (v7) durcit le coût hors-ligne.
   (L'ancienne idée « remplacer SHA256 par HMAC(nonce, K) » **n'aurait rien
   apporté** : un HMAC reste une primitive rapide, donc bruteforcable à vitesse
   maximale. C'est l'étirement lent du token qui ferme l'oracle, pas le choix du
@@ -600,12 +601,13 @@ Recommandations:
 
 Compatibilite:
 
-- `CDSM_PROTO_VERSION` vaut **6**. Deux nœuds de versions différentes se rejettent
+- `CDSM_PROTO_VERSION` vaut **7**. Deux nœuds de versions différentes se rejettent
   au handshake avec un log explicite : **la montée est à coordonner sur tout le
   cluster** (v1 → v2 : iid au handshake ; v2 → v3 : HKDF clé/IV ; v3 → v4 : secret
   étiré ; v4 → v5 : header crypto authentifié en AAD GCM ; v5 → v6 : arbre de
-  clés, handshake ECDHE-PSK X25519, snapshots par session). OpenSSL **≥ 1.1.1**
-  est requis (X25519).
+  clés, handshake ECDHE-PSK X25519, snapshots par session ; v6 → v7 : Argon2id
+  et sel de KDF v2). OpenSSL **≥ 3.2** est requis (X25519 et Argon2id dans le
+  provider par défaut).
 - Versions anterieures (sans listener handshake) ne seront plus decouvertes.
 - Le scan continue d'utiliser le port cluster original pour le trafic SHM; seul le filtrage passe par `(port+1)`.
 
@@ -754,7 +756,7 @@ Pseudo-code parsing:
 
 Token:
    Jamais envoye. Jamais non plus materiau de verification : handshake,
-   cle/IV et HMAC du jeton utilisent le secret de cluster etire (PBKDF2)
+   cle/IV et HMAC du jeton utilisent des sous-cles du secret etire (Argon2id)
    calcule localement au cdsm_init.
 ```
 
@@ -860,7 +862,7 @@ PHASE 1 : Démarrage
 ----------------------------------------------
 Process A:
    cdsm_init()
-      validations (token, CIDR) -> PBKDF2 du token -> secret de cluster (~0,4 s)
+      validations (token, CIDR) -> Argon2id du token -> secret de cluster (~0,3 s)
       pré-vol (IP locale dans le CIDR, ports base/+1/+2 libres)
       mmap + memset 0 SHM
       start threads (handshake, update_dsm, update_shm, update_ips, token_listener)
@@ -973,7 +975,7 @@ Termes clés utilisés dans la bibliothèque.
 - CRC32: Contrôle de redondance cyclique utilisé en local pour détecter une mutation de la SHM, et sur chaque trame de transport (`cdsm_recv_block`, rejet `EBADMSG`). Intégrité contre la corruption, pas authentification.
 - Compression: Étape zlib appliquée avant chiffrement pour réduire la taille (et améliorer diffusion).
 - Chiffrement: AES-256-GCM, clé (32 o) et IV (12 o) dérivés du nonce de transfert par HKDF-SHA256 à deux labels depuis la **clé de session du destinataire** — matériaux indépendants. Nonce 16 octets aléatoire transmis dans le header. L'AAD authentifie `epoch` et `orig_size` (v5).
-- Secret de cluster: 32 octets dérivés du token par `PBKDF2-HMAC-SHA256(token, sel = CIDR normalisé + port, 600 000)`, calculés une fois au `cdsm_init`. Depuis v6 il n'est plus utilisé directement : trois sous-clés HKDF en sont dérivées (`K_hs` handshake, `K_token` jeton, `K_name` noms).
+- Secret de cluster: 32 octets dérivés du token par `Argon2id(token, sel = CIDR normalisé + port, m=64 MiB, t=3, p=1)` depuis v7 (PBKDF2 600 000 en v4-v6), calculés une fois au `cdsm_init`. Depuis v6 il n'est plus utilisé directement : trois sous-clés HKDF en sont dérivées (`K_hs` handshake, `K_token` jeton, `K_name` noms).
 - iid (identité d'instance): 16 octets aléatoires tirés à chaque `cdsm_init` et échangés au handshake. Permet de détecter le redémarrage d'un pair qui a conservé son IP.
 - Late joiner: Nœud qui arrive après que des mutations ont déjà eu lieu.
 - Snapshot vide: Paquet d'initialisation dont le payload décompressé est entièrement nul (cas avant première mutation).
@@ -1008,7 +1010,7 @@ Action:
      `libcdsmlog_unknown.log`, les autres dans `libcdsmlog_<hash-du-secret>.log`)
    - Corriger le token / le CIDR / changer de port / arrêter le processus concurrent
    - Vérifier l'interface/sous-réseau vs le CIDR passé à cdsm_init
-   - Noter que `cdsm_init` prend ~0,4 s (étirement PBKDF2 du token) : ce délai est
+   - Noter que `cdsm_init` prend ~0,3 s (étirement Argon2id du token) : ce délai est
      normal, ce n'est pas un blocage
 
 Symptôme: cdsm_init semble bloqué indéfiniment
@@ -1112,7 +1114,7 @@ Action:
 
 Composants actuels:
 
-- Secret de cluster : `PBKDF2-HMAC-SHA256(token, sel=CIDR normalise+port, 600000)`,
+- Secret de cluster : `Argon2id(token, sel=CIDR normalise+port, 64 MiB, 3, 1)`,
   32 octets, calcule une fois au `cdsm_init`. **Le token brut n'est le matériau de
   vérification d'aucun canal.**
 - Chiffrement: AES-256-GCM. Cle et IV derives du nonce de transfert par
@@ -1122,7 +1124,7 @@ Composants actuels:
 - Integrite + authenticite: tag GCM (16 octets) + AAD `epoch|orig_size` du
   header (v5) + verification du jeton via `HMAC-SHA256(K_token, nonce)`
   tronque a 16 octets
-- Filtrage cluster: handshake v6 ECDHE-PSK sur `port+1` (X25519 ephemere,
+- Filtrage cluster: handshake v6/v7 ECDHE-PSK sur `port+1` (X25519 ephemere,
   tags HMAC sur le transcript, verification du tag client avant reponse)
 - Isolation logique: noms SHM derives d'une empreinte du **secret** et du port
   (`/cdsm_shm_<empreinte>_<port>`) ; noms de fichiers de log derives du meme
@@ -1135,7 +1137,7 @@ Forces:
 
 - Mise en place legere, faible overhead (l'étirement ne coûte qu'au démarrage)
 - Token jamais envoye en clair, jamais verifie directement
-- Un échantillon capturé ne se teste plus qu'au prix d'un PBKDF2 par candidat
+- Un échantillon capturé ne se teste plus qu'au prix d'un Argon2id par candidat
 - Zeroisation SHM au demarrage (evite etat fantome) ; desaccord de taille SHM
   entre nœuds = rejet journalisé, plus de troncature silencieuse
 - Verrou robust : un `kill -9` du détenteur ne gèle plus le cluster
@@ -1148,7 +1150,7 @@ Limites:
   entre sessions successives
 - Le handshake est un ECDHE-PSK maison (1 aller-retour), pas Noise/TLS : a faire
   relire avant deploiement public
-- Trois sous-cles HKDF (handshake, jeton, noms) depuis v6 ; Argon2id non fait
+- Trois sous-cles HKDF (handshake, jeton, noms) depuis v6 ; Argon2id depuis v7
 - Pas de protection anti-rejeu dediee
 - Token faible => brute force seulement **ralenti**, pas rendu impossible
 - `HMAC` du jeton tronque a 16 octets (suffisant pour authentifier, non pour une
@@ -1194,8 +1196,8 @@ Dans tous ces cas, un message explicite est écrit dans le fichier de log `.err`
 (les refus antérieurs à l'étirement du secret atterrissent dans
 `libcdsmlog_unknown.log`, les autres dans `libcdsmlog_<hash-du-secret>.log`).
 
-Coût : `cdsm_init` étire le token en un secret de cluster (PBKDF2, 600 000
-tours), soit **~0,4 s au démarrage**. Un `LOG_WARN` est émis si le token
+Coût : `cdsm_init` étire le token en un secret de cluster (Argon2id, 64 MiB,
+3 passes), soit **~0,3 s au démarrage**. Un `LOG_WARN` est émis si le token
 ressemble à un mot de passe humain.
 
 ### cdsm_cleanup
@@ -1246,7 +1248,7 @@ Trois versionnements indépendants coexistent ; ne pas les confondre.
 | Versionnement | Où | Valeur actuelle | Rôle |
 |---------------|-----|-----------------|------|
 | Version bibliothèque | `include/cdsm_version.h` (`CDSM_VERSION_*`) + `configure.ac` (`AC_INIT`) | **1.0.0** | Version « produit » de libcdsm, exposée par `cdsm_version()` et loggée au démarrage. |
-| Version protocole réseau | `include/cdsm_proto.h` (`CDSM_PROTO_VERSION`) | **6** | Transportée dans le header de frame **et en tête du handshake**, vérifiée à la réception (rejet si incompatible). Historique : v2 = iid au handshake, v3 = HKDF clé/IV, v4 = secret étiré, v5 = header crypto authentifié en AAD GCM, v6 = arbre de clés + handshake X25519 + snapshots par session. |
+| Version protocole réseau | `include/cdsm_proto.h` (`CDSM_PROTO_VERSION`) | **7** | Transportée dans le header de frame **et en tête du handshake**, vérifiée à la réception (rejet si incompatible). Historique : v2 = iid au handshake, v3 = HKDF clé/IV, v4 = secret étiré, v5 = header crypto authentifié en AAD GCM, v6 = arbre de clés + handshake X25519 + snapshots par session, v7 = Argon2id + sel v2. |
 | Version ABI (libtool) | `src/Makefile.am` (`-version-info current:revision:age`) | **1:0:0** → `libcdsm.so.1` | Compatibilité binaire du `.so`. |
 
 Politique de bump suggérée :
@@ -1312,10 +1314,10 @@ de la section 8 de `SESSION_CONTEXT.md`, qui reste le document de référence.
 
 - **Sécurité** : de vrais shells manipuleront de vrais tokens sur de vrais LAN.
   L'oracle de brute-force du token (D-13) devient donc une sécurité sérieuse,
-  plus une curiosité de revue. L'étirement PBKDF2 (v4), la limite de débit du
+  plus une curiosité de revue. L'étirement Argon2id (v7), la limite de débit du
   handshake (v5), la séparation de domaine et les sessions éphémères X25519
-  (v6) sont en place. Ce qui reste avant un déploiement public : Argon2id et/ou
-  mTLS, et une relecture du handshake ECDHE-PSK maison.
+  (v6) sont en place. Ce qui reste avant un déploiement public : mTLS/identité
+  par nœud, et une relecture du handshake ECDHE-PSK maison.
 - **Architecture** : la suppression de l'état global (voir la Roadmap) n'est pas
   un nettoyage d'API de plus — c'est la condition d'existence du gap n°1.
 
@@ -1326,7 +1328,7 @@ Technique:
 - AES-256-GCM (authenticite + integrite) — **fait**
 - IV aleatoire par frame + stockage dans header — **fait**
 - Dérivation clé/IV indépendante (HKDF deux labels) — **fait** (v3)
-- Étirement du token (PBKDF2) pour fermer l'oracle de brute-force — **fait** (v4)
+- Étirement du token (PBKDF2 en v4, **Argon2id depuis v7**) — **fait**
 - Header crypto authentifié en AAD GCM (epoch/orig_size) — **fait** (v5)
 - Arbre de clés (séparation de domaine), handshake ECDHE-PSK X25519 et
   snapshots chiffrés par session — **fait** (v6)
@@ -1354,9 +1356,9 @@ Resilience:
 
 Resume rapide — details dans "Modele de securite".
 
-- Secret de cluster : `PBKDF2-HMAC-SHA256(token, sel=CIDR+port, 600000)`, calculé
+- Secret de cluster : `Argon2id(token, sel=CIDR+port, 64 MiB, 3, 1)`, calculé
   une fois au `cdsm_init`. Le token brut n'est le matériau de vérification d'aucun
-  canal. Protocole **v6** : arbre de clés (K_hs/K_token/K_name), handshake
+  canal. Protocole **v7** : arbre de clés (K_hs/K_token/K_name), handshake
   ECDHE-PSK X25519, snapshots chiffrés par session.
 - Chiffrement: AES-256-GCM, clé et IV dérivés par HKDF-SHA256 à deux labels
   depuis la clé de session (nonce aleatoire par transfert, inline) + AAD

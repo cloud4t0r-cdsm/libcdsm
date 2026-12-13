@@ -295,17 +295,17 @@ static void test_derivation_d12(void) {
 /* capture = oracle de brute-force a un SHA-256 par candidat.          */
 /* ------------------------------------------------------------------ */
 static void test_derivation_d13(void) {
-    /* KAT du secret etire : epingle PBKDF2-HMAC-SHA256, 600000 iterations,
-       sel "cdsm-kdf-salt:v1:10.0.0.0/24:38000". */
+    /* KAT du secret etire : epingle Argon2id (m=64 MiB, t=3, p=1),
+       sel "cdsm-kdf-salt:v2:10.0.0.0/24:38000". */
     unsigned char sec[CDSM_SECRET_SIZE];
     check(cdsm_stretch_secret("CDSMTESTTOKEN", "10.0.0.0/24", 38000, sec) == 0,
           "D-13 : stretch_secret OK", NULL);
     static const unsigned char want_sec[CDSM_SECRET_SIZE] = {
-        0x6e,0x85,0x03,0x02,0x63,0x2d,0x69,0x29,0xfa,0x6c,0xb7,0x98,
-        0x8f,0xe7,0x1e,0x3f,0x4f,0xaf,0xf0,0x89,0xaa,0xd4,0x76,0x9d,
-        0x80,0x32,0x40,0x5c,0x8c,0x92,0x88,0x47
+        0xc5,0x34,0xc5,0x11,0x7f,0x78,0x0b,0x5f,0xb1,0xca,0xb5,0x54,
+        0x0c,0x9e,0x77,0x0b,0xaf,0xf8,0x08,0x46,0xb2,0x9e,0x86,0xef,
+        0xf1,0xd4,0xef,0x2d,0x16,0x23,0x60,0xd1
     };
-    check(memcmp(sec, want_sec, sizeof(want_sec)) == 0, "D-13 : secret = vecteur PBKDF2 connu", NULL);
+    check(memcmp(sec, want_sec, sizeof(want_sec)) == 0, "D-13 : secret = vecteur Argon2id connu", NULL);
 
     /* Robustesse du sel : l'ecriture du CIDR ne doit pas changer le sel
        (bits hote masques) — sinon deux noeuds bien configures ne se
