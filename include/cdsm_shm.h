@@ -91,6 +91,9 @@ typedef struct {
     unsigned long stat_frames_rejected;
     unsigned long stat_decrypt_fail;
     unsigned long stat_echo_skipped;
+    /* D-13 (limite de debit) : connexions au handshake refusees par la
+       limite par IP source. Incremente par le listener, lu au cleanup. */
+    unsigned long stat_handshake_throttled;
 } cdsm_shm_info_t;
 
 /* ================================================================

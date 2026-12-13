@@ -5,7 +5,8 @@ AM_CPPFLAGS = -I$(top_srcdir)/include
 
 check_PROGRAMS = test_protocol torn_bench test_peers_race test_init_args \
 	test_token_listener test_init_fail_threads test_scan_local \
-	test_peers_scan test_cleanup_global test_token_liveness
+	test_peers_scan test_cleanup_global test_token_liveness \
+	test_handshake_ratelimit
 
 # Sans TESTS, 'make check' se contente de compiler les check_PROGRAMS sans les
 # lancer. test_protocol retourne 0 si tout passe, 1 sinon : c'est le critere
@@ -18,10 +19,11 @@ check_PROGRAMS = test_protocol torn_bench test_peers_race test_init_args \
 # (inet_ntop au lieu d'inet_ntoa, appels concurrents) ; test_peers_scan le
 # garde-fou « scan vide » (R-6) ; test_cleanup_global la remise a NULL de
 # l'instance globale (R-1) ; test_token_liveness la re-election pendant
-# l'attente du jeton (R-3).
+# l'attente du jeton (R-3) ; test_handshake_ratelimit le quota par IP source
+# du handshake de decouverte (D-13, limite de debit).
 TESTS = test_protocol test_peers_race test_init_args test_token_listener \
 	test_init_fail_threads test_scan_local test_peers_scan \
-	test_cleanup_global test_token_liveness
+	test_cleanup_global test_token_liveness test_handshake_ratelimit
 
 test_protocol_SOURCES = test_protocol.c
 test_protocol_CPPFLAGS = -I$(top_srcdir)/include
@@ -66,6 +68,10 @@ test_cleanup_global_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
 test_token_liveness_SOURCES = test_token_liveness.c
 test_token_liveness_CPPFLAGS = -I$(top_srcdir)/include
 test_token_liveness_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
+
+test_handshake_ratelimit_SOURCES = test_handshake_ratelimit.c
+test_handshake_ratelimit_CPPFLAGS = -I$(top_srcdir)/include
+test_handshake_ratelimit_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
 
 torn_bench_SOURCES = torn_bench.c
 torn_bench_LDADD = -lz -lpthread

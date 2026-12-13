@@ -8,6 +8,7 @@
 #include <arpa/inet.h>
 #include <fcntl.h>
 #include <sys/select.h>
+#include <time.h>
 #include <openssl/sha.h>
 #include <openssl/opensslv.h>
 #include <openssl/evp.h>
@@ -69,6 +70,17 @@ static int write_exact(int fd, const void *buf, size_t len) {
  * une oracle de brute-force hors-ligne ; avec le secret, l'oracle en ligne ne
  * vérifie plus qu'un matériau de 256 bits et l'attaque dictionnaire doit
  * refaire le PBKDF2 par candidat.
+ *
+ * D-13 (volet limite de débit) : le serveur reste SANS ÉTAT au sens
+ * cryptographique (il répond à n'importe quel nonce), mais il ne répond plus
+ * indéfiniment à la même source. Chaque IP source dispose d'un quota fixe de
+ * `CDSM_HS_RATE_MAX` réponses par fenêtre de `CDSM_HS_RATE_WINDOW` secondes ;
+ * au-delà, la connexion est acceptée puis fermée immédiatement, sans lire ni
+ * répondre. But : rendre l'oracle de brute-force en ligne coûteux même quand
+ * l'attaquant est dans le CIDR. Ce n'est PAS une défense contre un attaquant
+ * distribué — le quota est par IP source, documenté comme tel (README).
+ * Le listener est mono-thread : la table des quotas n'est accédée que par lui,
+ * aucun verrou n'est nécessaire.
  * L'iid permet à un pair de détecter qu'un pair connu a redémarré (voir
  * cdsm_peers_replace_locked).
  *
@@ -82,6 +94,85 @@ static int write_exact(int fd, const void *buf, size_t len) {
  * de données (refresh_shm.c, ensure_listener) étant déjà lié sur l'IP
  * locale, on aligne les deux : la topologie découverte correspond enfin à
  * une topologie réellement joignable. */
+
+/* ================================================================
+ * Limite de débit du handshake de découverte (D-13, volet limite de débit)
+ * ================================================================
+ * Fenêtre fixe par IP source. Défaut : 6 réponses par 10 s (0,6/s), très
+ * au-dessus du trafic légitime — un nœud sonde chaque pair une fois par scan
+ * de 10 s — et assez bas pour rendre l'oracle en ligne non rentable. Le coût
+ * du PBKDF2 par candidat domine de toute façon. Surchargeable par
+ * CDSM_HS_RATE_MAX (0 = désactivé) et CDSM_HS_RATE_WINDOW (secondes).
+ *
+ * Propriété assumée de la fenêtre fixe : l'attaquant peut consommer tout son
+ * quota en rafale au début d'une fenêtre, puis attendre. Ce qui compte est le
+ * nombre de réponses par fenêtre, pas leur lissage.
+ */
+#define CDSM_HS_RL_SLOTS          256   /* couvre un /24 de sources */
+#define CDSM_HS_RL_MAX_DEFAULT    6
+#define CDSM_HS_RL_WINDOW_DEFAULT 10
+
+typedef struct {
+    uint32_t addr;    /* IP source (ordre réseau), 0 = emplacement libre */
+    uint64_t window;  /* numéro de fenêtre (secondes monotones / window_s) */
+    unsigned count;   /* requêtes vues dans cette fenêtre */
+} hs_rl_slot_t;
+
+typedef struct {
+    hs_rl_slot_t slot[CDSM_HS_RL_SLOTS];
+    unsigned     max;      /* 0 = limite désactivée */
+    unsigned     window_s; /* largeur de fenêtre, >= 1 */
+} hs_rl_t;
+
+static uint64_t hs_monotonic_s(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return (uint64_t)time(NULL);   /* repli : granularité 1 s */
+    return (uint64_t)ts.tv_sec;
+}
+
+/* Entier non signé depuis l'environnement, borné à `max`.
+   Valeur absente, non numérique ou négative -> `def`. */
+static unsigned hs_env_uint(const char *name, unsigned def, unsigned max) {
+    const char *v = getenv(name);
+    if (!v || !*v) return def;
+    char *end = NULL;
+    long val = strtol(v, &end, 10);
+    if (!end || *end != '\0' || val < 0) return def;
+    if (val > (long)max) return max;
+    return (unsigned)val;
+}
+
+/* Compte une tentative de `addr`. Retourne 1 si elle est autorisée, 0 si le
+   quota de la fenêtre est épuisé. `*first_reject` passe à 1 au premier refus
+   d'une IP dans la fenêtre (une seule ligne de log par IP et par fenêtre). */
+static int hs_rl_allow(hs_rl_t *rl, uint32_t addr, uint64_t now_s, int *first_reject) {
+    *first_reject = 0;
+    if (rl->max == 0) return 1;              /* limite désactivée */
+    uint64_t win = now_s / rl->window_s;
+    hs_rl_slot_t *free_slot = NULL;
+    hs_rl_slot_t *oldest = &rl->slot[0];
+    for (int i = 0; i < CDSM_HS_RL_SLOTS; i++) {
+        hs_rl_slot_t *s = &rl->slot[i];
+        if (s->addr == addr) {
+            if (s->window != win) { s->window = win; s->count = 0; }
+            s->count++;
+            if (s->count > rl->max) {
+                *first_reject = (s->count == rl->max + 1);
+                return 0;
+            }
+            return 1;
+        }
+        if (s->addr == 0 && !free_slot) free_slot = s;
+        if (s->window < oldest->window) oldest = s;
+    }
+    /* Source inconnue : emplacement libre, sinon recyclage du plus ancien. */
+    hs_rl_slot_t *s = free_slot ? free_slot : oldest;
+    s->addr = addr;
+    s->window = win;
+    s->count = 1;
+    return 1;
+}
 
 /* Prépare le socket d'écoute du handshake. Retourne le fd, ou -1.
    `verbose` : journaliser la cause de l'échec (1re tentative seulement,
@@ -175,6 +266,12 @@ void* cdsm_handshake_listener_thread(void *arg) {
     }
     shm_info->handshake_listener_fd = sockfd;
 
+    hs_rl_t rl;
+    memset(&rl, 0, sizeof(rl));
+    rl.max      = hs_env_uint("CDSM_HS_RATE_MAX", CDSM_HS_RL_MAX_DEFAULT, 1000000u);
+    rl.window_s = hs_env_uint("CDSM_HS_RATE_WINDOW", CDSM_HS_RL_WINDOW_DEFAULT, 86400u);
+    if (rl.window_s == 0) rl.window_s = CDSM_HS_RL_WINDOW_DEFAULT;
+
     while (!cdsm_global_stop && !shm_info->stop_thread) {
         fd_set rfds; FD_ZERO(&rfds); FD_SET(sockfd, &rfds);
         struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0;
@@ -191,6 +288,27 @@ void* cdsm_handshake_listener_thread(void *arg) {
         /* R-21 : pas de fuite du fd accepté dans un exec. */
         int cfd_flags = fcntl(cfd, F_GETFD);
         if (cfd_flags >= 0) (void)fcntl(cfd, F_SETFD, cfd_flags | FD_CLOEXEC);
+
+        /* D-13 : quota par IP source. Au-delà, fermeture immédiate — ni
+           lecture (un client muet ne coûte pas 2 s au thread unique), ni
+           réponse (aucun oracle). Le refus est compté pour le bilan de
+           cleanup et journalisé une fois par IP et par fenêtre. */
+        int first_reject = 0;
+        if (!hs_rl_allow(&rl, (uint32_t)caddr.sin_addr.s_addr,
+                         hs_monotonic_s(), &first_reject)) {
+            if (first_reject) {
+                char ipstr[INET_ADDRSTRLEN];
+                if (!inet_ntop(AF_INET, &caddr.sin_addr, ipstr, sizeof(ipstr)))
+                    snprintf(ipstr, sizeof(ipstr), "(illisible)");
+                snprintf(buff, sizeof(buff),
+                         "[handshaker.c] Limite de debit handshake atteinte pour %s (%u requetes / %u s) — connexions refusees jusqu'a la fin de la fenetre",
+                         ipstr, rl.max, rl.window_s);
+                Log(LOG_WARN, buff);
+            }
+            __sync_fetch_and_add(&shm_info->stat_handshake_throttled, 1);
+            close(cfd);
+            continue;
+        }
 
         /* Timeout de lecture borne : un client qui se connecte puis se tait ne
            doit pas immobiliser ce thread (il borne la cadence de decouverte). */

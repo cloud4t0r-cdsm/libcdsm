@@ -1,15 +1,15 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-12-11 (7e session).** Document de reprise pour une
+**Mis à jour le 2026-12-13 (8e session).** Document de reprise pour une
 session future. État du travail, décisions prises, ce qui est vérifié, ce qui
 reste à faire.
 
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
 > INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12,
-> D-13 A+E, R-1 à R-35, ASan/TSan, INSTALL/PKG-CONFIG — FAITS, COMMITÉS,
-> VALIDÉS.**
+> D-13 A+E, LIMITE DE DÉBIT HANDSHAKE, R-1 à R-35, ASan/TSan,
+> INSTALL/PKG-CONFIG — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : build `-Werror` **0 warning** ; `make check`
-> **9 PASS / 0 FAIL** ; **ASan 9/0** ; **TSan 9/0 sans rapport** ; netns
+> **10 PASS / 0 FAIL** ; **ASan 10/0** ; **TSan 10/0 sans rapport** ; netns
 > **25 PASS / 0 FAIL**.
 > (Rejouée le 2026-12-11 : ASan 3× d'affilée 9/0 ; boucle ASan S1+S3
 > **3 runs / 0 rapport** ; CI ASan/TSan/install rejouée depuis un clone frais
@@ -39,13 +39,10 @@ reste à faire.
 > `cdsm_peers_replace_locked`. Correctif R-14 (copie sous verrou) : 33 runs
 > ASan S1+S3 propres. Voir §3 et `tests/netns/run_asan_loop.sh`.
 >
-> **Reprise convenue : les trois restes de review §6 items 8a–8c (petits,
-> reproductibles, aucun ne demande de conception), puis le volet **restant** de
-> D-13 (§3 : débit du handshake, absence de secret transitoire, séparation de
-> domaine des 4 usages du secret) — celui-là est à concevoir avant de coder.
-> Le pipeline GitLab est désormais observé (§2x, §2y) : build/install verts,
-> tests rouges corrigés dans le lot courant ; surveiller le pipeline suivant
-> jusqu'au vert complet.**
+> **Reprise convenue : le reste de D-13 — absence de secret transitoire
+> (forward secrecy) et séparation de domaine des 4 usages du secret — doit
+> être conçu avant de coder. Le volet « limite de débit du handshake » est
+> fait (§2z). F-1 (bash à variables cluster) suit.**
 >
 > **Fil ouvert non élucidé : un heap-UAF ASan intermittent dans S3.1, observé
 > une fois sur trois au run de la session D-13 (§3, « core dump non reproduit »).**
@@ -81,6 +78,7 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `4250ba8` | Fuzzing + netns : R-29/R-30 (S9 client muet, S10 mort du détenteur, écho R-10) |
 | `98ec262` | UAF S3.1 : cause R-14, harnais S3.1 corrigé, boucle ASan |
 | `5f4d1d4` | CI réelle : jobs ASan/TSan/install, scripts `ci/`, atomiques TSan R-31 à R-34 |
+| ce commit | D-13 limite de débit : quota handshake par IP source, oracle `test_handshake_ratelimit` (10e test) |
 
 ---
 
@@ -536,10 +534,10 @@ voir §3.
 
 **Ce que ça ne ferme pas** (lu dans le code, à arbitrer avant de coder) :
 
-- le serveur handshake reste **sans état et sans limite de débit conçue** : il
-  répond à tout nonce. La boucle `accept` est séquentielle (timeout 2 s), ce
-  qui borne de fait la cadence des tentatives en ligne — défense accidentelle,
-  pas un mécanisme.
+- le serveur handshake reste **sans état** cryptographiquement : il répond à
+  tout nonce. La **limite de débit** par IP source est désormais conçue et
+  implémentée (§2z) ; elle remplace la borne accidentelle que constituait le
+  timeout de 2 s de la boucle `accept`.
 - **aucun secret transitoire** : clé et IV dérivent d'un secret statique avec
   nonce inline, sans ratchet → pas de forward secrecy. Un secret compromis
   rétroagit sur tout le trafic capturé.
@@ -1092,6 +1090,46 @@ les faire tourner, le runner doit être configuré avec `privileged = true` ou
 `security_opt = ["seccomp=unconfined"]` (choix d'infrastructure, non appliqué
 ici).
 
+### z) D-13 — limite de débit du handshake de découverte
+
+Le handshake répond à n'importe quel nonce par `SHA256(nonce‖secret_étiré)` :
+c'était un oracle de brute-force **en ligne** utilisable à la cadence du réseau.
+A+E avait rendu chaque candidat coûteux (PBKDF2 600 000 tours), pas l'oracle
+limité. Comblement : quota de **fenêtre fixe par IP source** dans
+`cdsm_handshake_listener_thread` (`src/handshake.c`).
+
+**Paramètres** (`hs_rl_t`, table de 256 emplacements — couvre un /24 de
+sources) : `CDSM_HS_RATE_MAX` réponses par fenêtre `CDSM_HS_RATE_WINDOW`,
+défauts **6 / 10 s** (`0` désactive). Un nœud légitime sonde chaque pair une
+fois par scan (10 s) : six fois la marge nominale. Au-delà du quota, la
+connexion est **acceptée puis fermée immédiatement** : ni lecture (un client
+muet ne coûte plus ses 2 s de timeout au thread unique), ni réponse (aucun
+oracle). Une ligne de log par IP et par fenêtre, compteur d'observabilité
+`stat_handshake_throttled` journalisé au cleanup avec les compteurs R-28
+(`handshakes_limites=`).
+
+**Ce que ça ne ferme pas** : c'est un quota **par IP source**, donc une attaque
+distribuée depuis N adresses dispose de N quotas. Assumé et documenté (README,
+section « Limitations / Securite »). Le serveur reste sans état
+cryptographiquement, sans forward secrecy et sans séparation de domaine des
+usages — inchangé, voir §3.
+
+**Oracle** : `tests/unit/test_handshake_ratelimit.c` (10e test de `make check`).
+Quota 5 / 2 s ; la fenêtre est alignée sur les secondes monotones pour que la
+rafale ne chevauche pas une frontière. Assertions : les 5 premières requêtes
+reçoivent les 48 octets, la 6e n'obtient aucune réponse, le compteur est
+incrémenté, la source est resservie après la fenêtre (pas de bannissement
+définitif).
+
+**Contre-preuve rejouée** : limite revoquée dans une copie de `src`
+(`hs_rl_allow` → `return 1`), test compilé contre cette copie → **FAIL
+« requete au-dela du quota servie (pas de limite) »**, étape 2 exactement.
+
+**Validation (2026-12-13)** : build `-Werror` **0 warning** ; `make check`
+**10/0** ; ASan **10/0** ; TSan (clang) **10/0 sans rapport** ; netns **25/0** ;
+`ci/install_check.sh` **RC=0**. Aucun changement de protocole : proto reste
+**v5**, pas de montée coordonnée nécessaire.
+
 ---
 
 ## 3. Défauts encore ouverts
@@ -1105,7 +1143,7 @@ ici).
 | **D-11** | **CORRIGÉ** (voir §2i) — permissions 0600, `umask(0)` retiré, token hashé dans les noms de fichiers. | `src/logs.c`, `src/libcdsm.c` | ✅ P1 |
 | **D-14** | **CORRIGÉ** (voir §2p) — rejet journalisé des snapshots de taille différente (avant epoch/déchiffrement) ; `ftruncate` conditionnel + tracé ; `data_size` enfin vérifié. Oracle : scénario S8. | `src/refresh_shm.c`, `src/libcdsm.c` | ✅ P2 |
 | **D-12** | **CORRIGÉ** (voir §2q) — HKDF-SHA256 deux labels, IV indépendant de la clé ; proto bumpé à v3 (montée coordonnée, rejet handshake sinon). | `src/cdsm_crypto.c` | ✅ P2 |
-| **D-13** | **PARTIELLEMENT CORRIGÉ — A+E faits** (voir §2r) : PBKDF2-HMAC-SHA256(600 000) au `cdsm_init`, le token n'est plus le matériau de vérification sur les 4 canaux, proto v4. **Reste ouvert** : le handshake reste sans état et sans limite de débit conçue ; aucun secret transitoire (pas de forward secrecy) ; un seul secret pour 4 usages, sans label HKDF pour la preuve handshake et le nom de log. KDF à mémoire dure (Argon2id) et/ou mTLS pour fermer. | `src/handshake.c`, `src/cdsm_crypto.c` | 🟡 P2 |
+| **D-13** | **PARTIELLEMENT CORRIGÉ — A+E et LIMITE DE DÉBIT faits** (voir §2r et §2z) : PBKDF2-HMAC-SHA256(600 000) au `cdsm_init`, le token n'est plus le matériau de vérification sur les 4 canaux, proto v4 ; quota handshake 6 réponses / 10 s par IP source (§2z). **Reste ouvert** : aucun secret transitoire (pas de forward secrecy) ; un seul secret pour 4 usages, sans label HKDF pour la preuve handshake et le nom de log. KDF à mémoire dure (Argon2id) et/ou mTLS pour fermer. | `src/handshake.c`, `src/cdsm_crypto.c` | 🟡 P2 |
 
 ### Findings de la revue du 2026-11-27 (hors catalogue D-*)
 
@@ -1196,14 +1234,14 @@ des epochs.
 ### `make check` — tests unitaires (depuis le dossier de build)
 
 ```sh
-cd build && make check        # 9 PASS / 0 FAIL attendu
+cd build && make check        # 10 PASS / 0 FAIL attendu
 ```
 
-Le même jeu de 9 tests est rejoué sous ASan (`ci/asan.sh`, **9/0**) et sous
-TSan (`ci/tsan.sh`, **9/0 sans rapport**) — c'est l'oracle des courses
+Le même jeu de 10 tests est rejoué sous ASan (`ci/asan.sh`, **10/0**) et sous
+TSan (`ci/tsan.sh`, **10/0 sans rapport**) — c'est l'oracle des courses
 inter-threads ; voir §2x.
 
-Neuf programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
+Dix programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
 un benchmark non lancé par check :
 
 | Test | Ce qu'il couvre |
@@ -1217,6 +1255,7 @@ un benchmark non lancé par check :
 | `test_peers_scan` | un scan vide ne purge pas la table, un scan non vide purge les absents (R-6), copie `peer_min_ip` valable après free (R-14), tri numérique et préservation `fail_count`/backoff (R-24/R-26) |
 | `test_cleanup_global` | init/cleanup/init sans globale pendante (R-1), nom de segment sans token (R-12), second init refusé et retry après échec (R-18), `cleanup(NULL)` sûr et idempotent (R-20) |
 | `test_token_liveness` | ré-élection pendant l'attente du jeton (R-3) |
+| `test_handshake_ratelimit` | quota du handshake par IP source (D-13) : 5/2 s servies, 6e refusée sans réponse, compteur incrémenté, reprise après la fenêtre |
 
 `test_peers_race` ne devient un oracle fort que sous ASan :
 
@@ -1274,8 +1313,8 @@ A servi à reproduire le heap-UAF S3.1 sur `d8c4fef` (R-14) et à vérifier
 
 | Script | Oracle | Baseline |
 |---|---|---|
-| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **9 PASS / 0 FAIL** |
-| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **9/0, aucun rapport** |
+| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **10 PASS / 0 FAIL** |
+| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **10/0, aucun rapport** |
 | `ci/install_check.sh` | `make install DESTDIR=` staging + `pkg-config`, deux formes d'inclusion | **RC=0**, versions consommées |
 | `ci/netns.sh` | prerequis netns par distro (`ip`/`ping`/`unshare`/`nsenter`), préflight userns, puis harnais netns | **25/0** local ; **SKIP** explicite sur runner sans userns |
 
@@ -1303,6 +1342,7 @@ dans le lot courant.
 | D-13 (PBKDF2, `test_protocol`) | 12 PASS (KAT secret, normalisation, sel, entropie) | **3 FAIL** avec itérations 600000→1 (KAT secret + clé + IV) ; **2 FAIL** avec le sel sur CIDR non normalisé. Contre-épreuves **consignées au commit, non rejouées** |
 | D-5 (hors dépôt) | P2 démarre et travaille (`rc=0`) | **BLOCK** — `timeout 25 s`, sémaphore resté à 0. Contre-preuve **pas encore rejouée** |
 | `test_protocol` | 30 PASS | **FAIL** — « SIGPIPE a ete delivre au handler » |
+| `test_handshake_ratelimit` (D-13) | 4 PASS (quota respecté, reprise après fenêtre) | **FAIL** — « requete au-dela du quota servie (pas de limite) » (`hs_rl_allow` → `return 1`, rejoué) |
 
 S6 a demandé trois itérations avant de pouvoir échouer : `pad` de 1 Mio
 pseudo-aléatoire (zlib met ~15 ms à parcourir le segment), `pattern` placé **en
@@ -1349,9 +1389,13 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
 7. ~~**D-13 A+E**~~ — **faits** (voir §2r) : PBKDF2-HMAC-SHA256(600 000) au
    `cdsm_init`, le token ne vérifie plus rien directement, proto **v4**.
    ⚠️ Monter tous les nœuds du cluster en v4 d'un coup (v3 → rejet handshake).
-   **Reste de D-13** à arbitrer (limite de débit, secret transitoire,
-   séparation de domaine des 4 usages) : listé §2r, « ce que ça ne ferme
-   pas ». Le plus ouvert architecturalement — concevoir avant coder.
+   ~~**Limite de débit du handshake**~~ — **faite** (voir §2z) : quota
+   6 réponses / 10 s par IP source, refus compté et journalisé, oracle
+   `test_handshake_ratelimit`, sans changement de protocole.
+   **Reste de D-13** : secret transitoire (forward secrecy) et séparation de
+   domaine des 4 usages (labels HKDF pour preuve handshake et nom de log).
+   Les deux touchent le wire format → à concevoir **ensemble** pour un seul
+   bump v6 et une seule montée coordonnée.
 8. ~~**Restes de la review (relecture de septembre)**~~ — **traités** (voir §2s) :
    - **8a.** ~~`cdsm_shm_lock()` : retour ignoré aux 4 points d'appel
      (`refresh_shm.c` copie snapshot entrant, `refresh_dsm.c` CRC + copie
@@ -1417,11 +1461,11 @@ avec « source directory already configured ») :
 cd /home/brunets/BUILD/CDSM/libcdsm
 make clean-build 2>/dev/null      # repartir de zéro si build/ existe
 ./autoregenere.sh                 # autoreconf + configure + make dans build/
-cd build && make check            # 9 PASS / 0 FAIL attendu
+cd build && make check            # 10 PASS / 0 FAIL attendu
 cd tests/netns && ./run_tests.sh  # 25 PASS / 0 FAIL attendu
 cd /home/brunets/BUILD/CDSM/libcdsm
-./ci/asan.sh                      # ASan+UBSan, 9/0 attendu
-./ci/tsan.sh                      # TSan (clang), 9/0 sans rapport
+./ci/asan.sh                      # ASan+UBSan, 10/0 attendu
+./ci/tsan.sh                      # TSan (clang), 10/0 sans rapport
 ./ci/install_check.sh             # make install + pkg-config, RC=0 attendu
 ```
 

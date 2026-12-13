@@ -339,10 +339,13 @@ Variables d'environnement du scan reseau (implementees):
 | `CDSM_SCAN_WORKERS` | `64` | Taille du pool de threads de scan. Le scan utilise un nombre fixe de workers qui se partagent la plage d'adresses, au lieu d'un thread par IP. |
 | `CDSM_SCAN_MAX_HOSTS` | `1024` | Garde-fou: nombre maximum d'adresses scannees (~ /22). Au-dela, le scan est refuse avec un log d'erreur (evite l'explosion sur /16 ou /8). |
 | `CDSM_CONNECT_TIMEOUT_MS` | `800` | Timeout (ms) du `connect()` non bloquant utilise pour toutes les connexions sortantes : sonde de scan (handshake sur `port+1`), diffusion des snapshots et passage de la file `pending_init`. Empeche un hote injoignable de bloquer un worker ou la diffusion sur le timeout SYN du noyau. Les timeouts send/recv sont alignes (plancher 5 s pour ne pas tronquer un transfert legitime). |
+| `CDSM_HS_RATE_MAX` | `6` | Quota de reponses du handshake **par IP source** et par fenetre. Au-dela, la connexion est acceptee puis fermee sans reponse (D-13, limite de debit). `0` desactive la limite. |
+| `CDSM_HS_RATE_WINDOW` | `10` | Largeur (s) de la fenetre fixe du quota handshake. Un noeud legitime sonde chaque pair une fois par scan (10 s) : 6 / 10 s laisse six fois la marge nominale. |
 
 Notes:
 
 - Les valeurs invalides ou inferieures au minimum (1) retombent silencieusement sur la valeur par defaut.
+- `CDSM_HS_RATE_MAX=0` desactive explicitement la limite de debit du handshake.
 - Le nombre effectif de workers est plafonne au nombre d'adresses de la plage.
 
 Variables d'environnement (futures possibles, non encore implementees):
@@ -543,10 +546,14 @@ Avantages:
 
 Limitations / Securite:
 
-- Le serveur reste **sans état** : il répond à n'importe quel nonce, sans limite
-  de débit conçue. La boucle `accept` est séquentielle (timeout de lecture 2 s),
-  ce qui borne de fait la cadence des tentatives en ligne — défense accidentelle,
-  pas un mécanisme.
+- Le serveur reste **sans état** cryptographiquement : il répond à n'importe
+  quel nonce. L'oracle en ligne est borné par un **quota par IP source**
+  (`CDSM_HS_RATE_MAX` réponses par fenêtre de `CDSM_HS_RATE_WINDOW` secondes,
+  6 / 10 s par défaut) : au-delà, la connexion est acceptée puis fermée sans
+  lecture ni réponse, et le refus est compté (`handshakes_limites` au bilan de
+  cleanup). Ce n'est **pas** une défense contre un attaquant distribué : le
+  quota est par IP source, une attaque menée depuis N adresses dispose de N
+  quotas.
 - **Pas de secret transitoire** : clé et IV dérivent du secret statique avec nonce
   inline, sans ratchet. Pas de forward secrecy : un secret compromis rétroagit sur
   tout le trafic capturé.
