@@ -13,6 +13,8 @@
 #include <arpa/inet.h>
 #include "cdsm_common.h" /* macros IPS_* disponibles */
 #include "cdsm_proto.h"
+#include "cdsm_sessions.h"
+#include <openssl/crypto.h>
 
 extern void Log(unsigned short int mode,char *message);
 extern int establish_connection(connection_info_t* , const char* , int );
@@ -157,6 +159,10 @@ void* update_shm(void* arg) {
         /* R-21 : le fd accepté ne doit pas fuir dans un exec du démon. */
         int cfd_flags = fcntl(cfd, F_GETFD);
         if (cfd_flags >= 0) (void)fcntl(cfd, F_SETFD, cfd_flags | FD_CLOEXEC);
+        /* Proto v6 : la session est choisie par l'IP source du pair. */
+        char peer_ip[INET_ADDRSTRLEN];
+        if (!inet_ntop(AF_INET, &addr.sin_addr, peer_ip, sizeof(peer_ip)))
+            snprintf(peer_ip, sizeof(peer_ip), "(illisible)");
         /* R-2 : sans ce timeout, un client muet immobilise le thread unique
            de réception et gèle la synchronisation de tout le nœud. */
         struct timeval rtv;
@@ -223,85 +229,96 @@ void* update_shm(void* arg) {
                     Log(LOG_ERR,buff);
                 } else {
                     unsigned char *cipher_ptr = ptr;
-                    int accept = 0;
-                    unsigned long long local_epoch = 0;
-                    pthread_mutex_lock(&shm_info->lock);
-                    local_epoch = shm_info->shm_epoch;
-                    if (incoming_epoch > shm_info->shm_epoch) {
-                        shm_info->shm_epoch = incoming_epoch; accept = 1;
-                    } else if (incoming_epoch == shm_info->shm_epoch && !shm_info->shm_initialized) {
-                        // Cas initial: accepter même epoch si nous n'avons encore aucun contenu significatif
-                        accept = 1;
-                    } else if (incoming_epoch < shm_info->shm_epoch && !shm_info->shm_initialized) {
-                        // Epoch entrante plus faible mais nous ne sommes pas encore initialisés :
-                        // on accepte pour permettre la synchronisation initiale (évite le blocage
-                        // quand un pair a un epoch plus petit suite à un redémarrage avec epoch aléatoire).
-                        shm_info->shm_epoch = incoming_epoch; accept = 1;
-                    }
-                    pthread_mutex_unlock(&shm_info->lock);
-                    if (accept) {
-                        unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE];
-                        if (cdsm_derive_key(nonce, CDSM_NONCE_WIRE_SIZE, key) != 0 ||
-                            cdsm_derive_iv(nonce, CDSM_NONCE_WIRE_SIZE, iv) != 0) {
-                            snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Echec derivation cle (epoch=%llu)\n", (unsigned long long)incoming_epoch);
-                            Log(LOG_ERR,buff);
-                        } else {
-                        size_t plain_len = (size_t)orig_size32;
+                    /* Proto v6 : la clé est celle de la session partagée avec
+                       l'IP source. On essaie la courante puis la précédente
+                       (handshakes simultanés dans les deux sens). Aucun repli
+                       sur une clé dérivée du secret statique. */
+                    unsigned char sess_keys[2][32];
+                    int nkeys = cdsm_sessions_candidates(peer_ip, sess_keys);
+                    if (nkeys == 0) {
+                        __sync_fetch_and_add(&shm_info->stat_frames_no_session, 1);
+                        snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot rejete: aucune session avec %s (handshake pas encore fait ou expire)\n", peer_ip);
+                        Log(LOG_WARN,buff);
+                    } else {
                         unsigned char aad[CDSM_AAD_SIZE];
                         cdsm_build_aad(aad, (uint64_t)incoming_epoch, orig_size32);
-                        unsigned char *plain = cdsm_decrypt_uncompress(cipher_ptr, cipher_size32, &plain_len, key, iv, (size_t)orig_size32, aad, sizeof(aad));
-                        if (plain && plain_len == (size_t)orig_size32) {
-                            if (cdsm_shm_lock(shm_info) != 0) {
-                                /* Le verrou est la seule chose qui empeche
-                                   d'ecrire pendant que l'application ecrit :
-                                   sans lui ce snapshot deviendrait une image
-                                   dechiree partagee avec tout le cluster. On
-                                   n'applique donc PAS.
-                                   Residu assume : l'epoch a deja ete adoptee
-                                   au bloc « accept », ce noeud annonce donc
-                                   une epoch dont il n'a pas le contenu. On ne
-                                   la remet pas en arriere — un rollback
-                                   rouvrirait la porte aux snapshots plus
-                                   anciens. Le prochain snapshot (epoch
-                                   superieure) repartira de l'emetteur. */
-                                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot recu mais NON applique: verrou SHM indisponible (epoch=%llu)\n", (unsigned long long)incoming_epoch);
-                                Log(LOG_ERR,buff);
-                            } else {
-                            size_t copy_len = plain_len < shm_info->shm_size ? plain_len : shm_info->shm_size;
-                            memcpy(shm_info->shm_ptr, plain, copy_len);
-                            if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
-                            /* R-10 : mémoriser le CRC de l'état appliqué pour
-                               que update_dsm ne le re-diffuse pas comme une
-                               mutation locale. Calculé sous le verrou SHM,
-                               donc sur une image cohérente. */
-                            unsigned long applied_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
-                            cdsm_shm_unlock(shm_info);
-                            pthread_mutex_lock(&shm_info->lock);
-                            shm_info->remote_crc = applied_crc;
-                            shm_info->remote_crc_valid = 1;
-                            if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
-                            pthread_mutex_unlock(&shm_info->lock);
-                            __sync_fetch_and_add(&shm_info->stat_snapshots_recv, 1);
+                        unsigned char *plain = NULL;
+                        size_t plain_len = 0;
+                        for (int k = 0; k < nkeys && !plain; k++) {
+                            unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE];
+                            plain_len = (size_t)orig_size32;
+                            if (cdsm_derive_frame_key(sess_keys[k], nonce, CDSM_NONCE_WIRE_SIZE, key) == 0 &&
+                                cdsm_derive_frame_iv(sess_keys[k], nonce, CDSM_NONCE_WIRE_SIZE, iv) == 0) {
+                                plain = cdsm_decrypt_uncompress(cipher_ptr, cipher_size32, &plain_len,
+                                                                key, iv, (size_t)orig_size32, aad, sizeof(aad));
                             }
-                            /*if (accept_equal_epoch_uninit) {
-                                sprintf(buff,"[refresh_shm.c][recv] SHM initialisée (epoch identique=%llu accepté car local non initialisé, orig=%u, chiffré=%u, crc32=0x%08x)", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
-                                Log(LOG_INFO,buff);
-                            else
-                                sprintf(buff,"[refresh_shm.c][recv] SHM mise à jour (epoch=%llu, orig=%u, chiffré=%u, crc32=0x%08x)", (unsigned long long)incoming_epoch, orig_size32, cipher_size32, incoming_crc);
-                                Log(LOG_INFO,buff);
-			    }*/
-                        } else {
+                            OPENSSL_cleanse(key, sizeof(key));
+                            if (plain && plain_len != (size_t)orig_size32) { free(plain); plain = NULL; }
+                        }
+                        OPENSSL_cleanse(sess_keys, sizeof(sess_keys));
+
+                        if (!plain) {
                             __sync_fetch_and_add(&shm_info->stat_decrypt_fail, 1);
-                            snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Echec déchiffrement/décompression (epoch=%llu)", (unsigned long long)incoming_epoch);
-                            Log(LOG_ERR,buff);
+                            snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot rejete: dechiffrement impossible avec les sessions de %s (epoch=%llu)\n", peer_ip, (unsigned long long)incoming_epoch);
+                            Log(LOG_WARN,buff);
+                        } else {
+                            int accept = 0;
+                            unsigned long long local_epoch = 0;
+                            pthread_mutex_lock(&shm_info->lock);
+                            local_epoch = shm_info->shm_epoch;
+                            if (incoming_epoch > shm_info->shm_epoch) {
+                                shm_info->shm_epoch = incoming_epoch; accept = 1;
+                            } else if (incoming_epoch == shm_info->shm_epoch && !shm_info->shm_initialized) {
+                                // Cas initial: accepter même epoch si nous n'avons encore aucun contenu significatif
+                                accept = 1;
+                            } else if (incoming_epoch < shm_info->shm_epoch && !shm_info->shm_initialized) {
+                                // Epoch entrante plus faible mais nous ne sommes pas encore initialisés :
+                                // on accepte pour permettre la synchronisation initiale (évite le blocage
+                                // quand un pair a un epoch plus petit suite à un redémarrage avec epoch aléatoire).
+                                shm_info->shm_epoch = incoming_epoch; accept = 1;
+                            }
+                            pthread_mutex_unlock(&shm_info->lock);
+                            if (accept) {
+                                if (cdsm_shm_lock(shm_info) != 0) {
+                                    /* Le verrou est la seule chose qui empeche
+                                       d'écrire pendant que l'application écrit :
+                                       sans lui ce snapshot deviendrait une image
+                                       dechiree partagee avec tout le cluster. On
+                                       n'applique donc PAS.
+                                       Residu assume : l'epoch a deja ete adoptee
+                                       au bloc « accept », ce noeud annonce donc
+                                       une epoch dont il n'a pas le contenu. On ne
+                                       la remet pas en arriere — un rollback
+                                       rouvrirait la porte aux snapshots plus
+                                       anciens. Le prochain snapshot (epoch
+                                       superieure) repartira de l'emetteur. */
+                                    snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot recu mais NON applique: verrou SHM indisponible (epoch=%llu)\n", (unsigned long long)incoming_epoch);
+                                    Log(LOG_ERR,buff);
+                                } else {
+                                    size_t copy_len = plain_len < shm_info->shm_size ? plain_len : shm_info->shm_size;
+                                    memcpy(shm_info->shm_ptr, plain, copy_len);
+                                    if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
+                                    /* R-10 : mémoriser le CRC de l'état appliqué pour
+                                       que update_dsm ne le re-diffuse pas comme une
+                                       mutation locale. Calculé sous le verrou SHM,
+                                       donc sur une image cohérente. */
+                                    unsigned long applied_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
+                                    cdsm_shm_unlock(shm_info);
+                                    pthread_mutex_lock(&shm_info->lock);
+                                    shm_info->remote_crc = applied_crc;
+                                    shm_info->remote_crc_valid = 1;
+                                    if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
+                                    pthread_mutex_unlock(&shm_info->lock);
+                                    __sync_fetch_and_add(&shm_info->stat_snapshots_recv, 1);
+                                }
+                            } else {
+                                /* R-5 : un snapshot obsolète est normal (doublon, écho),
+                                   mais il doit être traçable au niveau INFO. */
+                                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot ignore: epoch %llu <= locale %llu (deja initialise)\n", (unsigned long long)incoming_epoch, local_epoch);
+                                Log(LOG_INFO,buff);
+                            }
+                            free(plain);
                         }
-                        if (plain) free(plain);
-                        }
-                    } else {
-                        /* R-5 : un snapshot obsolète est normal (doublon, écho),
-                           mais il doit être traçable au niveau INFO. */
-                        snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot ignore: epoch %llu <= locale %llu (deja initialise)\n", (unsigned long long)incoming_epoch, local_epoch);
-                        Log(LOG_INFO,buff);
                     }
                 }
             }

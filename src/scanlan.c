@@ -15,10 +15,12 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <openssl/sha.h>
+#include <openssl/crypto.h>
 #include <time.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
 #include "cdsm_crypto.h"
+#include "cdsm_sessions.h"
 
 /* ================================================================
  * Paramètres de scan réseau — valeurs par défaut surchargeables
@@ -279,14 +281,22 @@ static int probe_ip(const char *ip, int port, int timeout_ms,
     setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, (const char*)&tv, sizeof tv);
     setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, (const char*)&tv, sizeof tv);
 
-    /* Envoi : [version protocole][nonce 16][iid locale 16] */
+    /* Envoi : handshake v6 ECDHE-PSK (format dans cdsm_proto.h). */
     unsigned char req[CDSM_HS_CLIENT_SEND_SIZE];
     uint32_t ver  = htonl((uint32_t)CDSM_PROTO_VERSION);
-    unsigned char nonce[16];
+    unsigned char eph_priv[32], eph_pub[32], nonce[16], tag_c[32], tag_calc[32];
+    if (cdsm_x25519_keypair(eph_priv, eph_pub) != 0 ||
+        cdsm_generate_nonce(nonce) != 0 ||
+        cdsm_hs_client_tag(eph_pub, nonce, cdsm_local_iid, tag_c) != 0) {
+        OPENSSL_cleanse(eph_priv, sizeof(eph_priv));
+        close(sock);
+        return 0;
+    }
     memcpy(req, &ver, sizeof(ver));
-    if (cdsm_generate_nonce(nonce) != 0) { close(sock); return 0; }
-    memcpy(req + 4, nonce, sizeof(nonce));
-    memcpy(req + 4 + sizeof(nonce), cdsm_local_iid, CDSM_IID_SIZE);
+    memcpy(req + 4, eph_pub, sizeof(eph_pub));
+    memcpy(req + 4 + sizeof(eph_pub), nonce, sizeof(nonce));
+    memcpy(req + 4 + sizeof(eph_pub) + sizeof(nonce), cdsm_local_iid, CDSM_IID_SIZE);
+    memcpy(req + 4 + sizeof(eph_pub) + sizeof(nonce) + CDSM_IID_SIZE, tag_c, sizeof(tag_c));
 
     size_t sent = 0;
     while (sent < sizeof(req)) {
@@ -294,26 +304,56 @@ static int probe_ip(const char *ip, int port, int timeout_ms,
            écriture (elle est morte, ou son listener a été arrêté). write() brut
            tuerait le thread de scan — et donc le nœud — par SIGPIPE. */
         ssize_t w = send(sock, req + sent, sizeof(req) - sent, MSG_NOSIGNAL);
-        if (w <= 0) { close(sock); return 0; }
+        if (w <= 0) {
+            OPENSSL_cleanse(eph_priv, sizeof(eph_priv));
+            close(sock);
+            return 0;
+        }
         sent += (size_t)w;
     }
 
-    /* Réception : [hash 32][iid distante 16] */
+    /* Réception : [eph_s 32][iid_s 16][tag_s 32] */
     unsigned char rsp[CDSM_HS_SERVER_SEND_SIZE];
     unsigned char *pr = rsp; size_t need = sizeof(rsp);
     while (need > 0) {
         ssize_t rr = read(sock, pr, need);
-        if (rr <= 0) { close(sock); return 0; }
+        if (rr <= 0) {
+            OPENSSL_cleanse(eph_priv, sizeof(eph_priv));
+            close(sock);
+            return 0;
+        }
         pr += rr; need -= (size_t)rr;
     }
     close(sock);
 
-    unsigned char lhash[32];
-    /* D-13 : preuve sur le secret etire (voir handshake.c). */
-    if (cdsm_hash_nonce_secret(nonce, sizeof(nonce), cdsm_secret, CDSM_SECRET_SIZE, lhash) != 0) return 0;
-    if (memcmp(lhash, rsp, 32) != 0) return 0;
+    const unsigned char *eph_s = rsp;
+    const unsigned char *iid_s = rsp + 32;
+    const unsigned char *tag_s = rsp + 32 + CDSM_IID_SIZE;
 
-    if (out_iid) memcpy(out_iid, rsp + 32, CDSM_IID_SIZE);
+    /* Authentification du serveur : tag sur tout le transcript. */
+    if (cdsm_hs_server_tag(eph_pub, nonce, cdsm_local_iid, tag_c,
+                           eph_s, iid_s, tag_calc) != 0 ||
+        CRYPTO_memcmp(tag_s, tag_calc, sizeof(tag_calc)) != 0) {
+        OPENSSL_cleanse(eph_priv, sizeof(eph_priv));
+        return 0;
+    }
+
+    /* Clé de session éphémère (forward secrecy). */
+    unsigned char ss[32], session[32];
+    if (cdsm_x25519_shared(eph_priv, eph_s, ss) != 0 ||
+        cdsm_derive_session(ss, sizeof(ss), nonce, CDSM_NONCE_WIRE_SIZE,
+                            cdsm_local_iid, iid_s, session) != 0) {
+        OPENSSL_cleanse(eph_priv, sizeof(eph_priv));
+        OPENSSL_cleanse(ss, sizeof(ss));
+        return 0;
+    }
+    cdsm_sessions_store(ip, iid_s, session);
+
+    OPENSSL_cleanse(eph_priv, sizeof(eph_priv));
+    OPENSSL_cleanse(ss, sizeof(ss));
+    OPENSSL_cleanse(session, sizeof(session));
+
+    if (out_iid) memcpy(out_iid, iid_s, CDSM_IID_SIZE);
     return 1;
 }
 

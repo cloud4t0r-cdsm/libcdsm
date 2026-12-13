@@ -94,6 +94,14 @@ typedef struct {
     /* D-13 (limite de debit) : connexions au handshake refusees par la
        limite par IP source. Incremente par le listener, lu au cleanup. */
     unsigned long stat_handshake_throttled;
+    /* Proto v6 : handshakes rejetes parce que le client ne prouve pas la PSK
+       (tag_c invalide). Un non-membre n'obtient aucune reponse. */
+    unsigned long stat_handshake_tag_rejects;
+    /* Proto v6 : snapshots recus d'un pair sans session valide (ou chiffres
+       avec une clé inconnue). Rejeter est normal au démarrage ou après un
+       redémarrage ; un compteur qui grimpe en régime stable signale un
+       désaccord de clés. */
+    unsigned long stat_frames_no_session;
 } cdsm_shm_info_t;
 
 /* ================================================================

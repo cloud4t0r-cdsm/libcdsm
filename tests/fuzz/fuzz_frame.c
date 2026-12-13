@@ -78,8 +78,10 @@ static void fuzz_payload(const uint8_t *data, size_t size) {
     if (orig == 0 || orig > FUZZ_MAX_PLAIN) return;
 
     unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE], aad[CDSM_AAD_SIZE];
-    if (cdsm_derive_key(nonce, CDSM_NONCE_WIRE_SIZE, key) != 0) return;
-    if (cdsm_derive_iv(nonce, CDSM_NONCE_WIRE_SIZE, iv) != 0) return;
+    unsigned char session[32];
+    for (int i = 0; i < 32; i++) session[i] = (unsigned char)(0x5A ^ i);
+    if (cdsm_derive_frame_key(session, nonce, CDSM_NONCE_WIRE_SIZE, key) != 0) return;
+    if (cdsm_derive_frame_iv(session, nonce, CDSM_NONCE_WIRE_SIZE, iv) != 0) return;
     cdsm_build_aad(aad, epoch, orig);
 
     size_t plain_len = orig;

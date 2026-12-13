@@ -22,14 +22,6 @@ int cdsm_generate_nonce(unsigned char nonce[CDSM_NONCE_WIRE_SIZE]);
    Retourne 0 si OK, -1 sinon. */
 int cdsm_generate_random_u64(uint64_t *out);
 
-/* Dérive la clé AES-256 (32 octets) : HKDF-SHA256, sel=nonce, IKM=secret
-   étiré (cdsm_secret), label "cdsm-key-v3" (D-12/D-13). */
-int cdsm_derive_key(const unsigned char *nonce, size_t nonce_len, unsigned char key[32]);
-
-/* Dérive l'IV GCM (12 octets) : HKDF-SHA256, sel=nonce, IKM=secret étiré,
-   label "cdsm-iv-v3" — indépendant de la clé (D-12). */
-int cdsm_derive_iv(const unsigned char *nonce, size_t nonce_len, unsigned char iv[CDSM_AES_GCM_IV_SIZE]);
-
 /* ================================================================
  * D-13 : étirement du token en secret de cluster.
  *
@@ -73,5 +65,60 @@ int cdsm_secret_fingerprint(char out[65]);
    Retourne 0 si OK, -1 sinon. */
 int cdsm_hmac_tag(const unsigned char *msg, size_t msg_len,
                   const unsigned char *key, size_t key_len, unsigned char out_tag[CDSM_TOKEN_TAG_SIZE]);
+
+/* ================================================================
+ * Proto v6 (D-13) — arbre de clés et forward secrecy
+ * ================================================================
+ * Le secret étiré n'est plus utilisé directement : trois sous-clés
+ * indépendantes en sont dérivées une fois au cdsm_init, une par usage.
+ * Chaque clé porte sa propre séparation de domaine (HKDF, labels fixes) :
+ * une preuve de handshake ne peut plus servir de nom de fichier, etc.
+ * ================================================================ */
+typedef struct {
+    unsigned char hs[32];    /* preuve de session handshake (tags ECDHE-PSK) */
+    unsigned char token[32]; /* HMAC du canal jeton (port+2)                 */
+    unsigned char name[32];  /* noms de logs et de segment SHM               */
+} cdsm_keys_t;
+
+/* Remplit les trois sous-clés depuis le secret étiré. Retourne 0 si OK. */
+int cdsm_derive_subkeys(const unsigned char *secret, size_t secret_len, cdsm_keys_t *out);
+
+/* Nom hexadécimal (64 caractères + NUL) = HMAC-SHA256(cdsm_keys.name, label),
+   label = "log" ou "shm". Stable entre redémarrages (même cluster). */
+int cdsm_name_fingerprint(const char *label, char out[65]);
+
+/* --- X25519 (OpenSSL >= 1.1.1) ---------------------------------- */
+/* Génère une paire éphémère. priv/pub : 32 octets. */
+int cdsm_x25519_keypair(unsigned char priv[32], unsigned char pub[32]);
+/* Calcule le secret partagé ; refuse le point tout-à-zéro (ordre faible). */
+int cdsm_x25519_shared(const unsigned char priv[32], const unsigned char peer_pub[32],
+                       unsigned char out[32]);
+
+/* Clé de session v6 : HKDF-SHA256(salt=nonce_c, IKM=ss,
+ * info="cdsm-session-v6" ‖ iid_c ‖ iid_s). */
+int cdsm_derive_session(const unsigned char *ss, size_t ss_len,
+                        const unsigned char *salt, size_t salt_len,
+                        const unsigned char *iid_c, const unsigned char *iid_s,
+                        unsigned char out[32]);
+
+/* Tags du handshake v6 (HMAC-SHA256 sous cdsm_keys.hs).
+ * Le tag client couvre la version et sa propre requête ; le tag serveur
+ * couvre tout le transcript, y compris le tag client. */
+int cdsm_hs_client_tag(const unsigned char eph_c[32], const unsigned char nonce_c[16],
+                       const unsigned char iid_c[16], unsigned char out[32]);
+int cdsm_hs_server_tag(const unsigned char eph_c[32], const unsigned char nonce_c[16],
+                       const unsigned char iid_c[16], const unsigned char tag_c[32],
+                       const unsigned char eph_s[32], const unsigned char iid_s[16],
+                       unsigned char out[32]);
+
+/* Clé/IV de trame dérivés de la clé de session (proto v6) : HKDF-SHA256
+   salt=nonce, IKM=session, labels "cdsm-frame-key-v6" / "cdsm-frame-iv-v6".
+   L'IV reste indépendant de la clé (propriété D-12 conservée). */
+int cdsm_derive_frame_key(const unsigned char session[32],
+                          const unsigned char *nonce, size_t nonce_len,
+                          unsigned char key[32]);
+int cdsm_derive_frame_iv(const unsigned char session[32],
+                         const unsigned char *nonce, size_t nonce_len,
+                         unsigned char iv[CDSM_AES_GCM_IV_SIZE]);
 
 #endif /* CDSM_CRYPTO_H */

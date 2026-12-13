@@ -213,7 +213,7 @@ Trois exécutables de démonstration sont fournis dans `src/` et compilés avec 
 
 > Contrainte de co-location : sur une même machine, un cluster est identifié par le couple **(token, port de base)** — c'est ce que nomme le segment SHM (`/cdsm_shm_<empreinte-du-secret>_<port>`, R-12 : le token n'apparaît plus dans `/dev/shm`) ; le port détermine `port`, `port+1` (handshake) et `port+2` (jeton). Deux processus cdsm peuvent donc tourner sur la **même machine** s'ils visent des **clusters distincts** : token différent **et** port de base différent (espacé d'au moins 3). Avec le même token (SHM partagée) ou des ports qui se chevauchent → collision.
 >
-> À ne pas confondre avec l'identité **réseau** du cluster : depuis le protocole v4 (secret étiré ; v5 ajoute l'AAD du header), le secret de cluster dérive du triplet **(token, réseau, port)**. Deux nœuds doivent avoir les trois valeurs alignées pour se reconnaître ; les fichiers de log sont nommés d'après un hash du secret, jamais d'après le token.
+> À ne pas confondre avec l'identité **réseau** du cluster : depuis le protocole v4 (secret étiré ; v5 ajoute l'AAD du header ; v6 l'arbre de clés et les sessions éphémères), le secret de cluster dérive du triplet **(token, réseau, port)**. Deux nœuds doivent avoir les trois valeurs alignées pour se reconnaître ; les fichiers de log sont nommés d'après un hash du secret, jamais d'après le token.
 >
 > Deux limites à connaître :
 > - Un **même processus ne pilote qu'un seul cluster** : la lib utilise des variables globales (`token`, `port`, `cdsm_peers`, `cdsm_current_instance`…), donc un seul `cdsm_init` actif par processus.
@@ -320,15 +320,20 @@ moins de 24 avec moins de 3 classes de caractères), `cdsm_init` journalise un
 `LOG_WARN` — l'étirement ralentit le brute-force, il ne rend pas un token faible
 sûr.
 
-Chiffrement des données (AES-256-GCM):
+Chiffrement des données (AES-256-GCM, protocole v6):
 
 - A chaque transfert, un nonce aleatoire de 16 octets est genere (RAND_bytes)
-- Les materiaux cle et IV sont derives du nonce recu par **HKDF-SHA256** (RFC 5869),
-  sel = nonce, IKM = `secret`, un label distinct par sortie :
-  - `cle AES-256 (32 o) = HKDF(secret, nonce, "cdsm-key-v3")`
-  - `IV GCM (12 o)      = HKDF(secret, nonce, "cdsm-iv-v3")`
-- Les deux materiaux sont ainsi **independants** (l'ancien schema faisait
-  `IV = cle[0..11]`, ce qui est une faute de conception — corrigé en protocole v3)
+- Les materiaux cle et IV sont derives du nonce par **HKDF-SHA256** (RFC 5869),
+  sel = nonce, IKM = **la cle de session du destinataire** (X25519 ephemere,
+  voir [Handshake de decouverte](#handshake-de-decouverte-et-filtrage-token)),
+  un label distinct par sortie :
+  - `cle AES-256 (32 o) = HKDF(session, nonce, "cdsm-frame-key-v6")`
+  - `IV GCM (12 o)      = HKDF(session, nonce, "cdsm-frame-iv-v6")`
+- La compression zlib est faite **une seule fois** par diffusion ; le
+  chiffrement est refait **par destinataire**, avec sa cle de session. Un
+  snapshot ne peut donc pas etre rejoue vers un autre pair.
+- Les deux materiaux sont **independants** (l'ancien schema faisait
+  `IV = cle[0..11]`, faute corrigee en protocole v3)
 - Le nonce est transmis dans le header du bloc (`epoch(8) | orig_size(4) | cipher_size(4) | nonce(16) | cipher+tag`)
 - L'authenticite est assuree par le tag GCM (16 octets, inclus dans cipher_size) ; depuis le protocole v5, `epoch` et `orig_size` sont aussi authentifiés en AAD.
 
@@ -341,6 +346,8 @@ Variables d'environnement du scan reseau (implementees):
 | `CDSM_CONNECT_TIMEOUT_MS` | `800` | Timeout (ms) du `connect()` non bloquant utilise pour toutes les connexions sortantes : sonde de scan (handshake sur `port+1`), diffusion des snapshots et passage de la file `pending_init`. Empeche un hote injoignable de bloquer un worker ou la diffusion sur le timeout SYN du noyau. Les timeouts send/recv sont alignes (plancher 5 s pour ne pas tronquer un transfert legitime). |
 | `CDSM_HS_RATE_MAX` | `6` | Quota de reponses du handshake **par IP source** et par fenetre. Au-dela, la connexion est acceptee puis fermee sans reponse (D-13, limite de debit). `0` desactive la limite. |
 | `CDSM_HS_RATE_WINDOW` | `10` | Largeur (s) de la fenetre fixe du quota handshake. Un noeud legitime sonde chaque pair une fois par scan (10 s) : 6 / 10 s laisse six fois la marge nominale. |
+| `CDSM_SESSION_TTL_MS` | `30000` | Duree de vie (ms) d'une cle de session avant renouvellement par le scan suivant. |
+| `CDSM_SESSION_GRACE_MS` | `10000` | Duree (ms) pendant laquelle l'ancienne cle reste acceptee en reception, pour absorber deux handshakes simultanes dans les deux sens. |
 
 Notes:
 
@@ -524,16 +531,29 @@ Principe (port découverte sécurisé = `port+1`):
    contrainte que le listener de snapshots. Voir [Auto-enregistrement sur
    alias](#auto-enregistrement-sur-alias-locaux).
 2. Le nœud scanne en se connectant sur `(port+1)` (au lieu de l'ancien simple connect sur `port`).
-3. Le client envoie `[u32 version protocole][nonce 16 o][iid client 16 o]` (36 o).
+3. Le client envoie, en protocole v6 :
+   `[u32 version=6][eph_c 32][nonce_c 16][iid_c 16][tag_c 32]` (100 o), où
+   `eph_c` est une clé publique X25519 éphémère et
+   `tag_c = HMAC-SHA256(K_hs, "cdsm-hs-c6" ‖ LE32(version) ‖ eph_c ‖ nonce_c ‖ iid_c)`.
    La version est vérifiée d'abord : un nœud de protocole différent est rejeté
    ici, explicitement, et non pas silencieusement côté déchiffrement.
-4. Le serveur lit ce nonce et répond avec `H = SHA256( nonce ‖ secret )` (32 o
-   bruts) suivi de son `iid` (16 o), soit 48 o. `secret` = le secret de cluster
-   étiré (voir [Configuration](#configuration)), **pas le token**.
-5. Le client recalcule localement le même hash et compare.
-6. Si égalité → l'IP est retenue; sinon l'IP est ignorée (pas ajoutée à `cdsm_peers`).
-   L'`iid` du pair est retenue en plus : c'est elle qui rend visible un
-   redémarrage survenant entre deux scans (le pair garde son IP, change d'`iid`).
+4. Le serveur **vérifie `tag_c` avant toute réponse**. S'il est valide, il
+   répond `[eph_s 32][iid_s 16][tag_s 32]` (80 o), avec
+   `tag_s = HMAC-SHA256(K_hs, transcript complet)`. Un client sans PSK
+   n'obtient rien : plus d'oracle pour un non-membre.
+5. Les deux côtés calculent `ss = X25519(eph_priv, eph_pair)` puis la clé de
+   session : `HKDF-SHA256(salt=nonce_c, IKM=ss, info="cdsm-session-v6" ‖ iid_c ‖ iid_s)`.
+   Les clés éphémères et le secret partagé sont effacés immédiatement.
+6. Le client vérifie `tag_s` en temps constant. Si tout est valide, l'IP est
+   retenue et la session est stockée (courante + précédente, TTL 30 s) ; sinon
+   l'IP est ignorée. L'`iid` du pair est retenue en plus : c'est elle qui rend
+   visible un redémarrage survenant entre deux scans (le pair garde son IP,
+   change d'`iid`).
+
+Chaque pair de nœuds dispose ainsi d'une clé de session éphémère qui chiffre
+**ses** snapshots : la diffusion compresse une fois et chiffre une fois par
+destinataire (`refresh_dsm.c`, flush `pending_init`). Un snapshot reçu d'une IP
+sans session valide est rejeté (compteur `trames_sans_session`).
 
 Avantages:
 
@@ -546,34 +566,33 @@ Avantages:
 
 Limitations / Securite:
 
-- Le serveur reste **sans état** cryptographiquement : il répond à n'importe
-  quel nonce. L'oracle en ligne est borné par un **quota par IP source**
-  (`CDSM_HS_RATE_MAX` réponses par fenêtre de `CDSM_HS_RATE_WINDOW` secondes,
-  6 / 10 s par défaut) : au-delà, la connexion est acceptée puis fermée sans
-  lecture ni réponse, et le refus est compté (`handshakes_limites` au bilan de
-  cleanup). Ce n'est **pas** une défense contre un attaquant distribué : le
-  quota est par IP source, une attaque menée depuis N adresses dispose de N
-  quotas.
-- **Pas de secret transitoire** : clé et IV dérivent du secret statique avec nonce
-  inline, sans ratchet. Pas de forward secrecy : un secret compromis rétroagit sur
-  tout le trafic capturé.
-- Un **seul secret sert à quatre usages** (preuve handshake, clé/IV, HMAC jeton,
-  nom de log). La séparation de domaine repose sur un label HKDF pour clé/IV ;
-  la preuve handshake et le nom de log partagent la même primitive
-  `SHA256(nonce ‖ secret)`, distingués seulement par la taille du nonce.
+- Le serveur **vérifie le tag client avant de répondre** : un client qui ne
+  connaît pas la PSK n'obtient aucune réponse. Il n'y a donc plus d'oracle
+  handshake pour un non-membre ; le quota par IP source
+  (`CDSM_HS_RATE_MAX` / `CDSM_HS_RATE_WINDOW`, 6 / 10 s par défaut) reste une
+  protection anti-flood, pas une barrière cryptographique.
+- **Forward secrecy** : la clé de session vient d'un X25519 éphémère, détruit
+  après dérivation. La compromission ultérieure du token ne déchiffre pas les
+  snapshots déjà capturés. Limite : un porteur du token pendant la session peut
+  toujours s'authentifier pour le trafic **futur** ; il n'y a ni identité par
+  nœud ni révocation individuelle.
+- **Séparation de domaine** : le secret étiré ne sert plus directement. Trois
+  sous-clés HKDF (`K_hs`, `K_token`, `K_name`) portent les usages preuve
+  handshake, HMAC jeton et noms de logs/segment.
 - Le sel du KDF est **public** (réseau + port observables) : il sépare les
   clusters, il n'ajoute aucun secret.
 - Pas de protection anti-rejeu active (un attaquant pourrait rejouer le hash si le
   même nonce était répété; probabilités faibles car nonce aléatoire 128 bits).
 - Pas de canal chiffré (TLS) — un MITM peut forcer des nonces contrôlés pour
-  collecter des équations.
+  collecter des équations ; il ne peut pas produire de tag valide sans la PSK.
 
 Recommandations:
 
 - Token **aléatoire** (`openssl rand -hex 32`). L'étirement ralentit le
   brute-force, il ne répare pas un token faible.
-- Evolution future : KDF à mémoire dure (Argon2id) et/ou TLS mutuel pour fermer
-  réellement le chapitre, plus un ratchet de clé pour la forward secrecy.
+- Evolution future : KDF à mémoire dure (Argon2id) et/ou TLS mutuel (identité
+  par nœud, révocation). La forward secrecy des snapshots est en place depuis
+  v6 ; l'authentification reste une PSK partagée.
   (L'ancienne idée « remplacer SHA256 par HMAC(nonce, K) » **n'aurait rien
   apporté** : un HMAC reste une primitive rapide, donc bruteforcable à vitesse
   maximale. C'est l'étirement lent du token qui ferme l'oracle, pas le choix du
@@ -581,10 +600,12 @@ Recommandations:
 
 Compatibilite:
 
-- `CDSM_PROTO_VERSION` vaut **5**. Deux nœuds de versions différentes se rejettent
+- `CDSM_PROTO_VERSION` vaut **6**. Deux nœuds de versions différentes se rejettent
   au handshake avec un log explicite : **la montée est à coordonner sur tout le
   cluster** (v1 → v2 : iid au handshake ; v2 → v3 : HKDF clé/IV ; v3 → v4 : secret
-  étiré ; v4 → v5 : header crypto authentifié en AAD GCM).
+  étiré ; v4 → v5 : header crypto authentifié en AAD GCM ; v5 → v6 : arbre de
+  clés, handshake ECDHE-PSK X25519, snapshots par session). OpenSSL **≥ 1.1.1**
+  est requis (X25519).
 - Versions anterieures (sans listener handshake) ne seront plus decouvertes.
 - Le scan continue d'utiliser le port cluster original pour le trafic SHM; seul le filtrage passe par `(port+1)`.
 
@@ -686,10 +707,10 @@ passés à GCM en **AAD** (`cdsm_build_aad`, 12 octets LE). Les modifier invalid
 le tag ; `cipher_size` est déjà couvert par la longueur du texte chiffré et le
 contrôle structurel à la réception.
 
-Derivation par transfert (HKDF-SHA256, RFC 5869; IKM = secret de cluster):
-   cle AES-256(32B) = HKDF(sel=nonce, IKM=secret, label="cdsm-key-v3")
-   IV GCM(12B)      = HKDF(sel=nonce, IKM=secret, label="cdsm-iv-v3")
-   (cle et IV independants ; l'ancien schema faisait IV = cle[0..11])
+Derivation par transfert (HKDF-SHA256, RFC 5869; IKM = session du destinataire):
+   cle AES-256(32B) = HKDF(sel=nonce, IKM=session, label="cdsm-frame-key-v6")
+   IV GCM(12B)      = HKDF(sel=nonce, IKM=session, label="cdsm-frame-iv-v6")
+   (cle et IV independants ; un chiffrement par destinataire, compression unique)
 
 Pipeline emission:
    SHM -> copie -> compress(zlib) -> nonce=RAND(16) -> derive(key,iv)
@@ -905,9 +926,9 @@ Application écrit -> update_dsm détecte ->           Socket listener accepte c
     |--> Buffer clair (plain)                          |-- orig_size (4 LE)
            compress(zlib) -> cbuf                        |-- cipher_size (4 LE)
            nonce = RAND(16)                               |-- nonce (16 octets)
-           cle = HKDF(secret,nonce,"cdsm-key-v3")         |-- payload EGT (body+tag 16B)
-           iv  = HKDF(secret,nonce,"cdsm-iv-v3")          Vérifier taille attendue
-           encrypt (AES-256-GCM) -> EGT                   Décision epoch
+           cle = HKDF(session,nonce,"cdsm-frame-key-v6")   |-- payload EGT (body+tag 16B)
+           iv  = HKDF(session,nonce,"cdsm-frame-iv-v6")    Vérifier taille attendue
+           encrypt (AES-256-GCM) -> EGT                    Session par IP source
            Construire frame:                              Si ACCEPT: derive(key,iv) depuis le nonce
               [epoch|orig|cipher|nonce|EGT]                    decrypt GCM (vérifie le tag)
            send(frame)                                                 decompress -> plain
@@ -951,8 +972,8 @@ Termes clés utilisés dans la bibliothèque.
 - tag GCM: Suffixe de 16 octets au bloc chiffré, authentifie le contenu (intégrité+auth) lors du déchiffrement.
 - CRC32: Contrôle de redondance cyclique utilisé en local pour détecter une mutation de la SHM, et sur chaque trame de transport (`cdsm_recv_block`, rejet `EBADMSG`). Intégrité contre la corruption, pas authentification.
 - Compression: Étape zlib appliquée avant chiffrement pour réduire la taille (et améliorer diffusion).
-- Chiffrement: AES-256-GCM, clé (32 o) et IV (12 o) dérivés du nonce de transfert par HKDF-SHA256 à deux labels depuis le secret de cluster — matériaux indépendants. Nonce 16 octets aléatoire transmis dans le header. L'AAD authentifie `epoch` et `orig_size` (v5).
-- Secret de cluster: 32 octets dérivés du token par `PBKDF2-HMAC-SHA256(token, sel = CIDR normalisé + port, 600 000)`, calculés une fois au `cdsm_init`. C'est lui, et jamais le token, qui prouve l'appartenance au cluster et alimente les dérivations.
+- Chiffrement: AES-256-GCM, clé (32 o) et IV (12 o) dérivés du nonce de transfert par HKDF-SHA256 à deux labels depuis la **clé de session du destinataire** — matériaux indépendants. Nonce 16 octets aléatoire transmis dans le header. L'AAD authentifie `epoch` et `orig_size` (v5).
+- Secret de cluster: 32 octets dérivés du token par `PBKDF2-HMAC-SHA256(token, sel = CIDR normalisé + port, 600 000)`, calculés une fois au `cdsm_init`. Depuis v6 il n'est plus utilisé directement : trois sous-clés HKDF en sont dérivées (`K_hs` handshake, `K_token` jeton, `K_name` noms).
 - iid (identité d'instance): 16 octets aléatoires tirés à chaque `cdsm_init` et échangés au handshake. Permet de détecter le redémarrage d'un pair qui a conservé son IP.
 - Late joiner: Nœud qui arrive après que des mutations ont déjà eu lieu.
 - Snapshot vide: Paquet d'initialisation dont le payload décompressé est entièrement nul (cas avant première mutation).
@@ -1095,14 +1116,14 @@ Composants actuels:
   32 octets, calcule une fois au `cdsm_init`. **Le token brut n'est le matériau de
   vérification d'aucun canal.**
 - Chiffrement: AES-256-GCM. Cle et IV derives du nonce de transfert par
-  **HKDF-SHA256 à deux labels** (IKM = secret) — matériaux indépendants.
-  Nonce 16 octets aleatoire par transfert, transmis inline.
-- Compression: zlib avant chiffrement
+  **HKDF-SHA256 à deux labels** (IKM = cle de session du destinataire) —
+  matériaux indépendants. Nonce 16 octets aleatoire par transfert, inline.
+  Compression zlib une fois, chiffrement par destinataire.
 - Integrite + authenticite: tag GCM (16 octets) + AAD `epoch|orig_size` du
-  header (v5) + verification du jeton via `HMAC-SHA256(secret, nonce)`
+  header (v5) + verification du jeton via `HMAC-SHA256(K_token, nonce)`
   tronque a 16 octets
-- Filtrage cluster: handshake `SHA256(nonce ‖ secret)` sur `port+1`, version de
-  protocole verifiee en premier (rejet explicite si incompatible)
+- Filtrage cluster: handshake v6 ECDHE-PSK sur `port+1` (X25519 ephemere,
+  tags HMAC sur le transcript, verification du tag client avant reponse)
 - Isolation logique: noms SHM derives d'une empreinte du **secret** et du port
   (`/cdsm_shm_<empreinte>_<port>`) ; noms de fichiers de log derives du meme
   type d'empreinte (le token n'apparaît ni dans `/dev/shm` ni dans les logs)
@@ -1121,10 +1142,13 @@ Forces:
 
 Limites:
 
-- Pas de secret transitoire : pas de forward secrecy (secret statique, sans ratchet)
-- Handshake sans état ni limite de débit conçue ; non protege contre MITM actif
-- Un seul secret pour quatre usages ; séparation de domaine faible entre la preuve
-  handshake et le nom de log
+- Authentification = PSK partagee : pas d'identite par nœud, pas de revocation
+  individuelle ; un porteur du token peut s'authentifier (trafic futur)
+- Forward secrecy des snapshots en place (X25519 ephemere) ; pas de ratchet
+  entre sessions successives
+- Le handshake est un ECDHE-PSK maison (1 aller-retour), pas Noise/TLS : a faire
+  relire avant deploiement public
+- Trois sous-cles HKDF (handshake, jeton, noms) depuis v6 ; Argon2id non fait
 - Pas de protection anti-rejeu dediee
 - Token faible => brute force seulement **ralenti**, pas rendu impossible
 - `HMAC` du jeton tronque a 16 octets (suffisant pour authentifier, non pour une
@@ -1222,7 +1246,7 @@ Trois versionnements indépendants coexistent ; ne pas les confondre.
 | Versionnement | Où | Valeur actuelle | Rôle |
 |---------------|-----|-----------------|------|
 | Version bibliothèque | `include/cdsm_version.h` (`CDSM_VERSION_*`) + `configure.ac` (`AC_INIT`) | **1.0.0** | Version « produit » de libcdsm, exposée par `cdsm_version()` et loggée au démarrage. |
-| Version protocole réseau | `include/cdsm_proto.h` (`CDSM_PROTO_VERSION`) | **5** | Transportée dans le header de frame **et en tête du handshake**, vérifiée à la réception (rejet si incompatible). Historique : v2 = iid au handshake, v3 = HKDF clé/IV, v4 = secret étiré, v5 = header crypto authentifié en AAD GCM. |
+| Version protocole réseau | `include/cdsm_proto.h` (`CDSM_PROTO_VERSION`) | **6** | Transportée dans le header de frame **et en tête du handshake**, vérifiée à la réception (rejet si incompatible). Historique : v2 = iid au handshake, v3 = HKDF clé/IV, v4 = secret étiré, v5 = header crypto authentifié en AAD GCM, v6 = arbre de clés + handshake X25519 + snapshots par session. |
 | Version ABI (libtool) | `src/Makefile.am` (`-version-info current:revision:age`) | **1:0:0** → `libcdsm.so.1` | Compatibilité binaire du `.so`. |
 
 Politique de bump suggérée :
@@ -1288,10 +1312,10 @@ de la section 8 de `SESSION_CONTEXT.md`, qui reste le document de référence.
 
 - **Sécurité** : de vrais shells manipuleront de vrais tokens sur de vrais LAN.
   L'oracle de brute-force du token (D-13) devient donc une sécurité sérieuse,
-  plus une curiosité de revue. L'étirement PBKDF2 (protocole v4) est en place ;
-  ce qui reste (limite de débit du handshake, secret transitoire, séparation de
-  domaine des quatre usages du secret) doit être fermé **avant tout déploiement
-  public**.
+  plus une curiosité de revue. L'étirement PBKDF2 (v4), la limite de débit du
+  handshake (v5), la séparation de domaine et les sessions éphémères X25519
+  (v6) sont en place. Ce qui reste avant un déploiement public : Argon2id et/ou
+  mTLS, et une relecture du handshake ECDHE-PSK maison.
 - **Architecture** : la suppression de l'état global (voir la Roadmap) n'est pas
   un nettoyage d'API de plus — c'est la condition d'existence du gap n°1.
 
@@ -1304,9 +1328,10 @@ Technique:
 - Dérivation clé/IV indépendante (HKDF deux labels) — **fait** (v3)
 - Étirement du token (PBKDF2) pour fermer l'oracle de brute-force — **fait** (v4)
 - Header crypto authentifié en AAD GCM (epoch/orig_size) — **fait** (v5)
-- KDF à mémoire dure (Argon2id) et/ou TLS mutuel ; ratchet de clé pour la
-  forward secrecy ; limite de débit au handshake. (Remplacer SHA256 par HMAC
-  **ne sert à rien** : un HMAC reste une primitive rapide.)
+- Arbre de clés (séparation de domaine), handshake ECDHE-PSK X25519 et
+  snapshots chiffrés par session — **fait** (v6)
+- Limite de débit du handshake — **fait**
+- KDF à mémoire dure (Argon2id) et/ou TLS mutuel (identité par nœud).
 - Diffs incrementaux (delta sync) + fragmentation
 - Tri IP numerique — **fait**
 - Compression adaptative / seuil
@@ -1331,15 +1356,17 @@ Resume rapide — details dans "Modele de securite".
 
 - Secret de cluster : `PBKDF2-HMAC-SHA256(token, sel=CIDR+port, 600000)`, calculé
   une fois au `cdsm_init`. Le token brut n'est le matériau de vérification d'aucun
-  canal. Protocole **v5**.
+  canal. Protocole **v6** : arbre de clés (K_hs/K_token/K_name), handshake
+  ECDHE-PSK X25519, snapshots chiffrés par session.
 - Chiffrement: AES-256-GCM, clé et IV dérivés par HKDF-SHA256 à deux labels
-  (nonce aleatoire par transfert, transmis inline) + AAD `epoch|orig_size`
-  (v5) + Compression zlib
-- Handshake: nonce + `SHA256(nonce ‖ secret)`
-- Jeton authentifie: `HMAC-SHA256(secret, nonce)` tronque a 16 octets
-- Limitations: pas de forward secrecy (secret statique), handshake sans limite de
-  débit conçue, HMAC du jeton tronque a 16 octets (sufficient pour authentification,
-  non pour integrite forte)
+  depuis la clé de session (nonce aleatoire par transfert, inline) + AAD
+  `epoch|orig_size` (v5) + compression zlib unique
+- Handshake: X25519 éphémère + tags HMAC sur le transcript ; un client sans PSK
+  n'obtient aucune réponse
+- Jeton authentifie: `HMAC-SHA256(K_token, nonce)` tronque a 16 octets
+- Limitations: authentification par PSK partagée (pas d'identité par nœud),
+  handshake maison non formellement vérifié, HMAC du jeton tronqué à 16 octets
+  (suffisant pour authentifier)
 
 ## Contribuer
 

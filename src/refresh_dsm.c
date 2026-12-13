@@ -14,6 +14,8 @@
 #include <zlib.h> // Pour le calcul du CRC32
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
+#include "cdsm_sessions.h"
+#include <openssl/crypto.h>
 
 extern void Log(unsigned short int mode,char *message);
 extern int establish_connection(connection_info_t* , const char* , int );
@@ -63,35 +65,50 @@ static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t s
         Log(LOG_INFO,buff);
         return;
     }
-    unsigned char *cipher = NULL;
-    unsigned char *obuf = NULL;
     char *local = find_local_ip_in_network_cidr(cidr);
-    /* Dérivation clé+IV (nonce aléatoire transmis inline dans le header) */
-    unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE], nonce[CDSM_NONCE_WIRE_SIZE];
-    if (cdsm_generate_nonce(nonce) != 0 || cdsm_derive_key(nonce, CDSM_NONCE_WIRE_SIZE, key) != 0 ||
-        cdsm_derive_iv(nonce, CDSM_NONCE_WIRE_SIZE, iv) != 0) { if (local) free(local); goto cleanup_ips; }
-    size_t cipher_len = 0;
+    /* Proto v6 : compression UNE fois, chiffrement PAR destinataire. */
+    size_t comp_len = 0;
+    unsigned char *comp = cdsm_compress(data, size, &comp_len);
+    if (!comp) { if (local) free(local); goto cleanup_ips; }
     unsigned char aad[CDSM_AAD_SIZE];
     cdsm_build_aad(aad, (uint64_t)epoch, (uint32_t)size);
-    cipher = cdsm_compress_encrypt(data, size, &cipher_len, key, iv, aad, sizeof(aad));
-    if (!cipher) { if (local) free(local); goto cleanup_ips; }
-    /* Nouveau header: [epoch(8)][orig_size(4)][cipher_size(4)][nonce(16)] */
-    size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
-    size_t total = header + cipher_len;
-    obuf = malloc(total);
-    if (!obuf) { if (local) free(local); free(cipher); goto cleanup_ips; }
-    unsigned char *w = obuf;
-    cdsm_put_le64(w, (uint64_t)epoch); w += sizeof(unsigned long long);
-    uint32_t orig_size32 = (uint32_t)size;
-    uint32_t cipher_size32 = (uint32_t)cipher_len;
-    cdsm_put_le32(w, orig_size32); w += sizeof(uint32_t);
-    cdsm_put_le32(w, cipher_size32); w += sizeof(uint32_t);
-    memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
-    memcpy(w, cipher, cipher_len);
     unsigned long sent_ok = 0;
     for (int i = 0; i < local_count; ++i) {
         const char *ip = local_peers[i].ip;
         if (local && strcmp(local, ip) == 0) continue; // ne pas s'auto-envoyer
+
+        /* Proto v6 : clé de session du pair (forward secrecy). Sans session
+           valide — démarrage, pair redémarré, session expirée — on saute ce
+           pair : le prochain scan la rétablit et la diffusion suivante
+           l'atteindra. Aucun repli sur une clé dérivée du secret statique. */
+        unsigned char session[32], key[32], iv[CDSM_AES_GCM_IV_SIZE], nonce[CDSM_NONCE_WIRE_SIZE];
+        if (cdsm_sessions_current(ip, session) != 0) {
+            if (inst) __sync_fetch_and_add(&inst->stat_frames_no_session, 1);
+            continue;
+        }
+        size_t cipher_len = 0;
+        unsigned char *cipher = NULL;
+        if (cdsm_generate_nonce(nonce) == 0 &&
+            cdsm_derive_frame_key(session, nonce, CDSM_NONCE_WIRE_SIZE, key) == 0 &&
+            cdsm_derive_frame_iv(session, nonce, CDSM_NONCE_WIRE_SIZE, iv) == 0) {
+            cipher = cdsm_encrypt(comp, comp_len, &cipher_len, key, iv, aad, sizeof(aad));
+        }
+        OPENSSL_cleanse(session, sizeof(session));
+        OPENSSL_cleanse(key, sizeof(key));
+        if (!cipher) continue;
+
+        size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
+        size_t total = header + cipher_len;
+        unsigned char *obuf = malloc(total);
+        if (!obuf) { free(cipher); continue; }
+        unsigned char *w = obuf;
+        cdsm_put_le64(w, (uint64_t)epoch); w += sizeof(unsigned long long);
+        cdsm_put_le32(w, (uint32_t)size); w += sizeof(uint32_t);
+        cdsm_put_le32(w, (uint32_t)cipher_len); w += sizeof(uint32_t);
+        memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
+        memcpy(w, cipher, cipher_len);
+        free(cipher);
+
         connection_info_t conn_info;
         if (establish_connection(&conn_info, ip, port) != 0) {
             /* Échec de connexion → incrément fail_count ; purge si seuil atteint */
@@ -101,25 +118,27 @@ static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t s
             }
             snprintf(buff,sizeof(buff), "[refres_dsm.c][broadcast] Connexion échouée vers %s\n", ip);
             Log(LOG_ERR,buff);
+            free(obuf);
             continue;
         }
         if (cdsm_send_block(conn_info.sockfd, obuf, total) != 0) {
             snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] envoi SHM erreur [%s]", strerror(errno));
             Log(LOG_ERR,buff);
             close(conn_info.sockfd);
+            free(obuf);
             continue;
         }
+        free(obuf);
         /* Réussite → réinitialiser fail_count */
         cdsm_peers_record_success(ip);
         sent_ok++;
         close(conn_info.sockfd);
     }
+    free(comp);
+    if (local) free(local);
     if (sent_ok && inst) {
         __sync_fetch_and_add(&inst->stat_snapshots_sent, sent_ok);
     }
-    if (local) free(local);
-    free(obuf);
-    free(cipher);
 cleanup_ips:
     free(local_peers);
 }

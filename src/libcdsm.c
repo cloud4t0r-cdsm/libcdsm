@@ -1,4 +1,5 @@
 #include "cdsm_common.h"
+#include "cdsm_sessions.h"
 #include <stdint.h>
 #include "cdsm_shm.h"
 #include "cdsm_proto.h"
@@ -44,6 +45,9 @@ static char *cdsm_cidr_owned = NULL;
 /* D-13 : secret etire (voir cdsm_common.h). Zero tant que cdsm_init n'a
    pas ete appele — les fichiers qui l'utilisent ont un repli explicite. */
 unsigned char cdsm_secret[CDSM_SECRET_SIZE] = {0};
+/* Proto v6 : sous-clés par usage, dérivées au cdsm_init juste après le
+   secret étiré. Zéro tant que l'init n'a pas abouti (repli "unknown"). */
+cdsm_keys_t cdsm_keys;
 int port = 0;
 cdsm_shm_info_t* cdsm_current_instance = NULL;
 
@@ -311,6 +315,15 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     if (cdsm_stretch_secret(cl_token, cl_network, cl_port, cdsm_secret) != 0) {
         snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] Etirement du token impossible (CIDR invalide ou PBKDF2 en echec) — initialisation refusee.\n");
         Log(LOG_ERR, buff);
+        cdsm_release_owned_strings();
+        return NULL;
+    }
+
+    /* Proto v6 : arbre de clés. Chaque usage a sa propre sous-clé (handshake,
+       canal jeton, noms) ; le secret étiré ne sert plus directement. Déplacé
+       ici, avant tout usage (noms de fichiers de log, threads, scan). */
+    if (cdsm_derive_subkeys(cdsm_secret, CDSM_SECRET_SIZE, &cdsm_keys) != 0) {
+        Log(LOG_ERR, "[libcdsm.c][cdsm_init] Derivation des sous-cles impossible — initialisation refusee.");
         cdsm_release_owned_strings();
         return NULL;
     }
@@ -706,13 +719,17 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
 
         // Nettoyage des ressources
         cdsm_peers_free();
+        /* Proto v6 : les clés de session éphémères ne survivent pas à
+           l'arrêt (effacement complet de la table). */
+        cdsm_sessions_free();
         /* R-28 : compteurs d'observabilité, lecture après join (plus aucun
            thread ne les incrémente). */
         snprintf(buff,sizeof(buff),
-                 "[libcdsm.c][cleanup] stats: snapshots_envoyes=%lu, recus=%lu, trames_rejetees=%lu, echecs_dechiffrement=%lu, echos_evites=%lu, handshakes_limites=%lu\n",
+                 "[libcdsm.c][cleanup] stats: snapshots_envoyes=%lu, recus=%lu, trames_rejetees=%lu, echecs_dechiffrement=%lu, echos_evites=%lu, handshakes_limites=%lu, handshakes_hors_psk=%lu, trames_sans_session=%lu\n",
                  shm_info->stat_snapshots_sent, shm_info->stat_snapshots_recv,
                  shm_info->stat_frames_rejected, shm_info->stat_decrypt_fail,
-                 shm_info->stat_echo_skipped, shm_info->stat_handshake_throttled);
+                 shm_info->stat_echo_skipped, shm_info->stat_handshake_throttled,
+                 shm_info->stat_handshake_tag_rejects, shm_info->stat_frames_no_session);
         Log(LOG_INFO,buff);
     pthread_mutex_destroy(&shm_info->lock);
         /* D-5 : le robust mutex vit dans le segment, il est détruit avec
@@ -755,6 +772,8 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
            chaine d'origine reste la propriete de l'appelant et n'est pas
            nettoyee. */
         OPENSSL_cleanse(cdsm_secret, sizeof(cdsm_secret));
+        /* Proto v6 : les sous-clés dérivées s'effacent avec le secret. */
+        OPENSSL_cleanse(&cdsm_keys, sizeof(cdsm_keys));
         /* R-18 : destroy une seule fois ; un second cdsm_cleanup(NULL) ne doit
            pas détruire un rwlock déjà détruit (UB). */
         pthread_rwlock_destroy(&cdsm_globals_rwlock);

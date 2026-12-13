@@ -52,6 +52,15 @@ else
     AC_MSG_ERROR([OpenSSL and/or zlib not found])
 fi
 
+# Proto v6 : handshake ECDHE-PSK (X25519). OpenSSL >= 1.1.1 requis.
+AC_MSG_CHECKING([for X25519 support in OpenSSL])
+AC_COMPILE_IFELSE(
+    [AC_LANG_PROGRAM([[#include <openssl/evp.h>]],
+                     [[EVP_PKEY *k = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, NULL, 0);
+                       (void)k;]])],
+    [AC_MSG_RESULT([yes])],
+    [AC_MSG_ERROR([OpenSSL >= 1.1.1 with X25519 support is required])])
+
 # pkg-config file
 AC_CONFIG_FILES([Makefile src/Makefile tests/Makefile tests/unit/Makefile tests/netns/Makefile libcdsm.pc])
 

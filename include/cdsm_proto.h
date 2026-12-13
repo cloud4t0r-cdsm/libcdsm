@@ -32,8 +32,15 @@
  * 5 : le header crypto (epoch, orig_size) est authentifié par GCM en AAD
  *     (R-25). Sans AAD, un attaquant pouvait modifier l'epoch ou la taille
  *     annoncée pour provoquer des rejets, sans forger le contenu. Cluster
- *     mixe v4/v5 : rejet handshake. */
-#define CDSM_PROTO_VERSION 5
+ *     mixe v4/v5 : rejet handshake.
+ * 6 : arbre de clés (séparation de domaine) et handshake ECDHE-PSK (D-13).
+ *     Chaque usage (preuve handshake, HMAC jeton, noms de logs/segment) a sa
+ *     sous-clé HKDF. Le handshake échange des clés X25519 éphémères et
+ *     s'authentifie par des tags HMAC sur tout le transcript : le serveur ne
+ *     répond plus à un client qui ne prouve pas la PSK, et chaque paire de
+ *     nœuds dérive une clé de session éphémère. Cluster mixe v5/v6 : rejet
+ *     handshake (le serveur lit la version avant tout le reste). */
+#define CDSM_PROTO_VERSION 6
 
 /* 'CDSM' */
 #define CDSM_PROTO_MAGIC 0x4344534d
@@ -115,21 +122,31 @@ typedef struct {
 
 /* --- Handshake de découverte (port+1) --------------------------------------
  *
- * client -> serveur : [u32 proto_version][16 nonce][16 iid_client]   (36 o)
- * serveur -> client : [32 SHA256(nonce‖secret)][16 iid_serveur]      (48 o)
+ * Proto v6 : ECDHE-PSK authentifié, 1 aller-retour.
  *
- * Depuis v4 (D-13), le matériau de la réponse est le secret de cluster etire :
- *   secret = PBKDF2-HMAC-SHA256(token, sel, CDSM_KDF_ITERATIONS)
- *   sel    = "cdsm-kdf-salt:v1:" + CIDR normalise + ":" + port
- * (voir cdsm_crypto.h). Le token brut ne transite jamais et n'est jamais lui-
- * meme verifie : un echantillon capture ne se teste plus qu'au prix d'un
- * PBKDF2 par candidat.
+ * client -> serveur : [u32 proto_version][32 eph_c][16 nonce_c][16 iid_c][32 tag_c]  100 o
+ * serveur -> client : [32 eph_s][16 iid_s][32 tag_s]                                  80 o
  *
- * Le client compare le hash reçu à sa propre dérivation : égalité =>
- * même secret => même cluster. Il retient en plus l'iid du pair, qui sert
- * à détecter les redémarrages. */
-#define CDSM_HS_CLIENT_SEND_SIZE (4 + CDSM_NONCE_WIRE_SIZE + CDSM_IID_SIZE)
-#define CDSM_HS_SERVER_SEND_SIZE (32 + CDSM_IID_SIZE)
+ *   tag_c = HMAC-SHA256(K_hs, "cdsm-hs-c6" ‖ LE32(version) ‖ eph_c ‖ nonce_c ‖ iid_c)
+ *   T     = "cdsm-hs-s6" ‖ LE32(version) ‖ eph_c ‖ nonce_c ‖ iid_c ‖ tag_c ‖ eph_s ‖ iid_s
+ *   tag_s = HMAC-SHA256(K_hs, T)
+ *
+ * Le serveur VÉRIFIE tag_c avant de répondre : un client qui ne connaît pas la
+ * PSK n'obtient aucune réponse (l'oracle handshake disparaît pour les
+ * non-membres). Les deux côtés dérivent ensuite :
+ *
+ *   ss      = X25519(eph_priv, eph_pair)
+ *   session = HKDF-SHA256(salt=nonce_c, IKM=ss,
+ *                         info="cdsm-session-v6" ‖ iid_c ‖ iid_s)
+ *
+ * Les clés éphémères sont détruites après dérivation : la compromission
+ * ultérieure du token ne déchiffre pas les sessions passées.
+ *
+ * Depuis v4, la preuve ne porte pas sur le token brut mais sur le secret
+ * étiré PBKDF2 ; depuis v6, elle porte sur une sous-clé (K_hs) et non sur le
+ * secret lui-même. */
+#define CDSM_HS_CLIENT_SEND_SIZE (4 + 32 + CDSM_NONCE_WIRE_SIZE + CDSM_IID_SIZE + 32)
+#define CDSM_HS_SERVER_SEND_SIZE (32 + CDSM_IID_SIZE + 32)
 
 /* Encode et envoie un bloc (header + payload) sur un socket connecté */
 int cdsm_send_block(int sockfd, const void *data, size_t len);

@@ -1,26 +1,20 @@
-/* test_handshake_ratelimit — D-13, volet limite de débit du handshake.
+/* test_handshake_ratelimit — D-13, volet limite de débit, et proto v6.
  *
- * Le handshake de découverte répond à n'importe quel nonce : sans quota, un
- * attaquant présent dans le CIDR peut l'utiliser comme oracle de brute-force
- * en ligne à la cadence du réseau (chaque réponse se vérifie hors-ligne avec
- * un PBKDF2 de 600 000 tours par candidat). Le listener applique un quota de
- * fenêtre fixe par IP source.
+ * Deux propriétés testées :
  *
- * Oracle :
- *   1) les CDSM_HS_RATE_MAX premières requêtes de la fenêtre reçoivent la
- *      réponse de 48 octets ;
- *   2) la suivante n'en reçoit aucune (connexion acceptée puis fermée) ;
- *   3) le compteur d'observabilité stat_handshake_throttled a été incrémenté ;
- *   4) après la fenêtre, la source est de nouveau servie — ce n'est pas un
- *      bannissement définitif.
+ * 1) Un client qui ne prouve pas la PSK n'obtient AUCUNE réponse (le serveur
+ *    vérifie tag_c avant de répondre : plus d'oracle handshake pour un
+ *    non-membre, seulement un compteur).
+ * 2) Le listener applique un quota de fenêtre fixe par IP source : au-delà,
+ *    la connexion est acceptée puis fermée sans réponse ; le refus est compté
+ *    (stat_handshake_throttled) et la source est resservie après la fenêtre.
  *
- * Sans le correctif, l'étape 2 échoue : la 6e requête reçoit une réponse.
+ * Sans le quota, l'étape « 6e requête » échoue : la requête reçoit une
+ * réponse. Sans la vérification du tag, l'étape « tag invalide » échoue.
  *
- * Fenêtre et quota sont surchargés par l'environnement (2 s / 5 requêtes)
+ * Fenêtre et quota sont surchargés par l'environnement (1 s / 5 tentatives)
  * pour garder le test court. La fenêtre est alignée sur les secondes
- * monotones : le test attend le début d'une fenêtre avant d'envoyer sa
- * rafale, sinon il pourrait chevaucher une frontière et l'étape 2 passerait
- * pour une mauvaise raison.
+ * monotones : le test attend le début d'une fenêtre avant chaque rafale.
  */
 #define _GNU_SOURCE
 #include <stdio.h>
@@ -33,13 +27,14 @@
 #include <arpa/inet.h>
 #include <sys/time.h>
 #include <time.h>
+#include <openssl/crypto.h>
 #include "cdsm_common.h"
 #include "cdsm_crypto.h"
 #include "cdsm_proto.h"
 
 #define LISTEN_PORT   9941   /* le listener ecoute port+1 */
 #define RL_MAX        5
-#define RL_WINDOW_S   2
+#define RL_WINDOW_S   1
 
 extern void *cdsm_handshake_listener_thread(void *arg);
 
@@ -47,17 +42,17 @@ static void wait_window_start(unsigned window_s) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return;
     double frac = (double)(ts.tv_sec % window_s) + (double)ts.tv_nsec / 1e9;
-    if (frac > 0.2) {
+    if (frac > 0.1) {
         double wait = (double)window_s - frac + 0.05;
         usleep((useconds_t)(wait * 1e6));
     }
 }
 
-/* Envoie une requête de handshake valide.
-   -> 0 si la conversation TCP a eu lieu (réponse lue ou non, cf. *got),
-     -1 si la connexion a échoué.
-   *got = 1 si les 48 octets de réponse ont été lus. */
-static int hs_request(int p, int wait_ready, int *got) {
+/* Envoie une requête de handshake v6.
+   corrupt_tag : altère tag_c pour simuler un client sans PSK.
+   -> 0 si la conversation TCP a eu lieu, -1 si la connexion a échoué.
+   *got = 1 si les 80 octets de réponse ont été lus et tag_s valide. */
+static int hs_request(int p, int wait_ready, int corrupt_tag, int *got) {
     *got = 0;
     int s = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (s < 0) return -1;
@@ -82,16 +77,28 @@ static int hs_request(int p, int wait_ready, int *got) {
     setsockopt(s, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
     setsockopt(s, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
+    unsigned char eph_priv[32], eph_pub[32], nonce[16], tag_c[32], tag_calc[32];
     unsigned char req[CDSM_HS_CLIENT_SEND_SIZE];
     uint32_t ver = htonl((uint32_t)CDSM_PROTO_VERSION);
+
+    if (cdsm_x25519_keypair(eph_priv, eph_pub) != 0 ||
+        cdsm_generate_nonce(nonce) != 0 ||
+        cdsm_hs_client_tag(eph_pub, nonce, cdsm_local_iid, tag_c) != 0) {
+        close(s);
+        return -1;
+    }
+    if (corrupt_tag) tag_c[0] ^= 0x01;
+
     memcpy(req, &ver, sizeof(ver));
-    if (cdsm_generate_nonce(req + sizeof(ver)) != 0) { close(s); return -1; }
-    memset(req + sizeof(ver) + CDSM_NONCE_WIRE_SIZE, 0, CDSM_IID_SIZE);
+    memcpy(req + 4, eph_pub, sizeof(eph_pub));
+    memcpy(req + 4 + sizeof(eph_pub), nonce, sizeof(nonce));
+    memcpy(req + 4 + sizeof(eph_pub) + sizeof(nonce), cdsm_local_iid, CDSM_IID_SIZE);
+    memcpy(req + 4 + sizeof(eph_pub) + sizeof(nonce) + CDSM_IID_SIZE, tag_c, sizeof(tag_c));
 
     size_t sent = 0;
     while (sent < sizeof(req)) {
         ssize_t w = send(s, req + sent, sizeof(req) - sent, MSG_NOSIGNAL);
-        if (w <= 0) break;   /* refuse : la source a epuise son quota */
+        if (w <= 0) break;   /* refuse : quota epuise ou tag invalide */
         sent += (size_t)w;
     }
 
@@ -103,8 +110,23 @@ static int hs_request(int p, int wait_ready, int *got) {
         if (r <= 0) break;
         pr += r; need -= (size_t)r;
     }
-    *got = (need == 0);
     close(s);
+
+    if (need == 0 && !corrupt_tag) {
+        /* Vérifie la preuve du serveur : le test ne doit pas passer sur un
+           serveur qui répondrait n'importe quoi. */
+        const unsigned char *eph_s = rsp;
+        const unsigned char *iid_s = rsp + 32;
+        const unsigned char *tag_s = rsp + 32 + CDSM_IID_SIZE;
+        if (cdsm_hs_server_tag(eph_pub, nonce, cdsm_local_iid, tag_c,
+                               eph_s, iid_s, tag_calc) == 0 &&
+            CRYPTO_memcmp(tag_s, tag_calc, sizeof(tag_calc)) == 0) {
+            *got = 1;
+        }
+    } else if (need == 0) {
+        *got = 1;   /* le serveur a répondu à un tag invalide : à signaler */
+    }
+    OPENSSL_cleanse(eph_priv, sizeof(eph_priv));
     return 0;
 }
 
@@ -116,7 +138,7 @@ int main(void) {
     cdsm_global_stop = 0;
 
     setenv("CDSM_HS_RATE_MAX", "5", 1);
-    setenv("CDSM_HS_RATE_WINDOW", "2", 1);
+    setenv("CDSM_HS_RATE_WINDOW", "1", 1);
 
     cdsm_shm_info_t fake;
     memset(&fake, 0, sizeof(fake));
@@ -128,25 +150,39 @@ int main(void) {
         return 1;
     }
     usleep(200000);              /* laisser le bind se faire */
-    wait_window_start(RL_WINDOW_S);
 
     int ok = 1;
 
-    /* 1) Les RL_MAX premieres requetes de la fenetre sont servies. */
-    for (int i = 1; i <= RL_MAX; i++) {
+    /* 0) Client sans PSK : aucune réponse. */
+    wait_window_start(RL_WINDOW_S);
+    {
         int got = 0;
-        int r = hs_request(LISTEN_PORT, i == 1, &got);
-        if (r != 0 || !got) {
-            printf("test_handshake_ratelimit : FAIL requete %d/%d non servie\n", i, RL_MAX);
+        int r = hs_request(LISTEN_PORT, 1, 1, &got);
+        if (r != 0 || got) {
+            printf("test_handshake_ratelimit : FAIL un tag invalide a recu une reponse (oracle ouvert)\n");
             ok = 0;
-            break;
+        }
+    }
+
+    /* 1) Les RL_MAX premieres requetes d'une fenetre fraiche sont servies. */
+    if (ok) {
+        sleep(RL_WINDOW_S + 1);   /* fenetre differente de celle du refus */
+        wait_window_start(RL_WINDOW_S);
+        for (int i = 1; i <= RL_MAX; i++) {
+            int got = 0;
+            int r = hs_request(LISTEN_PORT, 0, 0, &got);
+            if (r != 0 || !got) {
+                printf("test_handshake_ratelimit : FAIL requete %d/%d non servie\n", i, RL_MAX);
+                ok = 0;
+                break;
+            }
         }
     }
 
     /* 2) La suivante est refusee sans reponse. */
     if (ok) {
         int got = 0;
-        int r = hs_request(LISTEN_PORT, 0, &got);
+        int r = hs_request(LISTEN_PORT, 0, 0, &got);
         if (r != 0) {
             printf("test_handshake_ratelimit : FAIL connexion de controle impossible\n");
             ok = 0;
@@ -160,7 +196,7 @@ int main(void) {
     if (ok) {
         sleep(RL_WINDOW_S + 1);
         int got = 0;
-        int r = hs_request(LISTEN_PORT, 0, &got);
+        int r = hs_request(LISTEN_PORT, 0, 0, &got);
         if (r != 0 || !got) {
             printf("test_handshake_ratelimit : FAIL source non reprise apres la fenetre (bannissement definitif ?)\n");
             ok = 0;
@@ -171,15 +207,18 @@ int main(void) {
     cdsm_global_stop = 1;
     pthread_join(th, NULL);
 
-    /* 4) Le refus est compte pour le bilan d'observabilite (R-28). Lecture
-       apres join : plus aucun thread n'ecrit le compteur. */
+    /* 4) Compteurs d'observabilite (R-28), lus apres join. */
     if (ok && fake.stat_handshake_throttled < 1) {
-        printf("test_handshake_ratelimit : FAIL compteur d'observabilite non incremente\n");
+        printf("test_handshake_ratelimit : FAIL compteur de refus non incremente\n");
+        ok = 0;
+    }
+    if (ok && fake.stat_handshake_tag_rejects < 1) {
+        printf("test_handshake_ratelimit : FAIL compteur de tags invalides non incremente\n");
         ok = 0;
     }
 
     if (ok) {
-        printf("test_handshake_ratelimit : PASS (quota %d/%d s, refus sans reponse, reprise apres fenetre)\n",
+        printf("test_handshake_ratelimit : PASS (tag invalide sans reponse, quota %d/%d s, reprise apres fenetre)\n",
                RL_MAX, RL_WINDOW_S);
         return 0;
     }

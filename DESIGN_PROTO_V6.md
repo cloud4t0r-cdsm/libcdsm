@@ -1,7 +1,9 @@
 # libcdsm — conception du protocole v6
 
-**Statut : proposition, non implémentée.** Document de conception à arbitrer
-avant tout code. Rédigé le 2026-12-13.
+**Statut : implémentée (branche `v6`).** Document de conception validé le
+2026-12-13, puis réalisé (étapes A, B, C, D). Les décisions de §11 sont celles
+qui ont été appliquées. Validation : `make check` 12/0, ASan 12/0, TSan 12/0,
+netns 25/0, install RC=0.
 
 Objectif : fermer les deux restes de D-13 — **séparation de domaine des usages
 du secret** et **secret transitoire (forward secrecy)** — en un seul bump de
@@ -141,8 +143,8 @@ le prochain scan la rétablit, et `pending_init` réessaie.
 ### 4.2 Format sur le fil
 
 ```
-client -> serveur  [u32 version=6][32 eph_c][16 nonce_c][16 iid_c][16 tag_c]   84 o
-serveur -> client  [32 eph_s][16 iid_s][16 tag_s]                               64 o
+client -> serveur  [u32 version=6][32 eph_c][16 nonce_c][16 iid_c][32 tag_c]  100 o
+serveur -> client  [32 eph_s][16 iid_s][32 tag_s]                               80 o
 
 tag_c = HMAC-SHA256(K_hs, "cdsm-hs-c6" ‖ LE32(version) ‖ eph_c ‖ nonce_c ‖ iid_c)
 T     = "cdsm-hs-s6" ‖ LE32(version) ‖ eph_c ‖ nonce_c ‖ iid_c ‖ tag_c ‖ eph_s ‖ iid_s
@@ -173,7 +175,7 @@ dérivation (`OPENSSL_cleanse`).
 
 ### 4.4 Coût
 
-+48 octets par requête, +16 par réponse, une génération X25519 et un DH par
++64 octets par requête, +32 par réponse, une génération X25519 et un DH par
 connexion. Le scan fait un handshake par pair toutes les 10 s : coût
 négligeable (X25519 ≈ dizaines de µs), très loin du PBKDF2 de démarrage.
 Timeouts inchangés (2 s de lecture, 800 ms de connect) ; pas de message
@@ -310,7 +312,7 @@ Découpage interne d'un même bump v6, chaque étape testable :
 | Étape | Contenu | Fichiers principaux |
 |---|---|---|
 | **A. Arbre de clés** | HKDF à trois labels, dérivation à l'init, effacement, migration des sites 1/4/5, KATs | `cdsm_crypto.[ch]`, `handshake.c`, `jetons.c`, `logs.c`, `libcdsm.c` |
-| **B. Handshake X25519** | format 84/64 o, tags de transcript, vérif constante, stockage de session (courante/précédente), TTL | `handshake.c`, `scanlan.c`, nouveau `sessions.[ch]`, `cdsm_proto.h` |
+| **B. Handshake X25519** | format 100/80 o, tags de transcript, vérif constante, stockage de session (courante/précédente), TTL | `handshake.c`, `scanlan.c`, nouveau `sessions.[ch]`, `cdsm_proto.h` |
 | **C. Snapshot par session** | compression une fois, chiffrement par destinataire, sélection par IP source, compteurs | `refresh_dsm.c`, `jetons.c`, `refresh_shm.c` |
 | **D. Docs et CI** | README (formats, limites, env), `SESSION_CONTEXT` §2/§3/§6, `ci/`, KAT X25519 | docs, `ci/` |
 
@@ -350,7 +352,7 @@ v6 partiel non déployable.
 
 **Sanitizers / fuzz** : ASan/TSan sur la suite complète (la table de sessions
 est un nouveau point de course) ; le fuzzing du parseur doit couvrir les
-nouvelles tailles 84/64 et un header de snapshot inchangé.
+nouvelles tailles 100/80 et un header de snapshot inchangé.
 
 ---
 

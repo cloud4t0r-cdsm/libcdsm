@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
+#include "cdsm_sessions.h"
 #include <time.h>
 #include <openssl/crypto.h>
 extern int establish_connection(connection_info_t* , const char* , int );
@@ -116,36 +117,14 @@ void cdsm_flush_pending_init() {
     }
     int sending_empty = (!shm_non_vide);
 
-    /* 3) Construire la frame compressée+chiffrée UNE seule fois (identique pour tous) */
-    unsigned char *obuf = NULL; size_t total = 0; size_t cipher_len = 0;
-    if (copy) {
-        unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE], nonce[CDSM_NONCE_WIRE_SIZE];
-        if (cdsm_generate_nonce(nonce) != 0 || cdsm_derive_key(nonce, CDSM_NONCE_WIRE_SIZE, key) != 0 ||
-            cdsm_derive_iv(nonce, CDSM_NONCE_WIRE_SIZE, iv) != 0) {
-            free(copy); goto done_snapshot;
-        }
-        unsigned char aad[CDSM_AAD_SIZE];
-        cdsm_build_aad(aad, (uint64_t)epoch, (uint32_t)inst->shm_size);
-        unsigned char *cipher = cdsm_compress_encrypt(copy, inst->shm_size, &cipher_len, key, iv, aad, sizeof(aad));
-        if (cipher) {
-            size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
-            total = header + cipher_len;
-            obuf = malloc(total);
-            if (obuf) {
-                unsigned char *w = obuf;
-                uint32_t orig_size32 = (uint32_t)inst->shm_size;
-                uint32_t cipher_size32 = (uint32_t)cipher_len;
-                cdsm_put_le64(w, (uint64_t)epoch); w += sizeof(unsigned long long);
-                cdsm_put_le32(w, orig_size32); w += sizeof(uint32_t);
-                cdsm_put_le32(w, cipher_size32); w += sizeof(uint32_t);
-                memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
-                memcpy(w, cipher, cipher_len);
-            }
-            free(cipher);
-        }
-    }
-done_snapshot:
+    /* 3) Compression UNE fois ; le chiffrement est refait par destinataire
+       avec sa clé de session (proto v6, forward secrecy). */
+    unsigned char *comp = NULL;
+    size_t comp_len = 0;
+    if (copy) comp = cdsm_compress(copy, inst->shm_size, &comp_len);
     free(copy);
+    unsigned char aad[CDSM_AAD_SIZE];
+    cdsm_build_aad(aad, (uint64_t)epoch, (uint32_t)inst->shm_size);
 
     /* 4) Envoi à chaque cible SANS détenir inst->lock; collecte des échecs. */
     char *local = find_local_ip_in_network_cidr(cidr);
@@ -154,14 +133,52 @@ done_snapshot:
     for (int i=0;i<n;i++) {
         char *ip = targets[i];
         if (local && strcmp(local, ip)==0) { free(ip); continue; } /* ne pas s'initialiser soi-même */
-        if (!obuf) { /* frame indisponible -> retenter plus tard */
+        if (!comp) { /* frame indisponible -> retenter plus tard */
             if (failures) failures[fail_cnt++] = ip; else free(ip);
             continue;
         }
+
+        unsigned char session[32], key[32], iv[CDSM_AES_GCM_IV_SIZE], nonce[CDSM_NONCE_WIRE_SIZE];
+        if (cdsm_sessions_current(ip, session) != 0) {
+            /* Pas de session (démarrage, redémarrage, expiration) : on remet
+               la cible en file, le prochain scan rétablit la clé. */
+            __sync_fetch_and_add(&inst->stat_frames_no_session, 1);
+            if (failures) failures[fail_cnt++] = ip; else free(ip);
+            continue;
+        }
+        size_t cipher_len = 0;
+        unsigned char *cipher = NULL;
+        if (cdsm_generate_nonce(nonce) == 0 &&
+            cdsm_derive_frame_key(session, nonce, CDSM_NONCE_WIRE_SIZE, key) == 0 &&
+            cdsm_derive_frame_iv(session, nonce, CDSM_NONCE_WIRE_SIZE, iv) == 0) {
+            cipher = cdsm_encrypt(comp, comp_len, &cipher_len, key, iv, aad, sizeof(aad));
+        }
+        OPENSSL_cleanse(session, sizeof(session));
+        OPENSSL_cleanse(key, sizeof(key));
+        if (!cipher) {
+            if (failures) failures[fail_cnt++] = ip; else free(ip);
+            continue;
+        }
+
+        size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
+        size_t total = header + cipher_len;
+        unsigned char *obuf = malloc(total);
+        if (!obuf) { free(cipher); if (failures) failures[fail_cnt++] = ip; else free(ip); continue; }
+        unsigned char *w = obuf;
+        uint32_t orig_size32 = (uint32_t)inst->shm_size;
+        uint32_t cipher_size32 = (uint32_t)cipher_len;
+        cdsm_put_le64(w, (uint64_t)epoch); w += sizeof(unsigned long long);
+        cdsm_put_le32(w, orig_size32); w += sizeof(uint32_t);
+        cdsm_put_le32(w, cipher_size32); w += sizeof(uint32_t);
+        memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
+        memcpy(w, cipher, cipher_len);
+        free(cipher);
+
         connection_info_t ci;
         if (establish_connection(&ci, ip, port) != 0) {
             snprintf(buff,sizeof(buff), "[jeton.c][init-queue] Connexion échouée vers %s (sera retentée)\n", ip);
             Log(LOG_ERR,buff);
+            free(obuf);
             if (failures) failures[fail_cnt++] = ip; else free(ip);
             continue;
         }
@@ -178,10 +195,13 @@ done_snapshot:
             Log(LOG_ERR,buff);
             if (failures) failures[fail_cnt++] = ip; else free(ip);
         }
+        free(obuf);
         close(ci.sockfd);
     }
+    free(comp);
     if (local) free(local);
     free(targets);
+
 
     /* 5) Ré-enfiler les échecs sous verrou (ownership transféré). */
     if (failures) {
@@ -194,7 +214,6 @@ done_snapshot:
         }
         free(failures);
     }
-    if (obuf) free(obuf);
 }
 
 
@@ -408,9 +427,10 @@ void* token_listener_thread(void *arg) {
         if (rd_total == (ssize_t) sizeof(buffer) && buffer[0] == '1') {
             unsigned char tag_recv[CDSM_TOKEN_TAG_SIZE];
             memcpy(tag_recv, buffer + 1 + CDSM_NONCE_WIRE_SIZE, CDSM_TOKEN_TAG_SIZE);
-            const unsigned char *sec = cdsm_secret;
+            /* Proto v6 : le canal jeton a sa propre sous-clé (D-13). */
+            const unsigned char *sec = cdsm_keys.token;
             unsigned char tag_calc[CDSM_TOKEN_TAG_SIZE];
-            if (cdsm_hmac_tag((const unsigned char *) buffer + 1, CDSM_NONCE_WIRE_SIZE, sec, CDSM_SECRET_SIZE, tag_calc) != 0 ||
+            if (cdsm_hmac_tag((const unsigned char *) buffer + 1, CDSM_NONCE_WIRE_SIZE, sec, sizeof(cdsm_keys.token), tag_calc) != 0 ||
                 CRYPTO_memcmp(tag_recv, tag_calc, CDSM_TOKEN_TAG_SIZE) != 0) {
                 memset(tag_recv, 0, sizeof(tag_recv));
                 memset(tag_calc, 0, sizeof(tag_calc));
@@ -515,7 +535,8 @@ void release_jeton() {
             close(sockfd); attempts++; continue;
         }
         unsigned char tag[CDSM_TOKEN_TAG_SIZE];
-        if (cdsm_hmac_tag(nonce, sizeof(nonce), cdsm_secret, CDSM_SECRET_SIZE, tag) != 0) {
+        /* Proto v6 : sous-clé dédiée au canal jeton (D-13). */
+        if (cdsm_hmac_tag(nonce, sizeof(nonce), cdsm_keys.token, sizeof(cdsm_keys.token), tag) != 0) {
             close(sockfd); attempts++; continue;
         }
         char buffer[1 + CDSM_NONCE_WIRE_SIZE + CDSM_TOKEN_TAG_SIZE];

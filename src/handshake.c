@@ -10,11 +10,13 @@
 #include <sys/select.h>
 #include <time.h>
 #include <openssl/sha.h>
+#include <openssl/crypto.h>
 #include <openssl/opensslv.h>
 #include <openssl/evp.h>
 #include "cdsm_common.h"
 #include "cdsm_crypto.h"
 #include "cdsm_proto.h"
+#include "cdsm_sessions.h"
 
 extern const char *token;
 extern int port; /* port de base cluster (données). Handshake utilise port+1 */
@@ -60,25 +62,25 @@ static int write_exact(int fd, const void *buf, size_t len) {
 
 /* Thread listener du handshake de decouverte (port+1).
  *
- * Protocole v5 :
- *   client -> serveur : [u32 version][16 nonce][16 iid_client]
- *   serveur -> client : [32 SHA256(nonce‖secret_étiré)][16 iid_serveur]
+ * Protocole v6 : ECDHE-PSK — voir include/cdsm_proto.h pour le format exact.
+ *   client -> serveur : [u32 version][32 eph_c][16 nonce_c][16 iid_c][32 tag_c]
+ *   serveur -> client : [32 eph_s][16 iid_s][32 tag_s]
  *
  * Le token ne transite jamais en clair — et depuis D-13, sa dérivation brute
- * non plus : la preuve porte sur le secret étiré PBKDF2 (32 o). Répondre à
- * n'importe quel nonce avec un hash rapide du token brut faisait du handshake
- * une oracle de brute-force hors-ligne ; avec le secret, l'oracle en ligne ne
- * vérifie plus qu'un matériau de 256 bits et l'attaque dictionnaire doit
- * refaire le PBKDF2 par candidat.
+ * non plus : la preuve porte sur une sous-clé du secret étiré PBKDF2 (32 o).
+ * Depuis v6, le serveur VÉRIFIE tag_c avant de répondre : un client sans PSK
+ * n'obtient rien. Il n'y a donc plus d'oracle handshake pour les non-membres,
+ * et la preuve est mutuelle.
  *
- * D-13 (volet limite de débit) : le serveur reste SANS ÉTAT au sens
- * cryptographique (il répond à n'importe quel nonce), mais il ne répond plus
- * indéfiniment à la même source. Chaque IP source dispose d'un quota fixe de
- * `CDSM_HS_RATE_MAX` réponses par fenêtre de `CDSM_HS_RATE_WINDOW` secondes ;
+ * Le handshake dérive une clé de session éphémère X25519 (forward secrecy) :
+ * la compromission ultérieure du token ne déchiffre pas les snapshots déjà
+ * capturés. Le serveur stocke la session AVANT de répondre.
+ *
+ * D-13 (volet limite de débit) : chaque IP source dispose d'un quota fixe de
+ * `CDSM_HS_RATE_MAX` tentatives par fenêtre de `CDSM_HS_RATE_WINDOW` secondes ;
  * au-delà, la connexion est acceptée puis fermée immédiatement, sans lire ni
- * répondre. But : rendre l'oracle de brute-force en ligne coûteux même quand
- * l'attaquant est dans le CIDR. Ce n'est PAS une défense contre un attaquant
- * distribué — le quota est par IP source, documenté comme tel (README).
+ * répondre. Ce n'est PAS une défense contre un attaquant distribué — le quota
+ * est par IP source, documenté comme tel (README).
  * Le listener est mono-thread : la table des quotas n'est accédée que par lui,
  * aucun verrou n'est nécessaire.
  * L'iid permet à un pair de détecter qu'un pair connu a redémarré (voir
@@ -317,7 +319,7 @@ void* cdsm_handshake_listener_thread(void *arg) {
         setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
 
         uint32_t net_ver = 0;
-        unsigned char nonce[16], peer_iid[CDSM_IID_SIZE];
+        unsigned char hsbuf[CDSM_HS_CLIENT_SEND_SIZE];
         int valid = 1;
 
         if (read_exact(cfd, &net_ver, sizeof(net_ver)) != 0) {
@@ -330,26 +332,50 @@ void* cdsm_handshake_listener_thread(void *arg) {
                      ntohl(net_ver), CDSM_PROTO_VERSION);
             Log(LOG_WARN,buff);
             valid = 0;
-        } else if (read_exact(cfd, nonce, sizeof(nonce)) != 0) {
-            valid = 0;
-        } else if (read_exact(cfd, peer_iid, sizeof(peer_iid)) != 0) {
+        } else if (read_exact(cfd, hsbuf, sizeof(hsbuf) - 4) != 0) {
             valid = 0;
         }
 
         if (valid) {
-            unsigned char hash[32];
-            /* D-13 : la preuve d'appartenance porte sur le secret etire, plus
-               sur le token brut. L'oracle hors-ligne (repondre a n'importe quel
-               nonce) ne verifie plus un secret humain mais 32 octets etires :
-               le brute-force dictionnaire doit refaire le PBKDF2 par candidat. */
-            if (cdsm_hash_nonce_secret(nonce, sizeof(nonce), cdsm_secret, CDSM_SECRET_SIZE, hash) == 0) {
-                unsigned char rsp[CDSM_HS_SERVER_SEND_SIZE];
-                memcpy(rsp, hash, sizeof(hash));
-                memcpy(rsp + sizeof(hash), cdsm_local_iid, CDSM_IID_SIZE);
-                if (write_exact(cfd, rsp, sizeof(rsp)) != 0) {
-                    snprintf(buff,sizeof(buff),"[handshaker.c] Erreur écriture réponse handshake [%s]", strerror(errno));
-                    Log(LOG_ERR,buff);
+            /* La version a été lue à part : hsbuf commence à eph_c. */
+            const unsigned char *eph_c  = hsbuf;
+            const unsigned char *nonce_c = eph_c + 32;
+            const unsigned char *iid_c  = nonce_c + CDSM_NONCE_WIRE_SIZE;
+            const unsigned char *tag_c  = iid_c + CDSM_IID_SIZE;
+
+            unsigned char tag_calc[32];
+            if (cdsm_hs_client_tag(eph_c, nonce_c, iid_c, tag_calc) != 0 ||
+                CRYPTO_memcmp(tag_c, tag_calc, sizeof(tag_calc)) != 0) {
+                /* Client sans PSK : aucune réponse. Compté, non journalisé
+                   par tentative (le quota de débit borne déjà la cadence). */
+                __sync_fetch_and_add(&shm_info->stat_handshake_tag_rejects, 1);
+            } else {
+                unsigned char eph_s_priv[32], eph_s_pub[32];
+                unsigned char ss[32], session[32], tag_s[32];
+                if (cdsm_x25519_keypair(eph_s_priv, eph_s_pub) == 0 &&
+                    cdsm_x25519_shared(eph_s_priv, eph_c, ss) == 0 &&
+                    cdsm_derive_session(ss, sizeof(ss), nonce_c, CDSM_NONCE_WIRE_SIZE,
+                                        iid_c, cdsm_local_iid, session) == 0 &&
+                    cdsm_hs_server_tag(eph_c, nonce_c, iid_c, tag_c,
+                                       eph_s_pub, cdsm_local_iid, tag_s) == 0) {
+                    char peer_ip[INET_ADDRSTRLEN];
+                    if (inet_ntop(AF_INET, &caddr.sin_addr, peer_ip, sizeof(peer_ip))) {
+                        /* Stocker AVANT de répondre : le client peut émettre
+                           dès réception, le serveur doit déjà connaître la clé. */
+                        cdsm_sessions_store(peer_ip, iid_c, session);
+                    }
+                    unsigned char rsp[CDSM_HS_SERVER_SEND_SIZE];
+                    memcpy(rsp, eph_s_pub, 32);
+                    memcpy(rsp + 32, cdsm_local_iid, CDSM_IID_SIZE);
+                    memcpy(rsp + 32 + CDSM_IID_SIZE, tag_s, sizeof(tag_s));
+                    if (write_exact(cfd, rsp, sizeof(rsp)) != 0) {
+                        snprintf(buff,sizeof(buff),"[handshaker.c] Erreur écriture réponse handshake [%s]", strerror(errno));
+                        Log(LOG_ERR,buff);
+                    }
                 }
+                OPENSSL_cleanse(eph_s_priv, sizeof(eph_s_priv));
+                OPENSSL_cleanse(ss, sizeof(ss));
+                OPENSSL_cleanse(session, sizeof(session));
             }
         }
         close(cfd);

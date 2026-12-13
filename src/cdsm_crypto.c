@@ -1,11 +1,13 @@
 #include "cdsm_crypto.h"
 #include "cdsm_common.h"
+#include "cdsm_proto.h"
 #include <string.h>
 #include <stdio.h>
 #include <ctype.h>
 #include <errno.h>
 #include <arpa/inet.h>
 #include <openssl/sha.h>
+#include <openssl/crypto.h>
 #include <openssl/opensslv.h>
 #include <openssl/evp.h>
 #include <openssl/rand.h>
@@ -100,14 +102,8 @@ int cdsm_stretch_secret(const char *tok, const char *net_cidr, int port,
    utilisateur local via `ls`), et l'empreinte n'est pas un oracle rapide :
    la retrouver depuis un candidat coûte le PBKDF2 complet. */
 int cdsm_secret_fingerprint(char out[65]) {
-    if (!out) return -1;
-    static const unsigned char nonce[8] = {'c','d','s','m','-','s','h','m'};
-    unsigned char h[32];
-    if (cdsm_hash_nonce_secret(nonce, sizeof(nonce), cdsm_secret, CDSM_SECRET_SIZE, h) != 0)
-        return -1;
-    for (int i = 0; i < 32; i++) snprintf(out + i * 2, 3, "%02x", h[i]);
-    memset(h, 0, sizeof(h));
-    return 0;
+    /* Proto v6 : sous-clé K_name, label "shm". Stable entre redémarrages. */
+    return cdsm_name_fingerprint("shm", out);
 }
 
 int cdsm_token_is_weak(const char *tok) {
@@ -135,25 +131,28 @@ int cdsm_token_is_weak(const char *tok) {
    mixé se rejette au handshake avec log explicite (montee coordonnee,
    meme mecanisme qu'en v2). D-13 : l'IKM n'est plus le token brut mais le
    secret etire — proto v4. */
-static int cdsm_hkdf_label(const unsigned char *nonce, size_t nonce_len,
-                           const unsigned char *sec, size_t sec_len, const char *label,
-                           unsigned char *out, size_t out_len) {
+/* HKDF-SHA256 (RFC 5869), bloc d'Expand unique (sorties <= 32 octets).
+   `salt` = sel de l'Extract, `ikm` = matériau d'entrée, `info` = label
+   d'Expand. Version binaire de l'info (les labels v6 y ajoutent les iid). */
+static int cdsm_hkdf_info(const unsigned char *salt, size_t salt_len,
+                          const unsigned char *ikm, size_t ikm_len,
+                          const unsigned char *info, size_t info_len,
+                          unsigned char *out, size_t out_len) {
     unsigned char prk[32], t1[32];
     unsigned int l = 0;
-    if (!nonce || !sec || !label || !out || nonce_len == 0 || sec_len == 0 || out_len > 32)
+    if (!salt || !ikm || !info || !out || salt_len == 0 || ikm_len == 0 || out_len > 32)
         return -1;
-    /* Extract : PRK = HMAC-SHA256(key=nonce, msg=secret) */
-    if (HMAC(EVP_sha256(), nonce, (int) nonce_len,
-             sec, (int) sec_len, prk, &l) == NULL || l != 32)
+    /* Extract : PRK = HMAC-SHA256(key=salt, msg=ikm) */
+    if (HMAC(EVP_sha256(), salt, (int) salt_len,
+             ikm, (int) ikm_len, prk, &l) == NULL || l != 32)
         return -1;
-    /* Expand (1 bloc) : T(1) = HMAC-SHA256(PRK, label || 0x01) */
-    unsigned char block[64];
-    size_t llen = strlen(label);
-    if (llen + 1 > sizeof(block)) { memset(prk, 0, sizeof(prk)); return -1; }
-    memcpy(block, label, llen);
-    block[llen] = 0x01;
+    /* Expand (1 bloc) : T(1) = HMAC-SHA256(PRK, info || 0x01) */
+    unsigned char block[80];
+    if (info_len + 1 > sizeof(block)) { memset(prk, 0, sizeof(prk)); return -1; }
+    memcpy(block, info, info_len);
+    block[info_len] = 0x01;
     l = 0;
-    if (HMAC(EVP_sha256(), prk, 32, block, llen + 1, t1, &l) == NULL || l != 32) {
+    if (HMAC(EVP_sha256(), prk, 32, block, info_len + 1, t1, &l) == NULL || l != 32) {
         memset(prk, 0, sizeof(prk));
         return -1;
     }
@@ -162,16 +161,6 @@ static int cdsm_hkdf_label(const unsigned char *nonce, size_t nonce_len,
     memset(t1, 0, sizeof(t1));
     memset(block, 0, sizeof(block));
     return 0;
-}
-
-int cdsm_derive_key(const unsigned char *nonce, size_t nonce_len, unsigned char key[32]) {
-    if (!nonce || !key) return -1;
-    return cdsm_hkdf_label(nonce, nonce_len, cdsm_secret, CDSM_SECRET_SIZE, "cdsm-key-v3", key, 32);
-}
-
-int cdsm_derive_iv(const unsigned char *nonce, size_t nonce_len, unsigned char iv[CDSM_AES_GCM_IV_SIZE]) {
-    if (!nonce || !iv) return -1;
-    return cdsm_hkdf_label(nonce, nonce_len, cdsm_secret, CDSM_SECRET_SIZE, "cdsm-iv-v3", iv, CDSM_AES_GCM_IV_SIZE);
 }
 
 int cdsm_hash_nonce_secret(const unsigned char *nonce, size_t nonce_len,
@@ -207,4 +196,168 @@ int cdsm_hmac_tag(const unsigned char *msg, size_t msg_len,
     memcpy(out_tag, full, outlen < CDSM_TOKEN_TAG_SIZE ? outlen : CDSM_TOKEN_TAG_SIZE);
     memset(full, 0, sizeof(full));
     return (outlen >= CDSM_TOKEN_TAG_SIZE) ? 0 : -1;
+}
+
+/* ================================================================
+ * Proto v6 (D-13) — arbre de clés, tags handshake et X25519
+ * ================================================================ */
+
+/* HMAC-SHA256 complet (32 octets) ; utilisé par l'arbre et les tags. */
+static int cdsm_hmac_sha256(const unsigned char *key, size_t key_len,
+                            const unsigned char *msg, size_t msg_len,
+                            unsigned char out[32]) {
+    unsigned int l = 0;
+    if (!key || !msg || !out || key_len == 0) return -1;
+    if (HMAC(EVP_sha256(), key, (int) key_len, msg, msg_len, out, &l) == NULL || l != 32)
+        return -1;
+    return 0;
+}
+
+int cdsm_derive_subkeys(const unsigned char *secret, size_t secret_len, cdsm_keys_t *out) {
+    static const unsigned char salt[7] = { 'c','d','s','m','-','v','6' };
+    static const char info_hs[]    = "handshake";
+    static const char info_token[] = "token-mac";
+    static const char info_name[]  = "names";
+    if (!secret || !out || secret_len == 0) return -1;
+    if (cdsm_hkdf_info(salt, sizeof(salt), secret, secret_len,
+                       (const unsigned char *)info_hs, sizeof(info_hs) - 1,
+                       out->hs, sizeof(out->hs)) != 0 ||
+        cdsm_hkdf_info(salt, sizeof(salt), secret, secret_len,
+                       (const unsigned char *)info_token, sizeof(info_token) - 1,
+                       out->token, sizeof(out->token)) != 0 ||
+        cdsm_hkdf_info(salt, sizeof(salt), secret, secret_len,
+                       (const unsigned char *)info_name, sizeof(info_name) - 1,
+                       out->name, sizeof(out->name)) != 0) {
+        OPENSSL_cleanse(out, sizeof(*out));
+        return -1;
+    }
+    return 0;
+}
+
+int cdsm_name_fingerprint(const char *label, char out[65]) {
+    unsigned char mac[32];
+    if (!label || !out) return -1;
+    if (cdsm_hmac_sha256(cdsm_keys.name, sizeof(cdsm_keys.name),
+                         (const unsigned char *)label, strlen(label), mac) != 0)
+        return -1;
+    for (int i = 0; i < 32; i++) snprintf(out + i * 2, 3, "%02x", mac[i]);
+    OPENSSL_cleanse(mac, sizeof(mac));
+    return 0;
+}
+
+/* --- X25519 ------------------------------------------------------ */
+
+int cdsm_x25519_keypair(unsigned char priv[32], unsigned char pub[32]) {
+    if (!priv || !pub) return -1;
+    EVP_PKEY_CTX *ctx = EVP_PKEY_CTX_new_id(EVP_PKEY_X25519, NULL);
+    if (!ctx) return -1;
+    EVP_PKEY *pkey = NULL;
+    size_t priv_len = 32, pub_len = 32;
+    int ok = 0;
+    if (EVP_PKEY_keygen_init(ctx) == 1 &&
+        EVP_PKEY_keygen(ctx, &pkey) == 1 &&
+        EVP_PKEY_get_raw_private_key(pkey, priv, &priv_len) == 1 && priv_len == 32 &&
+        EVP_PKEY_get_raw_public_key(pkey, pub, &pub_len) == 1 && pub_len == 32)
+        ok = 1;
+    EVP_PKEY_free(pkey);
+    EVP_PKEY_CTX_free(ctx);
+    if (!ok) {
+        OPENSSL_cleanse(priv, 32);
+        OPENSSL_cleanse(pub, 32);
+        return -1;
+    }
+    return 0;
+}
+
+int cdsm_x25519_shared(const unsigned char priv[32], const unsigned char peer_pub[32],
+                       unsigned char out[32]) {
+    if (!priv || !peer_pub || !out) return -1;
+    EVP_PKEY *sk = EVP_PKEY_new_raw_private_key(EVP_PKEY_X25519, NULL, priv, 32);
+    EVP_PKEY *pk = EVP_PKEY_new_raw_public_key(EVP_PKEY_X25519, NULL, peer_pub, 32);
+    EVP_PKEY_CTX *ctx = sk ? EVP_PKEY_CTX_new(sk, NULL) : NULL;
+    size_t len = 32;
+    int ok = 0;
+    if (ctx && pk &&
+        EVP_PKEY_derive_init(ctx) == 1 &&
+        EVP_PKEY_derive_set_peer(ctx, pk) == 1 &&
+        EVP_PKEY_derive(ctx, out, &len) == 1 && len == 32) {
+        /* Rejette le point d'ordre faible (secret partagé tout-à-zéro). */
+        unsigned char acc = 0;
+        for (int i = 0; i < 32; i++) acc |= out[i];
+        ok = (acc != 0);
+    }
+    if (!ok) OPENSSL_cleanse(out, 32);
+    EVP_PKEY_CTX_free(ctx);
+    EVP_PKEY_free(pk);
+    EVP_PKEY_free(sk);
+    return ok ? 0 : -1;
+}
+
+int cdsm_derive_session(const unsigned char *ss, size_t ss_len,
+                        const unsigned char *salt, size_t salt_len,
+                        const unsigned char *iid_c, const unsigned char *iid_s,
+                        unsigned char out[32]) {
+    static const char label[] = "cdsm-session-v6";
+    unsigned char info[sizeof(label) - 1 + 2 * 16];
+    size_t n = 0;
+    if (!ss || !salt || !iid_c || !iid_s || !out || ss_len == 0 || salt_len == 0)
+        return -1;
+    memcpy(info, label, sizeof(label) - 1); n = sizeof(label) - 1;
+    memcpy(info + n, iid_c, 16); n += 16;
+    memcpy(info + n, iid_s, 16); n += 16;
+    return cdsm_hkdf_info(salt, salt_len, ss, ss_len, info, n, out, 32);
+}
+
+/* Construit et signe le transcript du handshake v6.
+   tag_c absent => tag client ; tag_c/eph_s/iid_s présents => tag serveur. */
+static int cdsm_hs_tag(const char *label,
+                       const unsigned char eph_c[32], const unsigned char nonce_c[16],
+                       const unsigned char iid_c[16],
+                       const unsigned char *tag_c, const unsigned char *eph_s,
+                       const unsigned char *iid_s, unsigned char out[32]) {
+    unsigned char msg[160];
+    size_t len = strlen(label);
+    if (len + 4 + 32 + 16 + 16 + 32 + 32 + 16 > sizeof(msg)) return -1;
+    memcpy(msg, label, len);
+    cdsm_put_le32(msg + len, (uint32_t)CDSM_PROTO_VERSION); len += 4;
+    memcpy(msg + len, eph_c, 32); len += 32;
+    memcpy(msg + len, nonce_c, 16); len += 16;
+    memcpy(msg + len, iid_c, 16); len += 16;
+    if (tag_c) { memcpy(msg + len, tag_c, 32); len += 32; }
+    if (eph_s) { memcpy(msg + len, eph_s, 32); len += 32; }
+    if (iid_s) { memcpy(msg + len, iid_s, 16); len += 16; }
+    int rc = cdsm_hmac_sha256(cdsm_keys.hs, sizeof(cdsm_keys.hs), msg, len, out);
+    OPENSSL_cleanse(msg, sizeof(msg));
+    return rc;
+}
+
+int cdsm_hs_client_tag(const unsigned char eph_c[32], const unsigned char nonce_c[16],
+                       const unsigned char iid_c[16], unsigned char out[32]) {
+    return cdsm_hs_tag("cdsm-hs-c6", eph_c, nonce_c, iid_c, NULL, NULL, NULL, out);
+}
+
+int cdsm_hs_server_tag(const unsigned char eph_c[32], const unsigned char nonce_c[16],
+                       const unsigned char iid_c[16], const unsigned char tag_c[32],
+                       const unsigned char eph_s[32], const unsigned char iid_s[16],
+                       unsigned char out[32]) {
+    return cdsm_hs_tag("cdsm-hs-s6", eph_c, nonce_c, iid_c, tag_c, eph_s, iid_s, out);
+}
+
+int cdsm_derive_frame_key(const unsigned char session[32],
+                          const unsigned char *nonce, size_t nonce_len,
+                          unsigned char key[32]) {
+    static const char info[] = "cdsm-frame-key-v6";
+    if (!session || !nonce || !key || nonce_len == 0) return -1;
+    return cdsm_hkdf_info(nonce, nonce_len, session, 32,
+                          (const unsigned char *)info, sizeof(info) - 1, key, 32);
+}
+
+int cdsm_derive_frame_iv(const unsigned char session[32],
+                         const unsigned char *nonce, size_t nonce_len,
+                         unsigned char iv[CDSM_AES_GCM_IV_SIZE]) {
+    static const char info[] = "cdsm-frame-iv-v6";
+    if (!session || !nonce || !iv || nonce_len == 0) return -1;
+    return cdsm_hkdf_info(nonce, nonce_len, session, 32,
+                          (const unsigned char *)info, sizeof(info) - 1,
+                          iv, CDSM_AES_GCM_IV_SIZE);
 }

@@ -51,7 +51,6 @@ void Log(unsigned short int mode, char *message)
   char buff[BUFLEN10];
   char  err_file[BUFLEN2+1];
   char  log_file[BUFLEN2+1];
-  unsigned char token_hash[32];
   char token_hash_hex[65];
 
   if (cdsm_log_silent) return;
@@ -60,13 +59,13 @@ void Log(unsigned short int mode, char *message)
 
   /* Hash du secret etire pour les noms de fichiers (D-11 : pas le token en
      clair ; D-13 : pas de hash du token brut non plus — le nom de log etait
-     un echantillon verifiable hors-ligne du token). Repli "unknown" tant que
-     cdsm_init n'a pas etire le secret (logs d'erreur de validation). */
-  unsigned char fixed_nonce[8] = "cdsmlog";  /* nonce fixe pour hash déterministe */
+     un echantillon verifiable hors-ligne du token). Proto v6 : sous-clé
+     dediee K_name, label "log". Repli "unknown" tant que cdsm_init n'a pas
+     etire le secret (logs d'erreur de validation). */
   int secret_set = 0;
   for (int i = 0; i < CDSM_SECRET_SIZE; i++) if (cdsm_secret[i]) { secret_set = 1; break; }
-  if (secret_set && cdsm_hash_nonce_secret((unsigned char*)fixed_nonce, 8, cdsm_secret, CDSM_SECRET_SIZE, token_hash) == 0) {
-      for (int i = 0; i < 32; i++) snprintf(token_hash_hex + i*2, 3, "%02x", token_hash[i]);
+  if (secret_set && cdsm_name_fingerprint("log", token_hash_hex) == 0) {
+      /* token_hash_hex est rempli par l'appel */
   } else {
       snprintf(token_hash_hex, sizeof(token_hash_hex), "unknown");
   }

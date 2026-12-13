@@ -6,7 +6,7 @@ AM_CPPFLAGS = -I$(top_srcdir)/include
 check_PROGRAMS = test_protocol torn_bench test_peers_race test_init_args \
 	test_token_listener test_init_fail_threads test_scan_local \
 	test_peers_scan test_cleanup_global test_token_liveness \
-	test_handshake_ratelimit
+	test_handshake_ratelimit test_keys test_sessions
 
 # Sans TESTS, 'make check' se contente de compiler les check_PROGRAMS sans les
 # lancer. test_protocol retourne 0 si tout passe, 1 sinon : c'est le critere
@@ -23,7 +23,8 @@ check_PROGRAMS = test_protocol torn_bench test_peers_race test_init_args \
 # du handshake de decouverte (D-13, limite de debit).
 TESTS = test_protocol test_peers_race test_init_args test_token_listener \
 	test_init_fail_threads test_scan_local test_peers_scan \
-	test_cleanup_global test_token_liveness test_handshake_ratelimit
+	test_cleanup_global test_token_liveness test_handshake_ratelimit \
+	test_keys test_sessions
 
 test_protocol_SOURCES = test_protocol.c
 test_protocol_CPPFLAGS = -I$(top_srcdir)/include
@@ -72,6 +73,14 @@ test_token_liveness_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
 test_handshake_ratelimit_SOURCES = test_handshake_ratelimit.c
 test_handshake_ratelimit_CPPFLAGS = -I$(top_srcdir)/include
 test_handshake_ratelimit_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
+
+test_keys_SOURCES = test_keys.c
+test_keys_CPPFLAGS = -I$(top_srcdir)/include
+test_keys_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
+
+test_sessions_SOURCES = test_sessions.c
+test_sessions_CPPFLAGS = -I$(top_srcdir)/include
+test_sessions_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
 
 torn_bench_SOURCES = torn_bench.c
 torn_bench_LDADD = -lz -lpthread

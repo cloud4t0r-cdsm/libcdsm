@@ -234,36 +234,28 @@ static void test_crc_corrompu(void) {
 /* ------------------------------------------------------------------ */
 
 static void test_derivation_d12(void) {
-    /* Secret etire deterministe pour le KAT (le vecteur epingle aussi le
-       sel normalise et le nombre d'iterations). */
-    check(cdsm_stretch_secret("CDSMTESTTOKEN", "10.0.0.0/24", 38000, cdsm_secret) == 0,
-          "stretch_secret OK", NULL);
-
-    unsigned char nonce[CDSM_NONCE_WIRE_SIZE];
+    /* Proto v6 : la clé/IV de trame dérive de la clé de SESSION, plus du
+       secret statique. On garde ici l'oracle de propriété D-12 : l'IV ne doit
+       pas être un préfixe de la clé, et l'AAD doit authentifier le header. */
+    unsigned char session[32], nonce[CDSM_NONCE_WIRE_SIZE];
+    for (int i = 0; i < 32; i++) session[i] = (unsigned char)(0xA0 ^ i);
     for (int i = 0; i < CDSM_NONCE_WIRE_SIZE; i++) nonce[i] = (unsigned char) i;
 
     unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE];
-    check(cdsm_derive_key(nonce, sizeof(nonce), key) == 0, "derive_key OK", NULL);
-    check(cdsm_derive_iv(nonce, sizeof(nonce), iv) == 0, "derive_iv OK", NULL);
+    check(cdsm_derive_frame_key(session, nonce, sizeof(nonce), key) == 0, "derive_frame_key OK", NULL);
+    check(cdsm_derive_frame_iv(session, nonce, sizeof(nonce), iv) == 0, "derive_frame_iv OK", NULL);
 
-    /* Oracle de propriete : l'IV ne doit pas etre un prefixe de la cle.
+    /* Oracle de propriété : l'IV ne doit pas etre un prefixe de la cle.
        Echoue avec l'ancienne derivation SHA256(nonce||token). */
     check(memcmp(iv, key, CDSM_AES_GCM_IV_SIZE) != 0,
           "D-12 : IV distinct du prefixe de la cle", NULL);
 
-    /* Vecteurs a reponse connue : PBKDF2(token, sel="...:10.0.0.0/24:38000",
-       600000) puis HKDF(sel=nonce, IKM=secret, labels cdsm-key-v3/cdsm-iv-v3).
-       Fige toute la chaine — KDF, sel, iterations, labels. */
-    static const unsigned char want_key[32] = {
-        0x02,0x1f,0xeb,0x0d,0xf5,0xbe,0xcd,0x58,0x2c,0x47,0x41,0x4f,
-        0x4e,0x25,0x15,0xf4,0xb3,0x52,0x79,0xbd,0x3b,0x77,0xf9,0x89,
-        0x8a,0xff,0xaa,0x87,0x25,0xbf,0x01,0x25
-    };
-    static const unsigned char want_iv[CDSM_AES_GCM_IV_SIZE] = {
-        0xed,0x3e,0xad,0xf7,0x8d,0x28,0xba,0xe3,0x27,0xe3,0xa7,0xa2
-    };
-    check(memcmp(key, want_key, sizeof(want_key)) == 0, "D-12 : cle = vecteur HKDF connu", NULL);
-    check(memcmp(iv, want_iv, sizeof(want_iv)) == 0, "D-12 : IV = vecteur HKDF connu", NULL);
+    /* Une autre session => une autre cle (séparation par session). */
+    unsigned char session2[32], key2[32];
+    memcpy(session2, session, sizeof(session2));
+    session2[0] ^= 0x01;
+    check(cdsm_derive_frame_key(session2, nonce, sizeof(nonce), key2) == 0 &&
+          memcmp(key, key2, sizeof(key)) != 0, "D-12/v6 : cle liee a la session", NULL);
 
     /* Aller-retour GCM complet avec les material derives. */
     unsigned char plain[256];
@@ -291,6 +283,9 @@ static void test_derivation_d12(void) {
         free(bad);
         free(cipher);
     }
+
+    /* Le secret statique n'est plus utilisé directement : le test D-13
+       ci-dessous couvre l'étirement et l'arbre de clés (test_keys). */
 }
 
 /* ------------------------------------------------------------------ */

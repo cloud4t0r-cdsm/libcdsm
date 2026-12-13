@@ -58,6 +58,12 @@ uint64_t cdsm_get_epoch(void);
 unsigned char *cdsm_compress_encrypt(const void *input, size_t input_len, size_t *cipher_len,
                                      const unsigned char *key, const unsigned char *iv,
                                      const unsigned char *aad, size_t aad_len);
+/* Proto v6 : compression et chiffrement séparés, pour chiffrer une seule
+   fois-compressé avec une clé de session par destinataire. */
+unsigned char *cdsm_compress(const void *input, size_t input_len, size_t *output_len);
+unsigned char *cdsm_encrypt(const void *plain, size_t plain_len, size_t *cipher_len,
+                            const unsigned char *key, const unsigned char *iv,
+                            const unsigned char *aad, size_t aad_len);
 unsigned char *cdsm_decrypt_uncompress(const void *cipher, size_t cipher_len, size_t *plain_len,
                                        const unsigned char *key, const unsigned char *iv,
                                        size_t original_len,
@@ -87,6 +93,12 @@ extern int port;
    HMAC jeton, noms de logs). Immuable apres init — pas protege par le
    rwlock. */
 extern unsigned char cdsm_secret[CDSM_SECRET_SIZE];
+
+/* Proto v6 (D-13) : sous-clés dérivées une fois au cdsm_init. Le secret
+   étiré n'est plus utilisé directement par les usages (handshake, jeton,
+   noms) : chaque usage a sa clé, et sa séparation de domaine. Immuables
+   après init ; effacées au cleanup. */
+extern cdsm_keys_t cdsm_keys;
 
 /* Identité d'instance de CE processus (16 octets aléatoires, générés au
    cdsm_init). Échangée lors du handshake : c'est ce qui permet à un pair de
