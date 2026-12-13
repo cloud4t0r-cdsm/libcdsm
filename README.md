@@ -84,21 +84,27 @@ Lancer deux nœuds de test sur un /24 local (ex : `192.168.1.0/24`).
   `cdsm_init` vérifie au pré-vol que `port`, `port+1` et `port+2` sont libres et
   retourne `NULL` sinon. Lancer `sample` deux fois de suite sur le même port échoue
   donc volontairement au second lancement.
-- Pour voir deux nœuds se synchroniser **sur une seule machine**, utilise le lab
-  netns (namespaces réseau) :
+- Pour voir deux nœuds se synchroniser **sur une seule machine**, utilise le
+  harnais d'intégration réseau (`tests/netns`) :
 
 ```sh
 cd build/tests/netns && ./run_tests.sh      # 10 scénarios, 25 assertions
+CDSM_LAB_MODE=loopback ./run_tests.sh       # sans privilege (CI Docker)
 ```
+
+  Le mode `netns` (namespaces réseau + veth) est choisi s'il est disponible ;
+  sinon le mode `loopback` épingle les nœuds sur `127.99.0.x` — aucun
+  privilège, fonctionne dans un conteneur standard. Détails :
+  `tests/netns/README.md`.
 
 Fuzzing du parseur de trame (transport, header crypto/GCM, aller-retour) :
 voir `tests/fuzz/README.md` (build libFuzzer + mode fichier). Boucle
 ASan+UBSan S1+S3 : `tests/netns/run_asan_loop.sh`.
 
 Sanitizers et installation, rejouables à la main et dans la CI (stage `test`) :
-`ci/asan.sh` (ASan/UBSan sur la suite unitaire, **9 PASS attendu**),
+`ci/asan.sh` (ASan/UBSan sur la suite unitaire, **12 PASS attendu**),
 `ci/tsan.sh` (TSan via clang — échoue explicitement si le runtime ne se lie pas,
-**9 PASS sans rapport attendu**) et `ci/install_check.sh` (`make install` dans
+**12 PASS sans rapport attendu**) et `ci/install_check.sh` (`make install` dans
 un staging temporaire + `pkg-config`, compilations **et exécutions** des deux
 formes d'inclusion `<libcdsm.h>` / `<cdsm/libcdsm.h>`).
 
@@ -1084,6 +1090,7 @@ Action:
 - **Quick wins 2026-11-27** : tri IP **numérique** (plus lexicographique) ; header `epoch`/`orig_size` authentifié en **AAD GCM** → **protocole v5**, montée coordonnée requise ; `perror` restants remplacés par `Log` ; backoff de jeton (pairs en échec sautés, `connect()` non bloquant, `fail_count` préservé entre scans) ; compteurs d'observabilité (snapshots envoyés/reçus, trames rejetées, échecs GCM, échos évités) journalisés au cleanup ; scénarios netns S9 (client muet, R-2) et contrôle d'écho R-10 dans S6 ; harnais de fuzzing `tests/fuzz`. Tests : `test_protocol` 48 assertions, `test_peers_scan` tri/backoff, netns 25/0.
 - **CI réelle 2026-12-11** : jobs `sanitizer-asan`, `sanitizer-tsan` (clang) et `install-check` en stage `test` ; scripts `ci/` (ASan, TSan, `make install` + pkg-config) ; les six rapports TSan fermés — atomiques C11 pour `cdsm_global_stop`, `stop_thread` et `listener_fd` (échange atomique du fd listener), lectures de `has_jeton` verrouillées dans les harnais. Baselines : ASan **9/0**, TSan **9/0 sans rapport**, `make check` **9/0**, netns **25/0**, boucle ASan S1+S3 **3 runs propres**. Pipelines **271–273** encore rouges sur `runner_system_failure` (démon Docker du runner `192.168.0.183:2375` non joignable), jobs de test `skipped`.
 - **Pipeline 275 (2026-12-11)** : runner réparé, `build-job` et `install-check-job` **success** ; quatre jobs de test rouges, corrigés ensuite : interposition `pthread_create` dans `test_init_fail_threads` (le conteneur CI en root n'applique pas `RLIMIT_NPROC`) ; course réelle sur `first_scan_done` lue hors verrou dans `update_ips` (R-35, TSan) ; job netns réparé via `ci/netns.sh` (paquet `iproute` sous Fedora, préflight userns avec **SKIP** explicite sur runner non privilégié). Baselines après correctif : `make check` **9/0**, ASan **9/0**, TSan **9/0 sans rapport**, netns **25/0**. **Pipeline 276 (`2f09468`) : VERT, 6/6 jobs `success`** (unit/ASan/TSan 9/0, install OK) ; le job netns passe par un **SKIP** explicite car le seccomp du runner refuse les user namespaces — les 25 scénarios netns restent validés localement.
+- **Protocoles v6/v7 et harnais sans privilège (2026-12-13)** : v6 (arbre de clés HKDF, handshake ECDHE-PSK X25519, snapshots chiffrés par session) et v7 (étirement Argon2id 64 MiB/t=3/p=1, sel KDF v2) ; `make check` **12/0**, ASan **12/0**, TSan **12/0**, netns **25/0**. Le job CI `netns` ne se saute plus : `ci/netns.sh` bascule en **mode loopback** quand les user namespaces sont refusés, et les 25 scénarios y passent aussi. Au passage, le pré-vol lie désormais les trois ports à l'IP locale (comme les listeners depuis D-1/8c), et un nœud n'enregistre plus de session avec lui-même.
 - Scan initial synchronisé dans `cdsm_init` (réduction latence de découverte).
 - Suppression de l'auto-initialisation « seul après premier scan » ; initialisation locale seulement après mutation réelle ou snapshot.
 - Incrément de l'epoch désormais effectué aussi en mode solo lors de la première mutation.

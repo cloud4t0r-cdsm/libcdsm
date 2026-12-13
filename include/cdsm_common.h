@@ -123,6 +123,12 @@ extern atomic_int cdsm_global_stop;
    benchmarks). Vaut 0 en usage normal ; mis à 1, Log() rend immédiatement. */
 extern int cdsm_log_silent;
 
+/* Harnais loopback (tests/netns sans user namespace) : lie un socket sortant
+   a CDSM_LAB_LOCAL_IP (port ephemere) pour que chaque noeud ait une IP source
+   distincte sur 127/8. Sans effet si la variable est absente ou invalide.
+   Jamais utilisee en production. */
+void cdsm_lab_bind_source(int fd);
+
 /* Prototypes threads internes (utilisés uniquement par libcdsm.c) */
 extern void* update_dsm(void*);
 extern void* update_shm(void*);

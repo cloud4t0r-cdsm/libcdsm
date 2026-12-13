@@ -11,6 +11,7 @@
 #include <sys/stat.h>
 #include <fcntl.h>
 #include <semaphore.h>
+#include <ctype.h>
 #include <pthread.h>
 #include <errno.h>
 #include <zlib.h>
@@ -172,11 +173,17 @@ static int cdsm_preflight_ports(const char *cl_cidr, int base_port) {
     if (cdsm_try_bind(local, base_port) != 0) {
         snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Port %d (réception SHM) déjà utilisé sur %s [%s] — un autre processus cdsm tourne-t-il sur ce port ?\n", base_port, local, strerror(errno));
         Log(LOG_ERR,buff); rc = -1;
-    } else if (cdsm_try_bind(NULL, base_port + 1) != 0) {
-        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Port %d (handshake) déjà utilisé [%s].\n", base_port + 1, strerror(errno));
+    /* Depuis D-1 (handshake) et 8c (jeton), ces deux listeners se lient à
+       l'IP locale du CIDR, pas à INADDR_ANY : le pre-vol doit tester ce qui
+       sera réellement lié. Tester INADDR_ANY était à la fois plus strict que
+       nécessaire (faux conflit avec un service sur une autre adresse locale)
+       et incompatible avec plusieurs nœuds sur des IP 127.x du même hôte
+       (mode loopback du harnais). */
+    } else if (cdsm_try_bind(local, base_port + 1) != 0) {
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Port %d (handshake) déjà utilisé sur %s [%s].\n", base_port + 1, local, strerror(errno));
         Log(LOG_ERR,buff); rc = -1;
-    } else if (cdsm_try_bind(NULL, base_port + 2) != 0) {
-        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Port %d (jeton) déjà utilisé [%s].\n", base_port + 2, strerror(errno));
+    } else if (cdsm_try_bind(local, base_port + 2) != 0) {
+        snprintf(buff,sizeof(buff),"[libcdsm.c][cdsm_init] Port %d (jeton) déjà utilisé sur %s [%s].\n", base_port + 2, local, strerror(errno));
         Log(LOG_ERR,buff); rc = -1;
     }
     free(local);
@@ -201,6 +208,26 @@ static void cdsm_release_owned_strings(void) {
 }
 
 // Fonction pour initialiser la mémoire partagée et démarrer le thread
+/* Nom du segment SHM. En usage normal : /cdsm_shm_<empreinte>_<port>.
+   Le harnais loopback (tests/netns sans user namespace) pose
+   CDSM_LAB_SHM_TAG pour que plusieurs noeuds partagent le meme /dev/shm sans
+   collision : le tag est restreint a [A-Za-z0-9_-] (32 max), toute autre
+   valeur etant ignoree. Jamais pose en production. */
+static void cdsm_build_shm_name(char *buf, size_t len, const char *fp, int p) {
+    const char *tag = getenv("CDSM_LAB_SHM_TAG");
+    char clean[33];
+    size_t n = 0;
+    if (tag) {
+        for (const char *q = tag; *q && n < sizeof(clean) - 1; q++) {
+            if (isalnum((unsigned char)*q) || *q == '_' || *q == '-')
+                clean[n++] = *q;
+        }
+    }
+    clean[n] = '\0';
+    if (n > 0) snprintf(buf, len, "/cdsm_shm_%s_%d_%s", fp, p, clean);
+    else       snprintf(buf, len, "/cdsm_shm_%s_%d", fp, p);
+}
+
 cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_port,size_t size) {
     char shm_name[BUFLEN1];
     char shm_fp[65];
@@ -359,7 +386,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
        n'y apparaît plus ; deux clusters de même token mais de ports distincts
        restent séparés, et l'identité de co-location (même secret + même port)
        est inchangée pour les nœuds correctement configurés. */
-    snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s_%d",shm_fp,cl_port);
+    cdsm_build_shm_name(shm_name, sizeof(shm_name), shm_fp, cl_port);
 
     /* calloc et non malloc : les champs pthread_t des threads non encore
        crees doivent valoir 0, sinon le label err_init appelle
@@ -695,7 +722,7 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
        encore disponible ici : il n'est effacé qu'en fin de cleanup.
        R-20 : ne rien construire si l'instance est absente. */
     if (shm_info && cdsm_secret_fingerprint(shm_fp) == 0) {
-        snprintf(shm_name,sizeof(shm_name),"/cdsm_shm_%s_%d",shm_fp,port);
+        cdsm_build_shm_name(shm_name, sizeof(shm_name), shm_fp, port);
         have_shm_name = 1;
     }
 

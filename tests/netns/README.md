@@ -1,9 +1,20 @@
-# Harnais d'intégration netns — libcdsm
+# Harnais d'intégration réseau — libcdsm
 
-Deux nœuds libcdsm dans deux *network namespaces* distincts, pour prouver le
-chemin réseau complet : découverte → handshake → jeton → chiffrement →
-convergence de la SHM, y compris après un redémarrage brutal et pendant une
-écriture intensive.
+Deux nœuds libcdsm sur deux IP distinctes, pour prouver le chemin réseau
+complet : découverte → handshake → jeton → chiffrement → convergence de la
+SHM, y compris après un redémarrage brutal et pendant une écriture intensive.
+
+Deux modes :
+
+- **netns** (défaut si les user namespaces sont disponibles) : deux *network
+  namespaces* reliés par veth, chacun avec un `/dev/shm` privé ;
+- **loopback** (repli sans privilège, utilisé en CI Docker) : les deux nœuds
+  tournent sur l'hôte, épinglés sur `127.99.0.1` / `127.99.0.2` (la route
+  loopback couvre tout `127/8`, donc ces adresses sont liables sans
+  `CAP_NET_ADMIN`). Les segments SHM sont suffixés par run
+  (`CDSM_LAB_SHM_TAG`) pour ne pas collisionner dans le `/dev/shm` partagé, et
+  chaque nœud lie ses sockets sortants à son IP (`CDSM_LAB_LOCAL_IP`) pour que
+  les pairs restent distinguables par IP source.
 
 ## Pourquoi des netns
 
@@ -19,13 +30,17 @@ Second bénéfice : chaque netns ne contient que `lo` + sa veth, donc
 
 ## Prérequis
 
-- Linux, user namespaces activées — **pas besoin d'être root**
-- `unshare`, `nsenter`, `ip`, `gcc`
+- **Mode netns** : Linux, user namespaces activées — pas besoin d'être root ;
+  `unshare`, `nsenter`, `ip`, `gcc`.
+- **Mode loopback** : gcc seulement (aucun privilège, aucun outil réseau).
 - la bibliothèque compilée (`../../build/src/.libs`)
 
-Le script se ré-exécute automatiquement dans `unshare -Ur`. Les veth sont
-créés *depuis* netns A : on ne peut pas créer de device dans un netns hérité
-(`RTNETLINK: Operation not permitted`), mais on peut y entrer puis opérer.
+Le mode est choisi automatiquement (`CDSM_LAB_MODE=auto`) : netns si
+`unshare -Ur` fonctionne, sinon loopback. Forçable avec
+`CDSM_LAB_MODE=netns|loopback`. En mode netns, le script se ré-exécute dans
+`unshare -Ur`. Les veth sont créés *depuis* netns A : on ne peut pas créer de
+device dans un netns hérité (`RTNETLINK: Operation not permitted`), mais on
+peut y entrer puis opérer.
 
 ## Usage
 
@@ -36,8 +51,11 @@ cd libcdsm/tests/netns
 CDSM_LAB_KEEP=1 ./run_tests.sh    # conserve le workdir pour inspection
 ```
 
-Variables : `CDSM_LAB_PORT` (9700), `CDSM_LAB_TOKEN` (CDSMTOKEN42),
-`CDSM_LAB_DIR`, `CDSM_LAB_LIBDIR`, `CDSM_LAB_BIN`, `CDSM_INIT_TIMEOUT_MS`.
+Variables : `CDSM_LAB_MODE` (`auto`), `CDSM_LAB_PORT` (9700),
+`CDSM_LAB_TOKEN` (CDSMTOKEN42), `CDSM_LAB_DIR`, `CDSM_LAB_LIBDIR`,
+`CDSM_LAB_BIN`, `CDSM_INIT_TIMEOUT_MS`. Knobs de la bibliothèque, posés
+uniquement par le harnais : `CDSM_LAB_LOCAL_IP` (IP locale épinglée, validée
+contre le CIDR) et `CDSM_LAB_SHM_TAG` (suffixe des noms de segment).
 
 Boucle ASan+UBSan (compile le lab instrumenté, rejoue S1+S3, garde les
 rapports) :
@@ -53,13 +71,16 @@ défaut qu'il cible (voir « Contre-preuves »).
 ## Topologie
 
 ```
-netns A                          netns B
-va 10.99.0.1/30  <-- veth -->  10.99.0.2/30 vb
-/dev/shm privé A                /dev/shm privé B
-CIDR 10.99.0.0/30, ports 9700 / 9701 / 9702
+mode netns                          mode loopback
+netns A            netns B          processus A            processus B
+10.99.0.1  <veth>  10.99.0.2        127.99.0.1   (lo)     127.99.0.2
+/dev/shm privé A   /dev/shm privé B /dev/shm partagé, segments suffixés
+CIDR 10.99.0.0/30                   CIDR 127.99.0.0/30
+ports 9700 / 9701 / 9702 (identiques, sur des IP distinctes)
 ```
 
-Le `/30` borné le scan à 4 adresses : rapide et déterministe.
+Le `/30` borne le scan à 4 adresses : rapide et déterministe. S7 utilise un
+CIDR séparé (10.98.0.0/24 ou 127.98.0.0/24) et un port décalé.
 
 ## L'agent (`cdsm_lab.c`)
 
@@ -136,11 +157,11 @@ de lectures non verrouillées qui voient un motif mélangé dans ces conditions.
 | **S10** | Mort du détenteur du jeton (R-3) : A est figé (SIGSTOP) alors que B attend le jeton ; après purge de A au scan, B doit se réattribuer le jeton. A est relancé (SIGCONT) avant S5. |
 | **S5** | Arrêt propre. **Doit rester le dernier** : il arrête les deux nœuds, sinon les scénarios suivants tourneraient avec des processus morts et leurs assertions seraient *vacuously* vraies. |
 
-## Résultats (2026-11-27)
+## Résultats (2026-12-13, v7)
 
 ```
-PASS : 25
-FAIL : 0
+mode netns    : PASS 25 / FAIL 0
+mode loopback : PASS 25 / FAIL 0
 ```
 
 Sous **ASan + UBSan** (binaire instrumenté, mêmes scénarios) : 13 PASS, **aucune
@@ -173,8 +194,9 @@ seulement le résultat — sinon il passerait aussi bien avec le seul timeout.
 
 ## Limites connues
 
-- **D-6 n'est pas exerçable** : `/dev/shm` est privé par nœud, donc un nœud ne
-  peut pas démonter le segment d'un pair local. Ce qui est vérifié en
+- **D-6 n'est pas exerçable** : en mode netns, `/dev/shm` est privé par nœud ;
+  en mode loopback, les noms sont suffixés par run. Dans les deux cas, un nœud
+  ne peut pas démonter le segment d'un pair local. Ce qui est vérifié en
   revanche : les noms sont dérivés du secret et du port
   (`cdsm_shm_<empreinte>_<port>`).
 - **Collision d'epoch** (nœud relancé qui écrit avant tout push alors que le

@@ -359,9 +359,12 @@ void* cdsm_handshake_listener_thread(void *arg) {
                     cdsm_hs_server_tag(eph_c, nonce_c, iid_c, tag_c,
                                        eph_s_pub, cdsm_local_iid, tag_s) == 0) {
                     char peer_ip[INET_ADDRSTRLEN];
-                    if (inet_ntop(AF_INET, &caddr.sin_addr, peer_ip, sizeof(peer_ip))) {
+                    if (inet_ntop(AF_INET, &caddr.sin_addr, peer_ip, sizeof(peer_ip)) &&
+                        memcmp(iid_c, cdsm_local_iid, CDSM_IID_SIZE) != 0) {
                         /* Stocker AVANT de répondre : le client peut émettre
-                           dès réception, le serveur doit déjà connaître la clé. */
+                           dès réception, le serveur doit déjà connaître la clé.
+                           Un self-handshake (même iid) n'a pas de session : en
+                           loopback il aurait la même IP source que les pairs. */
                         cdsm_sessions_store(peer_ip, iid_c, session);
                     }
                     unsigned char rsp[CDSM_HS_SERVER_SEND_SIZE];

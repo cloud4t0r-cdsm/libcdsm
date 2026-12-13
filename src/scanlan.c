@@ -166,6 +166,26 @@ char *find_local_ip_in_network_cidr(const char *lan_cidr)
     // Calcul partie réseau CIDR
     uint32_t partie_reseau = reseau_cidr.s_addr & masque_reseau;
 
+    /* Harnais loopback (tests/netns sans user namespace) : autorise
+       l'epinglage de l'IP locale sur une adresse du CIDR qui n'est pas
+       configuree sur une interface (ex. 127.99.0.1, couverte par la route
+       loopback). Validee contre le CIDR ; valeur hors reseau = ignoree.
+       Jamais posee en production. */
+    const char *forced = getenv("CDSM_LAB_LOCAL_IP");
+    if (forced && *forced) {
+        struct in_addr fa;
+        if (inet_pton(AF_INET, forced, &fa) == 1) {
+            uint32_t fh = ntohl(fa.s_addr);
+            uint32_t base = ntohl(reseau_cidr.s_addr) & masque_host;
+            uint64_t span = (prefixe == 0) ? (1ULL << 32)
+                          : (prefixe == 32 ? 1ULL : (1ULL << (32 - prefixe)));
+            if ((uint64_t)fh >= (uint64_t)base && (uint64_t)fh < (uint64_t)base + span) {
+                char *dup = strdup(forced);
+                if (dup) return dup;
+            }
+        }
+    }
+
     // Parcours des interfaces
     if (getifaddrs(&interfaces) == -1) {
         Log(LOG_ERR,"Erreur recuperation des interfaces réseau");
@@ -271,6 +291,9 @@ static int probe_ip(const char *ip, int port, int timeout_ms,
     serv_addr.sin_port   = htons(port + 1); /* handshake sur port+1 */
     if (inet_pton(AF_INET, ip, &serv_addr.sin_addr) <= 0) { close(sock); return 0; }
 
+    /* Harnais loopback : IP source distincte par noeud (no-op ailleurs). */
+    cdsm_lab_bind_source(sock);
+
     if (connect_timeout(sock, &serv_addr, timeout_ms) != 0) { close(sock); return 0; }
 
     /* Timeouts read/write pour ne pas bloquer après connexion */
@@ -347,7 +370,11 @@ static int probe_ip(const char *ip, int port, int timeout_ms,
         OPENSSL_cleanse(ss, sizeof(ss));
         return 0;
     }
-    cdsm_sessions_store(ip, iid_s, session);
+    /* Un noeud n'a jamais besoin d'une session avec lui-meme : en loopback,
+       le self-scan aurait la meme IP source que les pairs et ecraserait leur
+       cle. L'iid du serveur identifie l'identite de l'instance. */
+    if (memcmp(iid_s, cdsm_local_iid, CDSM_IID_SIZE) != 0)
+        cdsm_sessions_store(ip, iid_s, session);
 
     OPENSSL_cleanse(eph_priv, sizeof(eph_priv));
     OPENSSL_cleanse(ss, sizeof(ss));

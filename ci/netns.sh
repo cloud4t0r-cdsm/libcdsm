@@ -1,18 +1,36 @@
 #!/bin/sh
-# ci/netns.sh — tests d'integration netns en CI.
+# ci/netns.sh — tests d'integration reseau en CI.
 #
-# Prerequis de l'image : ip (iproute <-> iproute2 selon la distro), ping
-# (iputils <-> iputils-ping), unshare/nsenter (util-linux). Le harnais
-# tests/netns/run_tests.sh se re-execute sous `unshare -Ur`.
+# Deux modes, choisis par le harnais :
+#   - netns    : deux network namespaces relies par veth (prerequis : ip,
+#                ping, unshare, nsenter) ;
+#   - loopback : sans privilege, noeuds epingles sur 127.99.0.x et segments
+#                SHM suffixes. Fonctionne dans un runner Docker standard qui
+#                refuse unshare(CLONE_NEWUSER).
 #
-# Le runner GitLab docker standard interdit les user namespaces (le profil
-# seccomp par defaut refuse unshare(CLONE_NEWUSER)) : dans ce cas le job
-# saute les tests au lieu d'echouer sur un prerequis d'infrastructure.
+# Le runner GitLab Docker par defaut interdit les user namespaces (profil
+# seccomp) : au lieu de sauter les tests, on bascule en loopback. Pour
+# executer le mode netns, configurer le runner avec
+#   privileged = true  (ou security_opt = ["seccomp=unconfined"]).
 
 set -eu
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 cd "$ROOT"
+
+MODE="${CDSM_LAB_MODE:-auto}"
+if [ "$MODE" = "auto" ]; then
+    if unshare -Ur true >/dev/null 2>&1; then
+        MODE=netns
+    else
+        MODE=loopback
+    fi
+fi
+export CDSM_LAB_MODE="$MODE"
+echo "NETNS: mode $MODE"
+if [ "$MODE" = "loopback" ]; then
+    echo "NETNS: user namespaces indisponibles -> mode loopback sans privilege."
+fi
 
 missing_tools() {
     for tool in ip ping unshare nsenter; do
@@ -39,24 +57,20 @@ install_tools() {
     fi
 }
 
-if missing_tools; then
-    install_tools
-fi
-
-for tool in ip ping unshare nsenter; do
-    if ! command -v "$tool" >/dev/null 2>&1; then
-        echo "Outil netns manquant apres installation : $tool" >&2
-        exit 1
+# Les outils ne sont necessaires qu'au mode netns ; le mode loopback ne
+# demande que le compilateur (deja present dans l'image de build).
+if [ "$MODE" = "netns" ]; then
+    if missing_tools; then
+        install_tools
     fi
-done
-
-# Preflight : sans user namespace, le harnais ne peut pas s'isoler.
-if ! unshare -Ur true >/dev/null 2>&1; then
-    echo "NETNS: SKIP — user namespaces indisponibles dans ce runner." >&2
-    echo "NETNS: le profil seccomp Docker par defaut refuse unshare(CLONE_NEWUSER)." >&2
-    echo "NETNS: pour executer ces tests, configurer le runner runner2 avec" >&2
-    echo "NETNS:   privileged = true  (ou security_opt = [\"seccomp=unconfined\"])." >&2
-    exit 0
+    for tool in ip ping unshare nsenter; do
+        if ! command -v "$tool" >/dev/null 2>&1; then
+            echo "Outil netns manquant apres installation : $tool" >&2
+            echo "NETNS: bascule en mode loopback sans privilege." >&2
+            export CDSM_LAB_MODE=loopback
+            break
+        fi
+    done
 fi
 
 ./autoregenere.sh

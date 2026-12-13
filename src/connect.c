@@ -31,6 +31,17 @@ static int connect_timeout_ms(void) {
 }
 
 // Fonction pour établir une connexion avec un nœud distant
+void cdsm_lab_bind_source(int fd) {
+    const char *ip = getenv("CDSM_LAB_LOCAL_IP");
+    if (!ip || !*ip || fd < 0) return;
+    struct sockaddr_in a;
+    memset(&a, 0, sizeof(a));
+    a.sin_family = AF_INET;
+    a.sin_port = 0;
+    if (inet_pton(AF_INET, ip, &a.sin_addr) != 1) return;
+    (void)bind(fd, (struct sockaddr *)&a, sizeof(a));
+}
+
 int establish_connection(connection_info_t* conn_info, const char* ip, int port) {
     conn_info->sockfd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC, 0);
     if (conn_info->sockfd == -1) {
@@ -38,6 +49,8 @@ int establish_connection(connection_info_t* conn_info, const char* ip, int port)
         Log(LOG_ERR,buff);
         return -1;
     }
+    /* Harnais loopback : IP source distincte par noeud (no-op ailleurs). */
+    cdsm_lab_bind_source(conn_info->sockfd);
 
     memset(&conn_info->server_addr, 0, sizeof(conn_info->server_addr));
     conn_info->server_addr.sin_family = AF_INET;

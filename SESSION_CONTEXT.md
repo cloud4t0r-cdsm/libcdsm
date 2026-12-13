@@ -7,8 +7,9 @@ reste à faire.
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
 > INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12,
 > D-13 A+E + LIMITE DE DÉBIT + **PROTO V6** (arbre de clés, handshake
-> ECDHE-PSK, snapshots par session) + **PROTO V7** (Argon2id), R-1 à R-35,
-> ASan/TSan, INSTALL/PKG-CONFIG — FAITS, COMMITÉS, VALIDÉS.**
+> ECDHE-PSK, snapshots par session) + **PROTO V7** (Argon2id) + **HARNAIS
+> LOOPBACK** (netns en CI sans privilège), R-1 à R-35, ASan/TSan,
+> INSTALL/PKG-CONFIG — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : build `-Werror` **0 warning** ; `make check`
 > **12 PASS / 0 FAIL** ; **ASan 12/0** ; **TSan 12/0 sans rapport** ; netns
 > **25 PASS / 0 FAIL**.
@@ -82,7 +83,8 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `5f4d1d4` | CI réelle : jobs ASan/TSan/install, scripts `ci/`, atomiques TSan R-31 à R-34 |
 | `b71ce70` | D-13 limite de débit : quota handshake par IP source, oracle `test_handshake_ratelimit` |
 | `1e01263` | **Proto v6** : arbre de clés HKDF, handshake ECDHE-PSK X25519, snapshots chiffrés par session, oracles `test_keys` / `test_sessions` |
-| ce commit | **Proto v7** : étirement Argon2id (64 MiB, t=3, p=1), sel KDF v2, KATs rebasés |
+| `33f2921` | **Proto v7** : étirement Argon2id (64 MiB, t=3, p=1), sel KDF v2, KATs rebasés |
+| ce commit | Harnais loopback (netns sans privilège), pré-vol sur l'IP locale, pas de session avec soi-même, `ci/netns.sh` sans SKIP |
 
 ---
 
@@ -1087,12 +1089,11 @@ netns **25/0** ; `ci/install_check.sh` **RC=0** ; `shellcheck` des scripts
 `sanitizer-asan-job` (386), `sanitizer-tsan-job` (387), `install-check-job`
 (388). Traces vérifiées : unit **9/0**, ASan **9/0**, TSan **9/0** sans
 `ThreadSanitizer` rapporté, `install` OK. **Réserve explicite** : le job netns
-est vert parce que `ci/netns.sh` détecte que le profil seccomp Docker du runner
-refuse `unshare(CLONE_NEWUSER)` et affiche **NETNS: SKIP** (sortie 0) ; les
-**25 scénarios netns n'ont donc pas tourné en CI**, seulement en local. Pour
-les faire tourner, le runner doit être configuré avec `privileged = true` ou
-`security_opt = ["seccomp=unconfined"]` (choix d'infrastructure, non appliqué
-ici).
+était vert parce que `ci/netns.sh` détectait que le profil seccomp Docker du
+runner refuse `unshare(CLONE_NEWUSER)` et affichait **NETNS: SKIP** (sortie 0) ;
+les **25 scénarios netns ne tournaient donc pas en CI**, seulement en local.
+**Levée le 2026-12-13** : `ci/netns.sh` bascule en **mode loopback** sans
+privilège et les 25 scénarios y passent — voir §2ac.
 
 ### z) D-13 — limite de débit du handshake de découverte
 
@@ -1223,6 +1224,46 @@ identique à `openssl kdf ... ARGON2ID`). `test_keys` fige les sous-clés.
 
 **Validation (2026-12-13)** : build `-Werror` 0 warning ; `make check` 12/0 ;
 ASan 12/0 ; TSan (clang) 12/0 ; netns 25/0.
+
+---
+
+### ac) Harnais loopback — netns en CI sans privilège (2026-12-13)
+
+Le job CI `netns` était vert par **SKIP** : le seccomp du runner Docker refuse
+`unshare(CLONE_NEWUSER)`. Le harnais a désormais un **mode loopback** qui ne
+demande aucun privilège : les nœuds sont épinglés sur `127.99.0.1`/`.2` (la
+route loopback couvre tout `127/8`), le `/dev/shm` est partagé et les segments
+sont suffixés par run. **`ci/netns.sh` bascule automatiquement en loopback**
+quand les userns sont refusés : les 25 scénarios tournent en CI standard.
+
+Deux knobs de bibliothèque, posés **uniquement par le harnais** :
+`CDSM_LAB_LOCAL_IP` (IP locale épinglée, validée contre le CIDR dans
+`find_local_ip_in_network_cidr`) et `CDSM_LAB_SHM_TAG` (suffixe des noms de
+segment, restreint à `[A-Za-z0-9_-]`).
+
+Deux corrections de bibliothèque révélées par le mode loopback, utiles en
+production :
+
+1. **Pré-vol cohérent avec les binds réels.** `cdsm_preflight_ports` testait
+   `port+1` et `port+2` sur `INADDR_ANY`, alors que les listeners handshake
+   (D-1) et jeton (8c) se lient à l'IP locale. Tester `INADDR_ANY` produisait
+   un faux conflit avec tout service sur une autre adresse locale, et rendait
+   deux nœuds du même hôte (IP 127.x distinctes) impossibles. Les trois ports
+   sont désormais testés sur l'IP locale.
+2. **Pas de session avec soi-même.** En loopback, le self-scan a la même IP
+   source que les pairs (`127.0.0.1`) : sa session écrasait celle du pair et
+   faisait échouer le déchiffrement des snapshots (reproduit : S9,
+   « déchiffrement impossible avec les sessions de 127.0.0.1 »). Le serveur
+   handshake ne stocke plus de session si `iid_c == cdsm_local_iid`, et le
+   client ne stocke pas si `iid_s == cdsm_local_iid`. En complément, chaque
+   nœud lie ses sockets sortants à `CDSM_LAB_LOCAL_IP` (helper
+   `cdsm_lab_bind_source`), pour que les pairs restent distinguables par IP
+   source même à plus de deux nœuds.
+
+**Validation** : mode loopback **25/0**, mode netns **25/0** (régressions),
+`make check` 12/0. Contre-preuves existantes inchangées (S7 vérifie le bind
+uniquement sur l'IP canonique ; sans le correctif D-1, la sonde sur l'alias
+répond).
 
 ---
 
@@ -1361,19 +1402,26 @@ gcc -g -O1 -fsanitize=address,undefined -DHAVE_CONFIG_H -Ibuild -Iinclude -Isrc 
     -lssl -lcrypto -lz -lpthread && /tmp/test_peers_race
 ```
 
-### `tests/netns` — intégration sur netns
+### `tests/netns` — intégration réseau (netns ou loopback)
 
 ```sh
-cd build/tests/netns && ./run_tests.sh     # 25 PASS / 0 FAIL attendu, ~3 min
+cd build/tests/netns && ./run_tests.sh                 # auto : netns si possible
+CDSM_LAB_MODE=loopback ./run_tests.sh                  # sans privilège (CI)
+CDSM_LAB_MODE=netns ./run_tests.sh                     # force les namespaces
 ```
+
+Deux modes, même suite et mêmes assertions : **netns** (veth + `/dev/shm`
+privé, user namespaces) et **loopback** (nœuds sur `127.99.0.x`, `/dev/shm`
+partagé avec segments suffixés, sockets sortants liés à l'IP locale). Détails
+et prérequis : `tests/netns/README.md` et §2ac.
 
 10 scénarios : convergence (S1), pureté de topologie (S2), redémarrage rapide
 (S3), contrôle scan intermédiaire (S4), lecture déchirée + écho (S6), alias
 locaux (S7), tailles SHM différentes (S8), client muet sur le listener de
 données (S9), mort du détenteur du jeton (S10), arrêt propre (S5).
-**Baseline courante : 25 PASS / 0 FAIL** — l'échec S3 observé pendant une
-session était un bug du harnais (grep sur un nom de log en clair, cassé par
-D-11), corrigé en `f25bcfa`, voir §2o.
+**Baseline courante : 25 PASS / 0 FAIL dans les deux modes** (2026-12-13) —
+l'échec S3 observé pendant une session était un bug du harnais (grep sur un nom
+de log en clair, cassé par D-11), corrigé en `f25bcfa`, voir §2o.
 S5 **doit rester dernier** : il arrête les nœuds, sinon les scénarios suivants
 tourneraient avec des processus morts et leurs assertions seraient *vacuously*
 vraies.
@@ -1412,7 +1460,7 @@ A servi à reproduire le heap-UAF S3.1 sur `d8c4fef` (R-14) et à vérifier
 | `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **12 PASS / 0 FAIL** |
 | `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **12/0, aucun rapport** |
 | `ci/install_check.sh` | `make install DESTDIR=` staging + `pkg-config`, deux formes d'inclusion | **RC=0**, versions consommées |
-| `ci/netns.sh` | prerequis netns par distro (`ip`/`ping`/`unshare`/`nsenter`), préflight userns, puis harnais netns | **25/0** local ; **SKIP** explicite sur runner sans userns |
+| `ci/netns.sh` | netns si userns disponibles (outils par distro), sinon **loopback** sans privilège | **25/0** dans les deux modes ; plus de SKIP |
 
 Jobs `.gitlab-ci.yml` : `sanitizer-asan-job`, `sanitizer-tsan-job`
 (installe clang si absent) et `install-check-job`, stage `test`, main + MR.
@@ -1559,7 +1607,7 @@ cd /home/brunets/BUILD/CDSM/libcdsm
 make clean-build 2>/dev/null      # repartir de zéro si build/ existe
 ./autoregenere.sh                 # autoreconf + configure + make dans build/
 cd build && make check            # 12 PASS / 0 FAIL attendu
-cd tests/netns && ./run_tests.sh  # 25 PASS / 0 FAIL attendu
+cd tests/netns && ./run_tests.sh  # 25 PASS / 0 FAIL attendu (netns ou loopback)
 cd /home/brunets/BUILD/CDSM/libcdsm
 ./ci/asan.sh                      # ASan+UBSan, 12/0 attendu
 ./ci/tsan.sh                      # TSan (clang), 12/0 sans rapport

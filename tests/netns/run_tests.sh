@@ -2,8 +2,14 @@
 # =============================================================================
 #  Harnais d'integration libcdsm sur netns
 # =============================================================================
-#  Deux noeuds libcdsm dans deux network namespaces distincts, relies par une
-#  paire veth, chacun avec un /dev/shm PRIVE (mount namespace + tmpfs).
+#  Deux modes :
+#    - netns (defaut si disponible) : deux network namespaces relies par une
+#      paire veth, chacun avec un /dev/shm prive (mount namespace + tmpfs) ;
+#    - loopback (repli sans privilege, pour la CI Docker standard) : les deux
+#      noeuds tournent sur l'hote, epingles sur des IP 127.99.0.x (la route
+#      loopback couvre tout 127/8, donc bindable sans CAP_NET_ADMIN) et leurs
+#      segments SHM sont suffixes (CDSM_LAB_SHM_TAG) pour ne pas collisionner
+#      dans le /dev/shm partage. Selection : CDSM_LAB_MODE=netns|loopback|auto.
 #
 #  Pourquoi le /dev/shm prive : les noms de segments POSIX sont globaux a la
 #  machine. Sans isolation, les deux noeuds partageraient le meme segment et la
@@ -22,7 +28,8 @@
 #  adresses dans le CIDR : c'est le scenario dedie S7, avec son propre netns
 #  et deux adresses, qui le couvre.
 #
-#  Prerequis :root NON requis (user namespace), ip, unshare, nsenter.
+#  Prerequis : root NON requis. Mode netns : ip, unshare, nsenter. Mode
+#  loopback (repli automatique sans user namespace) : gcc seulement.
 #  Usage     : ./run_tests.sh [scenario...]
 #              (sans argument = tous les scenarios)
 # =============================================================================
@@ -31,7 +38,6 @@ set -u
 HERE="$(cd "$(dirname "$0")" && pwd)"
 LIBDIR="${CDSM_LAB_LIBDIR:-$(cd "$HERE/../../src/.libs" 2>/dev/null && pwd)}"
 WORK="${CDSM_LAB_DIR:-/tmp/cdsm-netns-lab.$$}"
-CIDR="10.99.0.0/30"
 PORT="${CDSM_LAB_PORT:-9700}"
 TOKEN="${CDSM_LAB_TOKEN:-CDSMTOKEN42}"
 NODE_BIN="${CDSM_LAB_BIN:-$WORK/cdsm_lab}"
@@ -39,10 +45,27 @@ SCAN_MS="${CDSM_LAB_SETTLE_MS:-1500}"   # marge apres un evenement
 
 PASS=0; FAIL=0; FAILED_NAMES=""
 
-# --- re-execution dans un user namespace -------------------------------------
-if [ "${CDSM_LAB_IN_NS:-0}" != "1" ]; then
-    exec unshare -Ur env CDSM_LAB_IN_NS=1 CDSM_LAB_LIBDIR="$LIBDIR" \
-        CDSM_LAB_DIR="$WORK" CDSM_LAB_BIN="$NODE_BIN" \
+# --- choix du mode ------------------------------------------------------------
+MODE="${CDSM_LAB_MODE:-auto}"
+if [ "$MODE" = "auto" ]; then
+    if unshare -Ur true >/dev/null 2>&1; then MODE=netns; else MODE=loopback; fi
+fi
+case "$MODE" in netns|loopback) ;; *) echo "CDSM_LAB_MODE invalide : $MODE" >&2; exit 2 ;; esac
+
+RUNID="$$-$(date +%s)"
+
+if [ "$MODE" = "netns" ]; then
+    CIDR="10.99.0.0/30"; IP_A="10.99.0.1"; IP_B="10.99.0.2"
+    CIDR_RE='^10\.99\.0\.[0-3]$'
+else
+    CIDR="127.99.0.0/30"; IP_A="127.99.0.1"; IP_B="127.99.0.2"
+    CIDR_RE='^127\.99\.0\.[0-9]+$'
+fi
+
+# --- re-execution dans un user namespace (mode netns seulement) ---------------
+if [ "$MODE" = "netns" ] && [ "${CDSM_LAB_IN_NS:-0}" != "1" ]; then
+    exec unshare -Ur env CDSM_LAB_IN_NS=1 CDSM_LAB_MODE=netns \
+        CDSM_LAB_LIBDIR="$LIBDIR" CDSM_LAB_DIR="$WORK" CDSM_LAB_BIN="$NODE_BIN" \
         CDSM_LAB_PORT="$PORT" CDSM_LAB_TOKEN="$TOKEN" \
         CDSM_LAB_KEEP="${CDSM_LAB_KEEP:-0}" \
         CDSM_LAB_SETTLE_MS="$SCAN_MS" "$0" "$@"
@@ -54,8 +77,14 @@ info() { printf '   %s\n' "$*"; }
 ok()   { PASS=$((PASS+1)); printf '   \033[32mPASS\033[0m %s\n' "$*"; }
 ko()   { FAIL=$((FAIL+1)); FAILED_NAMES="$FAILED_NAMES\n     - $*"; printf '   \033[31mFAIL\033[0m %s\n' "$*"; }
 
-a() { nsenter --net="/proc/$APID/ns/net" -- "$@"; }
-b() { nsenter --net="/proc/$BPID/ns/net" -- "$@"; }
+if [ "$MODE" = "netns" ]; then
+    a() { nsenter --net="/proc/$APID/ns/net" -- "$@"; }
+    b() { nsenter --net="/proc/$BPID/ns/net" -- "$@"; }
+else
+    # Mode loopback : les noeuds sont des processus de l'hote.
+    a() { "$@"; }
+    b() { "$@"; }
+fi
 
 wait_for() {  # fichier motif timeout_s  -> 0 si trouve
     local f=$1 pat=$2 t=$3 i=0
@@ -89,6 +118,12 @@ wait_for_glob() {  # repertoire motif timeout_s [baseline]  -> 0 si occurrence n
 
 # --- topologie ---------------------------------------------------------------
 topo_up() {
+    if [ "$MODE" = "loopback" ]; then
+        # 127/8 est deja local : rien a creer, les IP 127.99.0.x sont
+        # bindables sans privilege et joignables entre elles.
+        APID=""; BPID=""
+        return 0
+    fi
     unshare -n sleep 1200 & APID=$!
     unshare -n sleep 1200 & BPID=$!
     sleep 0.4
@@ -112,6 +147,11 @@ topo_down() {
 cleanup() {
     topo_down
     node_kill A KILL; node_kill B KILL
+    # Mode loopback : segments SHM suffixes par RUNID, a effacer explicitement
+    # (le /dev/shm est partage avec l'hote).
+    if [ "$MODE" = "loopback" ]; then
+        rm -f /dev/shm/*"$RUNID"* 2>/dev/null || true
+    fi
     [ "${CDSM_LAB_KEEP:-0}" = "1" ] && printf '\n   (workdir conserve : %s)\n' "$WORK"
     [ "${CDSM_LAB_KEEP:-0}" != "1" ] && rm -rf "$WORK"
     return 0
@@ -134,11 +174,19 @@ node_start() {   # node_start <A|B> <args agent...>
     # FIFO detruit et l'agent est tue par SIGPIPE a sa premiere lecture.
     eval "exec $fd<&-"
 
-    nsenter --net="/proc/$anchor/ns/net" -- \
-        unshare -m --propagation private -- \
-        sh -c 'mount -t tmpfs -o size=64m tmpfs /dev/shm && cd "$1" && shift && exec "$@"' \
-        _ "$dir" "$NODE_BIN" "$@" \
-        <"$fifo" >"$dir/node.log" 2>&1 &
+    if [ "$MODE" = "netns" ]; then
+        nsenter --net="/proc/$anchor/ns/net" -- \
+            unshare -m --propagation private -- \
+            sh -c 'mount -t tmpfs -o size=64m tmpfs /dev/shm && cd "$1" && shift && exec "$@"' \
+            _ "$dir" "$NODE_BIN" "$@" \
+            <"$fifo" >"$dir/node.log" 2>&1 &
+    else
+        local vip
+        case $lbl in A) vip=$IP_A ;; B) vip=$IP_B ;; esac
+        sh -c 'dir=$1; vip=$2; tag=$3; shift 3; cd "$dir" && exec env CDSM_LAB_LOCAL_IP="$vip" CDSM_LAB_SHM_TAG="$tag" "$@"' \
+            _ "$dir" "$vip" "$RUNID-$lbl" "$NODE_BIN" "$@" \
+            <"$fifo" >"$dir/node.log" 2>&1 &
+    fi
     eval "NODE_PID_$lbl=\$!"
     disown $! 2>/dev/null || true   # les noeuds doivent survivre a la fin du harnais
 
@@ -197,7 +245,7 @@ last_word() {  # last_word <A|B> -> 0x.... ou "-"
 sc_basic() {
     say "S1 - convergence de base (2 noeuds, reseaux distincts)"
     if ! topo_up; then ko "S1 topologie (creation netns/veth)"; return; fi
-    ok "topologie etablie (10.99.0.1 <-> 10.99.0.2)"
+    ok "topologie etablie ($IP_A <-> $IP_B)"
 
     node_start A "$CIDR" "$PORT" A "$TOKEN"
     sleep 1
@@ -217,7 +265,7 @@ sc_basic() {
     local phantom
     phantom=$(cat "$WORK"/*/libcdsmlog_*.log "$WORK"/*/libcdsmlog_*.err 2>/dev/null \
               | grep -oE '\b([0-9]{1,3}\.){3}[0-9]{1,3}\b' \
-              | sort -u | grep -vE '^10\.99\.0\.[0-3]$' || true)
+              | sort -u | grep -vE "$CIDR_RE" || true)
     if [ -z "$phantom" ]; then
         ok "aucune IP hors CIDR dans les logs (pas d'alias 127.x fantome)"
     else
@@ -259,7 +307,7 @@ sc_fast_restart() {
     # Ligne de base : une ligne "initialiser" d'AVANT le crash ne prouve pas
     # que A a detecte la nouvelle iid. On exige une occurrence nouvelle.
     local base_init
-    base_init=$(count_glob "$WORK/A" 'initialiser : 10')
+    base_init=$(count_glob "$WORK/A" "initialiser : $IP_B")
     node_kill B KILL
     sleep 0.3
     node_start B "$CIDR" "$PORT" B "$TOKEN"     # relance < 1 s apres le crash
@@ -296,7 +344,7 @@ sc_fast_restart() {
     # (libcdsmlog_<sha256>.log), plus le token en clair — un grep sur
     # "libcdsmlog_$TOKEN.log" ne trouvait jamais le fichier et faisait
     # échouer l'assertion de facon deterministe (fausse cause du S3 « instable »).
-    if wait_for_glob "$WORK/A" 'initialiser : 10' 20 "$base_init"; then
+    if wait_for_glob "$WORK/A" "initialiser : $IP_B" 20 "$base_init"; then
         ok "A a detecte le redemarrage de B par changement d'iid (nouvelle ligne apres relance)"
     else
         ko "A n'a pas re-enfile B : la detection par iid ne semble pas avoir joue"
@@ -436,7 +484,7 @@ sc_silent_listener() {
     # 30 s > fenêtre de test (12 s) : sans timeout de lecture, A resterait
     # bloqué au-delà de la fenêtre et S9 échouerait au lieu de passer au
     # moment où le client rend la main.
-    a "$HOLD" 10.99.0.1 "$PORT" 30 >"$WORK/silent.log" 2>&1 &
+    a "$HOLD" "$IP_A" "$PORT" 30 >"$WORK/silent.log" 2>&1 &
     local hold_pid=$!
     local t0=$SECONDS
     while [ $((SECONDS-t0)) -lt 5 ]; do
@@ -449,7 +497,7 @@ sc_silent_listener() {
         wait "$hold_pid" 2>/dev/null || true
         return
     fi
-    info "client muet connecte a 10.99.0.1:$PORT"
+    info "client muet connecte a $IP_A:$PORT"
     sleep 1   # laisser A accepter et se bloquer sur l'en-tete
 
     # Valeur unique pour ce scenario (S1/S3/S4/S6 utilisent d'autres mots).
@@ -568,31 +616,43 @@ sc_token_holder_death() {
 #      laquelle le noeud ecoute doit accepter la connexion.
 sc_alias_self() {
     say "S7 - auto-enregistrement sur alias local (cible D-1)"
-    local W7="$WORK/S7" CIDR7="10.98.0.0/24"
-    local IP_A="10.98.0.1" IP_B="10.98.0.7" PORT7=$((PORT + 100))
+    local W7="$WORK/S7" CIDR7 IP7_A IP7_B
     local PROBE="$WORK/conn_probe"
+    local PORT7=$((PORT + 100))
+    if [ "$MODE" = "netns" ]; then
+        CIDR7="10.98.0.0/24"; IP7_A="10.98.0.1"; IP7_B="10.98.0.7"
+    else
+        CIDR7="127.98.0.0/24"; IP7_A="127.98.0.1"; IP7_B="127.98.0.7"
+    fi
 
     if [ ! -x "$PROBE" ]; then
         gcc -O1 -Wall -Wextra -o "$PROBE" "$HERE/conn_probe.c" \
             || { ko "compilation de conn_probe"; return; }
     fi
 
-    # netns dedie : ce scenario est autonome et ne doit pas dependre de S1
-    unshare -n sleep 900 & local p7=$!
-    sleep 0.4
-    local c7="nsenter --net=/proc/$p7/ns/net --"
-    $c7 ip link set lo up >/dev/null 2>&1
-    $c7 ip link add v7 type dummy >/dev/null 2>&1 || \
-        $c7 ip link add v7 type veth peer name v7p >/dev/null 2>&1
-    if ! $c7 ip addr add "$IP_A"/24 dev v7 >/dev/null 2>&1; then
-        ko "S7 : impossible d ajouter $IP_A"; kill -9 $p7 2>/dev/null; return
+    local p7="" c7=""
+    if [ "$MODE" = "netns" ]; then
+        # netns dedie : ce scenario est autonome et ne doit pas dependre de S1
+        unshare -n sleep 900 & p7=$!
+        sleep 0.4
+        c7="nsenter --net=/proc/$p7/ns/net --"
+        $c7 ip link set lo up >/dev/null 2>&1
+        $c7 ip link add v7 type dummy >/dev/null 2>&1 || \
+            $c7 ip link add v7 type veth peer name v7p >/dev/null 2>&1
+        if ! $c7 ip addr add "$IP7_A"/24 dev v7 >/dev/null 2>&1; then
+            ko "S7 : impossible d ajouter $IP7_A"; kill -9 $p7 2>/dev/null; return
+        fi
+        $c7 ip link set v7 up >/dev/null 2>&1
+        # seconde adresse de la MEME machine, dans le meme CIDR : c'est l'alias
+        if ! $c7 ip addr add "$IP7_B"/24 dev v7 >/dev/null 2>&1; then
+            ko "S7 : impossible d ajouter l alias $IP7_B"; kill -9 $p7 2>/dev/null; return
+        fi
+    else
+        # Loopback : les deux adresses sont couvertes par 127/8 ; l'alias
+        # n'est pas configure mais reste joignable si un listener binde large.
+        info "mode loopback : $IP7_A et $IP7_B couvertes par la route 127/8"
     fi
-    $c7 ip link set v7 up >/dev/null 2>&1
-    # seconde adresse de la MEME machine, dans le meme CIDR : c'est l'alias
-    if ! $c7 ip addr add "$IP_B"/24 dev v7 >/dev/null 2>&1; then
-        ko "S7 : impossible d ajouter l alias $IP_B"; kill -9 $p7 2>/dev/null; return
-    fi
-    info "noeud unique, deux adresses dans $CIDR7 : $IP_A et $IP_B"
+    info "noeud unique, deux adresses dans $CIDR7 : $IP7_A et $IP7_B"
 
     mkdir -p "$W7"
     # stdin DOIT rester ouvert : l'agent cdsm_lab lit ses commandes sur stdin et
@@ -601,10 +661,16 @@ sc_alias_self() {
     # alors mesurerait un noeud mort. D'ou le FIFO, comme pour A et B.
     local fifo7="$W7/cmd"
     rm -f "$fifo7"; mkfifo "$fifo7"
-    $c7 unshare -m --propagation private -- \
-        sh -c 'mount -t tmpfs -o size=64m tmpfs /dev/shm && cd "$1" && shift && exec "$@"' \
-        _ "$W7" "$NODE_BIN" "$CIDR7" "$PORT7" S7 "$TOKEN" \
-        <"$fifo7" >"$W7/node.log" 2>&1 &
+    if [ "$MODE" = "netns" ]; then
+        $c7 unshare -m --propagation private -- \
+            sh -c 'mount -t tmpfs -o size=64m tmpfs /dev/shm && cd "$1" && shift && exec "$@"' \
+            _ "$W7" "$NODE_BIN" "$CIDR7" "$PORT7" S7 "$TOKEN" \
+            <"$fifo7" >"$W7/node.log" 2>&1 &
+    else
+        sh -c 'dir=$1; vip=$2; tag=$3; shift 3; cd "$dir" && exec env CDSM_LAB_LOCAL_IP="$vip" CDSM_LAB_SHM_TAG="$tag" "$@"' \
+            _ "$W7" "$IP7_A" "$RUNID-S7" "$NODE_BIN" "$CIDR7" "$PORT7" S7 "$TOKEN" \
+            <"$fifo7" >"$W7/node.log" 2>&1 &
+    fi
     local npid=$!
     disown $npid 2>/dev/null || true
     # Rouvrir en ecriture SEULEMENT apres le lancement, sinon l'ouverture
@@ -649,7 +715,7 @@ sc_alias_self() {
     probe_single_bind() {   # probe_single_bind <libelle> <port>
         local lbl=$1 p=$2
         listening=""
-        for ip in "$IP_A" "$IP_B"; do
+        for ip in "$IP7_A" "$IP7_B"; do
             # La sonde DOIT tourner dans le net namespace : lancee depuis
             # l'exterieur, elle n'atteint pas le noeud (le namespace est clos) et
             # le test jugerait un listener parfaitement sain de casse.
@@ -662,7 +728,7 @@ sc_alias_self() {
         if [ -z "$listening" ]; then
             ko "[$lbl] ne repond sur aucune adresse : test non concluant (listener casse ?)"
             dump_node_dir "$W7"
-        elif [ "$listening" = "$IP_A $IP_B" ]; then
+        elif [ "$listening" = "$IP7_A $IP7_B" ]; then
             ko "[$lbl] repond sur les DEUX adresses locales : bind trop large (INADDR_ANY)"
             dump_node_dir "$W7"
         else
@@ -674,8 +740,10 @@ sc_alias_self() {
 
     kill -9 "$npid" 2>/dev/null; disown "$npid" 2>/dev/null || true
     wait "$npid" 2>/dev/null || true
-    kill -9 "$p7" 2>/dev/null; disown "$p7" 2>/dev/null || true
-    wait "$p7" 2>/dev/null || true
+    if [ -n "$p7" ]; then
+        kill -9 "$p7" 2>/dev/null; disown "$p7" 2>/dev/null || true
+        wait "$p7" 2>/dev/null || true
+    fi
     exec 7>&- 2>/dev/null || true
 }
 
@@ -740,7 +808,8 @@ sc_cleanup_shutdown() {
     else
         ok "arret propre (semaphore nommage + segment liberes par chaque noeud)"
     fi
-    info "note : /dev/shm est prive par noeud ici, donc l'effet croise de D-6"
+    info "note : en mode netns, /dev/shm est prive par noeud ; en loopback les"
+    info "       segments sont suffixes par RUNID. L'effet croise de D-6"
     info "       (shm_unlink par un pair local) n'est pas exercible dans ce harnais."
     info "       Ce qui l'est en revanche : les noms portent desormais le port"
     info "       (cdsm_shm_<empreinte-du-secret>_<port>), donc deux clusters de meme token"
@@ -751,6 +820,7 @@ sc_cleanup_shutdown() {
 main() {
     mkdir -p "$WORK" || exit 1
     say "preparation"
+    info "mode     : $MODE"
     info "workdir  : $WORK"
     info "libdir   : $LIBDIR"
     info "node_bin : $NODE_BIN"
