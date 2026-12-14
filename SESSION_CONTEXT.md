@@ -14,6 +14,8 @@ reste à faire.
 > **13 PASS / 0 FAIL** ; **ASan 13/0** ; **TSan 13/0 sans rapport** ; netns
 > **25 PASS / 0 FAIL** (netns et loopback). Relecture handshake v7 : HS-1,
 > HS-3, HS-4 et HS-5 corrigés ; HS-2 documenté comme résidu assumé (§2ad).
+> **F-1 M1 fait** : hook de merge `cdsm_set_merge_fn` dans `libcdsm` (§2ae),
+> agent cbash relié au transport, convergence LWW multi-nœuds testée.
 > (Rejouée le 2026-12-11 : ASan 3× d'affilée 9/0 ; boucle ASan S1+S3
 > **3 runs / 0 rapport** ; CI ASan/TSan/install rejouée depuis un clone frais
 > simulé — les trois scripts RC=0.)
@@ -88,6 +90,7 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `89f22e7` | Harnais loopback (netns sans privilège), pré-vol sur l'IP locale, pas de session avec soi-même, `ci/netns.sh` sans SKIP |
 | `561e27c` | Relecture handshake v7 : HS-1 deadline absolue + concurrence (`poll`, 16 emplacements), HS-3 `EINTR` client, oracle `test_handshake_slow` |
 | `9edb6c1` | Relecture handshake v7 : HS-4 `OPENSSL_cleanse` dans HKDF/HMAC, HS-5 commentaires/logs Argon2id ; HS-2 documenté résidu assumé |
+| `d8ef744` | F-1 M1 : hook de merge `cdsm_set_merge_fn` dans `libcdsm`, fusion sous verrou SHM, gestion epoch/CRC |
 
 ---
 
@@ -1336,6 +1339,44 @@ README (Limitations / Securite) et `DESIGN_PROTO_V6.md`.
 
 ---
 
+### ae) Hook de merge F-1 (M1) — 2026-12-14
+
+**`libcdsm` (`d8ef744`)** :
+- `include/cdsm_shm.h` : `cdsm_merge_fn_t` et champs `merge_fn`/`merge_ctx`
+  en fin de `cdsm_shm_info_t` ; API `cdsm_set_merge_fn(h, fn, ctx)`
+  (protégée par `h->lock`).
+- `src/refresh_shm.c` : si un hook est installé, la fusion est toujours
+  tentée (l'epoch globale n'est plus un critère de rejet) ; le callback est
+  appelé **sous `cdsm_shm_lock`** avec le payload clair, doit fusionner et
+  réécrire `shm_ptr`, retourne `1` (changé), `0` (inchangé) ou `<0` (rejet :
+  frame comptée `stat_frames_rejected`, epoch non adoptée). Après succès :
+  epoch adoptée = `max(locale, distante)`, `shm_initialized=1` et
+  `remote_crc_valid=0` pour laisser `update_dsm` rediffuser l'union ; un merge
+  sans changement ne masque pas une mutation locale en attente. Sans hook, le
+  `memcpy` historique reste inchangé.
+- `src/libcdsm.c` : implémentation de `cdsm_set_merge_fn` (commit `d8ef744`).
+
+**Agent cbash (`6a884bf`)** :
+- `cdsm-agent` accepte `--token/--cidr/--port` (avec `--budget`, segment
+  `budget+4` octets) et installe le hook ; layout SHM
+  `[u32 wire_len LE][wire libvars][zeros]`.
+- Écritures locales et merge prennent les verrous dans l'ordre
+  `cdsm_shm_lock` → `st.lock` (pas d'inversion avec le callback).
+- `cbash_vars_merge_ex(..., int *changed)` expose le drapeau « changé ».
+- Test `test_transport.py` (12 assertions) : deux agents loopback
+  `127.99.0.1/.2`, clés concurrentes conservées, même clé → même gagnant LWW
+  des deux côtés, tombstone propagée, builtin `shared_export` sur A →
+  `shared_sync` sur B.
+
+**Validation (2026-12-14)** : `libcdsm` : `make check` **13/0**, ASan **13/0**,
+TSan **13/0 sans rapport**, netns **25/0**, `ci/install_check.sh` RC=0.
+`cbash` : table **367**, RPC **57**, builtin **8**, transport **12**
+assertions ; `check-asan` propre. Limites M1 : un seul client RPC à la fois,
+agent mono-nœud sans système systemd (M3), redémarrage agent/`max_seen` à
+traiter en M2.
+
+---
+
 ## 3. Défauts encore ouverts
 
 | # | Défaut | Fichier | Priorité |
@@ -1653,11 +1694,11 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
     `cdsm`, `SO_PEERCRED`/`SO_PEERGROUPS`, systemd socket activation ;
     plusieurs uid sur la même machine partagent le cluster), LWW par clé
     avec hook de merge dans la lib, sérialisation complète avec budget 1 Mio,
-    builtin chargeable puis clone patché. **M0 terminé dans `cdsm/cbash`** :
-    `libvars` (table TLV, budget, merge LWW), `cdsm-agent` (RPC Unix),
-    builtin `shared_export`/`shared_sync`, test deux shells — 367 + 57 + 8
-    assertions, ASan/UBSan propres. **Prochain jalon M1** : hook de merge dans
-    `libcdsm` + convergence multi-nœuds. Point à trancher en M2 :
+    builtin chargeable puis clone patché. **M0 et M1 terminés dans
+    `cdsm/cbash`** : libvars, agent/RPC, builtin, deux shells, hook de merge
+    `libcdsm` et convergence multi-nœuds (367 + 57 + 8 + 12 assertions,
+    ASan/UBSan propres). **Prochain jalon M2** : redémarrage agent/`max_seen`,
+    `SUBSCRIBE/NOTIFY`, GC des tombes. Point à trancher en M2 :
     réinitialisation de `max_seen` au redémarrage de l'agent. Restent, hors
     blocage : mTLS/identité par nœud, relecture du handshake maison.
 14. ~~**Findings P2 R-10 à R-23**~~ — **faits** (voir §2v) : écho de
@@ -1793,10 +1834,10 @@ qui reclasse les priorités du catalogue.
 > complète avec budget 1 Mio, builtin chargeable d'abord, clone patché
 > ensuite, `shared_export` local + exporté, conflits LWW loggés/`shared_status`,
 > état volatil, `bash-devel` système, sous-shells héritent et propagent.
-> **M0 terminé dans `cdsm/cbash`** : libvars + agent/RPC + builtin
-> `shared_export`/`shared_sync` + test deux shells (367/57/8 assertions).
-> Prochain jalon M1 : hook de merge et convergence multi-nœuds. Voir aussi le
-> point `max_seen` au redémarrage (M2).
+> **M0 et M1 terminés dans `cdsm/cbash`** : libvars + agent/RPC + builtin +
+> test deux shells, puis hook de merge `cdsm_set_merge_fn` dans `libcdsm` et
+> convergence multi-nœuds (367/57/8/12 assertions). Prochain jalon M2 :
+> redémarrage agent/`max_seen`, `SUBSCRIBE/NOTIFY`, GC des tombes.
 > **Dépôt d'implémentation : `cdsm/cbash`** (squelette initial local du
 > 2026-12-14, licence GPLv3, copie de `DESIGN_F1.md` dans `docs/`). `libcdsm`
 > reste MIT et ne porte que le hook de merge (M1).
