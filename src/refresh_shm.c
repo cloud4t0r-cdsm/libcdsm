@@ -264,9 +264,20 @@ void* update_shm(void* arg) {
                         } else {
                             int accept = 0;
                             unsigned long long local_epoch = 0;
+                            cdsm_merge_fn_t merge_fn;
+                            void *merge_ctx;
                             pthread_mutex_lock(&shm_info->lock);
                             local_epoch = shm_info->shm_epoch;
-                            if (incoming_epoch > shm_info->shm_epoch) {
+                            merge_fn = shm_info->merge_fn;
+                            merge_ctx = shm_info->merge_ctx;
+                            if (merge_fn) {
+                                /* F-1 : fusion par clé. L'epoch globale n'est
+                                   plus un critère de rejet : deux snapshots
+                                   d'epoch différentes peuvent porter des clés
+                                   absentes de l'autre côté. On fusionne
+                                   toujours, puis on adopte max(epoch). */
+                                accept = 1;
+                            } else if (incoming_epoch > shm_info->shm_epoch) {
                                 shm_info->shm_epoch = incoming_epoch; accept = 1;
                             } else if (incoming_epoch == shm_info->shm_epoch && !shm_info->shm_initialized) {
                                 // Cas initial: accepter même epoch si nous n'avons encore aucun contenu significatif
@@ -286,30 +297,56 @@ void* update_shm(void* arg) {
                                        dechiree partagee avec tout le cluster. On
                                        n'applique donc PAS.
                                        Residu assume : l'epoch a deja ete adoptee
-                                       au bloc « accept », ce noeud annonce donc
-                                       une epoch dont il n'a pas le contenu. On ne
-                                       la remet pas en arriere — un rollback
-                                       rouvrirait la porte aux snapshots plus
-                                       anciens. Le prochain snapshot (epoch
+                                       au bloc « accept » (mode memcpy), ce noeud
+                                       annonce donc une epoch dont il n'a pas le
+                                       contenu. On ne la remet pas en arriere — un
+                                       rollback rouvrirait la porte aux snapshots
+                                       plus anciens. Le prochain snapshot (epoch
                                        superieure) repartira de l'emetteur. */
                                     snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot recu mais NON applique: verrou SHM indisponible (epoch=%llu)\n", (unsigned long long)incoming_epoch);
                                     Log(LOG_ERR,buff);
                                 } else {
-                                    size_t copy_len = plain_len < shm_info->shm_size ? plain_len : shm_info->shm_size;
-                                    memcpy(shm_info->shm_ptr, plain, copy_len);
-                                    if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
-                                    /* R-10 : mémoriser le CRC de l'état appliqué pour
-                                       que update_dsm ne le re-diffuse pas comme une
-                                       mutation locale. Calculé sous le verrou SHM,
-                                       donc sur une image cohérente. */
-                                    unsigned long applied_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
-                                    cdsm_shm_unlock(shm_info);
-                                    pthread_mutex_lock(&shm_info->lock);
-                                    shm_info->remote_crc = applied_crc;
-                                    shm_info->remote_crc_valid = 1;
-                                    if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
-                                    pthread_mutex_unlock(&shm_info->lock);
-                                    __sync_fetch_and_add(&shm_info->stat_snapshots_recv, 1);
+                                    int applied = 1;
+                                    if (merge_fn) {
+                                        int mrc = merge_fn(merge_ctx, plain, plain_len);
+                                        if (mrc < 0) {
+                                            applied = 0;
+                                            __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
+                                            snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot REJETE par le merge: code %d (epoch=%llu)\n", mrc, (unsigned long long)incoming_epoch);
+                                            Log(LOG_ERR,buff);
+                                        }
+                                    } else {
+                                        size_t copy_len = plain_len < shm_info->shm_size ? plain_len : shm_info->shm_size;
+                                        memcpy(shm_info->shm_ptr, plain, copy_len);
+                                        if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
+                                    }
+                                    if (applied) {
+                                        /* R-10 : mémoriser le CRC de l'état appliqué
+                                           en mode memcpy pour que update_dsm ne le
+                                           re-diffuse pas comme une mutation locale.
+                                           En mode merge, on ne marque PAS ce CRC comme
+                                           distant : après fusion, le CRC local est un
+                                           nouvel état (union) que update_dsm doit
+                                           pouvoir rediffuser, et un merge sans effet ne
+                                           doit pas masquer une mutation locale en
+                                           attente. */
+                                        unsigned long applied_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
+                                        cdsm_shm_unlock(shm_info);
+                                        pthread_mutex_lock(&shm_info->lock);
+                                        if (merge_fn) {
+                                            if (incoming_epoch > shm_info->shm_epoch)
+                                                shm_info->shm_epoch = incoming_epoch;
+                                            shm_info->remote_crc_valid = 0;
+                                        } else {
+                                            shm_info->remote_crc = applied_crc;
+                                            shm_info->remote_crc_valid = 1;
+                                        }
+                                        if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
+                                        pthread_mutex_unlock(&shm_info->lock);
+                                        __sync_fetch_and_add(&shm_info->stat_snapshots_recv, 1);
+                                    } else {
+                                        cdsm_shm_unlock(shm_info);
+                                    }
                                 }
                             } else {
                                 /* R-5 : un snapshot obsolète est normal (doublon, écho),

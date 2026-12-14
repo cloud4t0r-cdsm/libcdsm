@@ -44,6 +44,17 @@
  *  laisserait l'application sans protection. C'est pourquoi `cdsm_shm_lock`
  *  est l'unique voie supportée. */
 
+/* Hook de merge applicatif (F-1 / proto v6+) :
+ * appelé par refresh_shm.c SOUS le verrou SHM (cdsm_shm_lock) à la place du
+ * memcpy quand il est installé. Le callback reçoit le payload distant déchiffré
+ * (taille shm_size), fusionne dans sa propre table et réécrit shm_ptr.
+ * Retour : 1 = état local modifié (update_dsm rediffusera), 0 = inchangé,
+ * < 0 = rejet (la frame n'est pas appliquée, l'epoch locale n'est pas adoptée).
+ * Ne jamais rappeler cdsm_shm_lock() depuis le callback (déjà détenu).
+ * En mode merge, l'epoch n'est plus un critère de rejet : on fusionne toujours
+ * et on adopte max(epoch locale, epoch distante). */
+typedef int (*cdsm_merge_fn_t)(void *ctx, const unsigned char *remote, size_t remote_len);
+
 typedef struct {
     void* shm_ptr;         // Pointeur vers la mémoire partagée (données applicatives)
     size_t shm_size;       // Taille de la mémoire partagée (données seules, hors en-tête)
@@ -102,7 +113,14 @@ typedef struct {
        redémarrage ; un compteur qui grimpe en régime stable signale un
        désaccord de clés. */
     unsigned long stat_frames_no_session;
+    /* F-1 : hook de merge applicatif (NULL = comportement historique memcpy).
+       Protégés par `lock` ; cdsm_set_merge_fn() les pose. */
+    cdsm_merge_fn_t merge_fn;
+    void *merge_ctx;
 } cdsm_shm_info_t;
+
+/* Installe (ou retire avec fn=NULL) le hook de merge. Retourne 0 ou -1. */
+int cdsm_set_merge_fn(cdsm_shm_info_t *h, cdsm_merge_fn_t fn, void *ctx);
 
 /* ================================================================
  *  En-tête interne posé par la bibliothèque EN TÊTE du segment.

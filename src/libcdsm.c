@@ -714,6 +714,18 @@ err_init:
     return NULL;
 }
 
+int cdsm_set_merge_fn(cdsm_shm_info_t *h, cdsm_merge_fn_t fn, void *ctx) {
+    if (!h) return -1;
+    pthread_mutex_lock(&h->lock);
+    h->merge_fn = fn;
+    h->merge_ctx = ctx;
+    /* En mode merge, le CRC distant n'est plus la référence d'écho : on
+       laisse update_dsm décider sur le CRC courant après fusion. */
+    if (fn) h->remote_crc_valid = 0;
+    pthread_mutex_unlock(&h->lock);
+    return 0;
+}
+
 // Fonction pour arrêter le thread et nettoyer les ressources
 void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
     char shm_name[BUFLEN1];
