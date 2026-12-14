@@ -1653,10 +1653,11 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
     `cdsm`, `SO_PEERCRED`/`SO_PEERGROUPS`, systemd socket activation ;
     plusieurs uid sur la même machine partagent le cluster), LWW par clé
     avec hook de merge dans la lib, sérialisation complète avec budget 1 Mio,
-    builtin chargeable puis clone patché. **M0 en cours dans `cdsm/cbash`** :
-    `libvars` (table TLV, budget, merge LWW, 367 assertions + ASan) est fait ;
-    restent agent + RPC Unix, builtin minimal, test deux shells. Point à
-    trancher en M2 :
+    builtin chargeable puis clone patché. **M0 terminé dans `cdsm/cbash`** :
+    `libvars` (table TLV, budget, merge LWW), `cdsm-agent` (RPC Unix),
+    builtin `shared_export`/`shared_sync`, test deux shells — 367 + 57 + 8
+    assertions, ASan/UBSan propres. **Prochain jalon M1** : hook de merge dans
+    `libcdsm` + convergence multi-nœuds. Point à trancher en M2 :
     réinitialisation de `max_seen` au redémarrage de l'agent. Restent, hors
     blocage : mTLS/identité par nœud, relecture du handshake maison.
 14. ~~**Findings P2 R-10 à R-23**~~ — **faits** (voir §2v) : écho de
@@ -1792,8 +1793,10 @@ qui reclasse les priorités du catalogue.
 > complète avec budget 1 Mio, builtin chargeable d'abord, clone patché
 > ensuite, `shared_export` local + exporté, conflits LWW loggés/`shared_status`,
 > état volatil, `bash-devel` système, sous-shells héritent et propagent.
-> M0 en cours dans `cdsm/cbash` : `libvars` fait ; restent agent/RPC, builtin,
-> test deux shells. Voir aussi le point `max_seen` au redémarrage (M2).
+> **M0 terminé dans `cdsm/cbash`** : libvars + agent/RPC + builtin
+> `shared_export`/`shared_sync` + test deux shells (367/57/8 assertions).
+> Prochain jalon M1 : hook de merge et convergence multi-nœuds. Voir aussi le
+> point `max_seen` au redémarrage (M2).
 > **Dépôt d'implémentation : `cdsm/cbash`** (squelette initial local du
 > 2026-12-14, licence GPLv3, copie de `DESIGN_F1.md` dans `docs/`). `libcdsm`
 > reste MIT et ne porte que le hook de merge (M1).
