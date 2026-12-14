@@ -230,7 +230,7 @@ static void test_crc_corrompu(void) {
 /* ------------------------------------------------------------------ */
 /* D-12 : derivation cle/IV — HKDF deux labels. Avant le correctif     */
 /* l'IV etait LITTERALEMENT les 12 premiers octets de la cle.          */
-/* D-13 : l'IKM du HKDF est le secret etire (PBKDF2), plus le token.   */
+/* D-13 : l'IKM du HKDF est le secret etire (Argon2id), plus le token. */
 /* ------------------------------------------------------------------ */
 
 static void test_derivation_d12(void) {
@@ -289,7 +289,7 @@ static void test_derivation_d12(void) {
 }
 
 /* ------------------------------------------------------------------ */
-/* D-13 : etirement du token — PBKDF2 + sel normalise + heuristique.   */
+/* D-13 : etirement du token — Argon2id + sel normalise + heuristique. */
 /* Avant le correctif, le token brut etait verifie tel quel partout    */
 /* (handshake, cle/IV, HMAC jeton, noms de logs) : un echantillon      */
 /* capture = oracle de brute-force a un SHA-256 par candidat.          */

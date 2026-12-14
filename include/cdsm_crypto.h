@@ -46,7 +46,7 @@ int cdsm_generate_random_u64(uint64_t *out);
 #define CDSM_ARGON2_LANES   1u
 
 /* Etire token+cidr+port dans out (32 o). Retourne 0 si OK, -1 sinon
-   (CIDR invalide, PBKDF2 en échec). */
+   (CIDR invalide, Argon2id en échec). */
 int cdsm_stretch_secret(const char *tok, const char *net_cidr, int port,
                         unsigned char out[CDSM_SECRET_SIZE]);
 

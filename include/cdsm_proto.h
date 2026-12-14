@@ -25,8 +25,8 @@
  *     handshake (log explicite), pas silencieusement. Montée coordonnée.
  * 4 : le token n'est plus jamais utilisé comme matériau de vérification :
  *     tout (preuve handshake, clé/IV, HMAC jeton, noms de logs) derive d'un
- *     secret etire PBKDF2-HMAC-SHA256(token, sel=CIDR normalise+port) calcule
- *     une fois au cdsm_init (D-13). Le handshake repondait a n'importe quel
+ *     secret etire (PBKDF2-HMAC-SHA256 en v4-v6, Argon2id depuis v7 ; token,
+ *     sel=CIDR normalise+port) calcule une fois au cdsm_init (D-13). Le handshake repondait a n'importe quel
  *     nonce par SHA256(nonce||token) : oracle de brute-force hors-ligne pour
  *     un mot de passe humain. Cluster mixe v3/v4 : rejet handshake.
  * 5 : le header crypto (epoch, orig_size) est authentifié par GCM en AAD
@@ -146,8 +146,8 @@ typedef struct {
  * ultérieure du token ne déchiffre pas les sessions passées.
  *
  * Depuis v4, la preuve ne porte pas sur le token brut mais sur le secret
- * étiré PBKDF2 ; depuis v6, elle porte sur une sous-clé (K_hs) et non sur le
- * secret lui-même. */
+ * étiré (PBKDF2 en v4-v6, Argon2id en v7) ; depuis v6, elle porte sur une
+ * sous-clé (K_hs) et non sur le secret lui-même. */
 #define CDSM_HS_CLIENT_SEND_SIZE (4 + 32 + CDSM_NONCE_WIRE_SIZE + CDSM_IID_SIZE + 32)
 #define CDSM_HS_SERVER_SEND_SIZE (32 + CDSM_IID_SIZE + 32)
 

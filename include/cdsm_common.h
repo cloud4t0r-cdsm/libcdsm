@@ -87,8 +87,9 @@ extern const char *token;
 extern const char *cidr;
 extern int port;
 
-/* D-13 : secret de cluster etire (PBKDF2 du token, sel = CIDR normalise +
-   port). Calcule UNE fois au cdsm_init, avant threads et logs. Materiau
+/* D-13 : secret de cluster etire (Argon2id du token depuis v7, PBKDF2 en
+   v4-v6 ; sel = CIDR normalise + port). Calcule UNE fois au cdsm_init, avant
+   threads et logs. Materiau
    unique de tout ce qui prouve ou derive le token (handshake, cle/IV,
    HMAC jeton, noms de logs). Immuable apres init — pas protege par le
    rwlock. */

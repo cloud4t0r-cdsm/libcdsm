@@ -37,13 +37,14 @@ int cdsm_generate_random_u64(uint64_t *out) {
 }
 
 /* ================================================================
- * D-13 : étirement du token (PBKDF2) et sel normalisé.
+ * D-13 : étirement du token (Argon2id depuis v7, PBKDF2 en v4-v6) et sel
+ * normalisé.
  *
  * Le token humain ne sert plus jamais directement comme matériau de
  * vérification : tout ce qui prouve ou dérive le token passe par le
  * secret étiré (32 o aléatoires en apparence). Un échantillon capturé
  * (handshake, frame, HMAC jeton, nom de log) ne se vérifie plus en un
- * SHA-256 par candidat : il faut refaire le PBKDF2 par candidat.
+ * SHA-256 par candidat : il faut refaire l'étirement Argon2id par candidat.
  * ================================================================ */
 
 /* R-13 : parse un préfixe CIDR de façon stricte. `atoi` acceptait
@@ -127,7 +128,7 @@ int cdsm_stretch_secret(const char *tok, const char *net_cidr, int port,
 /* R-12 : empreinte hexadécimale du secret étiré, utilisée pour nommer le
    segment SHM. Le token n'apparaît plus dans /dev/shm (lisible par tout
    utilisateur local via `ls`), et l'empreinte n'est pas un oracle rapide :
-   la retrouver depuis un candidat coûte le PBKDF2 complet. */
+   la retrouver depuis un candidat coûte l'étirement Argon2id complet. */
 int cdsm_secret_fingerprint(char out[65]) {
     /* Proto v6 : sous-clé K_name, label "shm". Stable entre redémarrages. */
     return cdsm_name_fingerprint("shm", out);
@@ -171,22 +172,29 @@ static int cdsm_hkdf_info(const unsigned char *salt, size_t salt_len,
         return -1;
     /* Extract : PRK = HMAC-SHA256(key=salt, msg=ikm) */
     if (HMAC(EVP_sha256(), salt, (int) salt_len,
-             ikm, (int) ikm_len, prk, &l) == NULL || l != 32)
+             ikm, (int) ikm_len, prk, &l) == NULL || l != 32) {
+        OPENSSL_cleanse(prk, sizeof(prk));
         return -1;
+    }
     /* Expand (1 bloc) : T(1) = HMAC-SHA256(PRK, info || 0x01) */
     unsigned char block[80];
-    if (info_len + 1 > sizeof(block)) { memset(prk, 0, sizeof(prk)); return -1; }
+    if (info_len + 1 > sizeof(block)) {
+        OPENSSL_cleanse(prk, sizeof(prk));
+        return -1;
+    }
     memcpy(block, info, info_len);
     block[info_len] = 0x01;
     l = 0;
     if (HMAC(EVP_sha256(), prk, 32, block, info_len + 1, t1, &l) == NULL || l != 32) {
-        memset(prk, 0, sizeof(prk));
+        OPENSSL_cleanse(prk, sizeof(prk));
         return -1;
     }
     memcpy(out, t1, out_len);
-    memset(prk, 0, sizeof(prk));
-    memset(t1, 0, sizeof(t1));
-    memset(block, 0, sizeof(block));
+    /* HS-4 : OPENSSL_cleanse et non memset, que le compilateur peut
+       eliminer comme ecriture morte sur des buffers locaux. */
+    OPENSSL_cleanse(prk, sizeof(prk));
+    OPENSSL_cleanse(t1, sizeof(t1));
+    OPENSSL_cleanse(block, sizeof(block));
     return 0;
 }
 
@@ -221,7 +229,7 @@ int cdsm_hmac_tag(const unsigned char *msg, size_t msg_len,
     unsigned char full[EVP_MAX_MD_SIZE];
     if (HMAC(EVP_sha256(), key, (int) key_len, msg, msg_len, full, &outlen) == NULL) return -1;
     memcpy(out_tag, full, outlen < CDSM_TOKEN_TAG_SIZE ? outlen : CDSM_TOKEN_TAG_SIZE);
-    memset(full, 0, sizeof(full));
+    OPENSSL_cleanse(full, sizeof(full));
     return (outlen >= CDSM_TOKEN_TAG_SIZE) ? 0 : -1;
 }
 

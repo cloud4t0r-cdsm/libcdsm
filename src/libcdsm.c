@@ -285,7 +285,7 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     /* R-7 : le cluster utilise port, port+1 et port+2. Un port hors
        [1, 65533] déborde en 16 bits dans htons() (65534 -> +2 = 65536 -> 0)
        et les listeners/connect viseraient alors un port différent de celui
-       annoncé. Refus explicite avant l'étirement PBKDF2 (coût inutile). */
+       annoncé. Refus explicite avant l'étirement Argon2id (coût inutile). */
     if (cl_port < 1 || cl_port > 65533) {
         snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] Port %d invalide (attendu 1..65533 pour que port+1 et port+2 tiennent dans [1,65535]) — initialisation refusée.\n", cl_port);
         Log(LOG_ERR, buff);
@@ -329,18 +329,19 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
     has_jeton=0;
     CDSM_GLOBALS_WRUNLOCK();
 
-    /* D-13/A : étirement du token en secret de cluster (PBKDF2-HMAC-SHA256,
-       sel = CIDR normalisé + port). Placé ici : après les validations (le sel
+    /* D-13/A : étirement du token en secret de cluster (Argon2id depuis v7,
+       PBKDF2-HMAC-SHA256 en v4-v6 ; sel = CIDR normalisé + port). Placé ici :
+       après les validations (le sel
        doit être valide) et AVANT le premier Log de la voie normale (le nom des
        fichiers de log est dérivé du secret — plus du token brut) et avant tout
        thread. Coût unique ~0,4 s au démarrage ; zéro par handshake, car le
        scan sonde chaque IP du CIDR et un KDF lent par handshake casserait la
        découverte.
        L'oracle de brute-force hors-ligne (échantillon handshake/frame/jeton
-       capturé, vérification en un SHA-256 par candidat) devient : refaire le
-       PBKDF2 par candidat — des milliards de fois plus cher. */
+       capturé, vérification en un SHA-256 par candidat) devient : refaire
+       l'étirement Argon2id par candidat — coût mémoire et temps prohibitif. */
     if (cdsm_stretch_secret(cl_token, cl_network, cl_port, cdsm_secret) != 0) {
-        snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] Etirement du token impossible (CIDR invalide ou PBKDF2 en echec) — initialisation refusee.\n");
+        snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] Etirement du token impossible (CIDR invalide ou Argon2id en echec) — initialisation refusee.\n");
         Log(LOG_ERR, buff);
         cdsm_release_owned_strings();
         return NULL;
@@ -363,10 +364,10 @@ cdsm_shm_info_t* cdsm_init(const char * cl_token,const char * cl_network,int cl_
         return NULL;
     }
 
-    /* D-13/E : le PBKDF2 ralentit le brute-force, il ne rend pas un token
+    /* D-13/E : l'étirement ralentit le brute-force, il ne rend pas un token
        faible sûr. Avertir quand le profil ressemble à un mot de passe humain. */
     if (cdsm_token_is_weak(cl_token)) {
-        Log(LOG_WARN, "[libcdsm.c][cdsm_init] Token faible (court ou peu de classes de caracteres) : l'etirement PBKDF2 ralentit le brute-force mais ne le rend pas impossible — generer un token aleatoire (ex. `openssl rand -hex 32`) fortement recommande.\n");
+        Log(LOG_WARN, "[libcdsm.c][cdsm_init] Token faible (court ou peu de classes de caracteres) : l'etirement Argon2id ralentit le brute-force mais ne le rend pas impossible — generer un token aleatoire (ex. `openssl rand -hex 32`) fortement recommande.\n");
     }
 
     snprintf(buff, sizeof(buff), "[libcdsm.c][cdsm_init] libcdsm %s (protocole v%d) — démarrage (cidr=%s, port=%d, shm_size=%zu).\n", cdsm_version(), CDSM_PROTO_VERSION, cl_network ? cl_network : "(null)", cl_port, size);

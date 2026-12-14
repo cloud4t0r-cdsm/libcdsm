@@ -51,7 +51,8 @@ static int write_exact(int fd, const void *buf, size_t len) {
  *   serveur -> client : [32 eph_s][16 iid_s][32 tag_s]
  *
  * Le token ne transite jamais en clair — et depuis D-13, sa dérivation brute
- * non plus : la preuve porte sur une sous-clé du secret étiré PBKDF2 (32 o).
+ * non plus : la preuve porte sur une sous-clé du secret étiré (Argon2id
+ * depuis v7, 32 o).
  * Depuis v6, le serveur VÉRIFIE tag_c avant de répondre : un client sans PSK
  * n'obtient rien. Il n'y a donc plus d'oracle handshake pour les non-membres,
  * et la preuve est mutuelle.
@@ -87,7 +88,7 @@ static int write_exact(int fd, const void *buf, size_t len) {
  * Fenêtre fixe par IP source. Défaut : 6 réponses par 10 s (0,6/s), très
  * au-dessus du trafic légitime — un nœud sonde chaque pair une fois par scan
  * de 10 s — et assez bas pour rendre l'oracle en ligne non rentable. Le coût
- * du PBKDF2 par candidat domine de toute façon. Surchargeable par
+ * de l'étirement Argon2id par candidat domine de toute façon. Surchargeable par
  * CDSM_HS_RATE_MAX (0 = désactivé) et CDSM_HS_RATE_WINDOW (secondes).
  *
  * Propriété assumée de la fenêtre fixe : l'attaquant peut consommer tout son
