@@ -7,7 +7,7 @@
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <fcntl.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <time.h>
 #include <openssl/sha.h>
 #include <openssl/crypto.h>
@@ -24,22 +24,6 @@ extern void Log(unsigned short int mode,char *message);
 /* IP locale du CIDR : c'est sur elle que le listener s'écoute (cf. D-1). */
 extern char *find_local_ip_in_network_cidr(const char *);
 static __thread char buff[4096]; /* buffer de Logging thread-local */
-
-/* Lecture bloquante jusqu'à `len` octets. Retourne 0 si tout est lu. */
-static int read_exact(int fd, void *buf, size_t len) {
-    unsigned char *p = (unsigned char *)buf;
-    size_t got = 0;
-    while (got < len) {
-        ssize_t r = read(fd, p + got, len - got);
-        if (r == 0) return -1;          /* EOF premature */
-        if (r < 0) {
-            if (errno == EINTR) continue;
-            return -1;
-        }
-        got += (size_t)r;
-    }
-    return 0;
-}
 
 /* Écriture complète sur socket.
    MSG_NOSIGNAL : le client du handshake peut se déconnecter entre notre accept()
@@ -133,6 +117,15 @@ static uint64_t hs_monotonic_s(void) {
     return (uint64_t)ts.tv_sec;
 }
 
+/* Horloge monotone en millisecondes : base des deadlines absolues de lecture
+   (HS-1). Un repli sur time(NULL) borne la granularité à 1 s. */
+static uint64_t hs_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0)
+        return (uint64_t)time(NULL) * 1000ULL;
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000);
+}
+
 /* Entier non signé depuis l'environnement, borné à `max`.
    Valeur absente, non numérique ou négative -> `def`. */
 static unsigned hs_env_uint(const char *name, unsigned def, unsigned max) {
@@ -174,6 +167,95 @@ static int hs_rl_allow(hs_rl_t *rl, uint32_t addr, uint64_t now_s, int *first_re
     s->window = win;
     s->count = 1;
     return 1;
+}
+
+/* ================================================================
+ * HS-1 : plusieurs requêtes en cours, deadline absolue par connexion
+ * ================================================================
+ * Le listener est mono-thread et ne bloque jamais sur un client : chaque
+ * connexion admise occupe un emplacement, les octets sont lus non
+ * bloquants au fil de `poll()`, et la deadline est fixée à l'accept().
+ * Un client qui n'envoie qu'un octet de temps en temps ne peut plus
+ * retenir le thread au-delà de cette deadline (auparavant SO_RCVTIMEO
+ * était réarmé à chaque read() partiel). Les autres emplacements restent
+ * servis pendant qu'un client lent est en cours, donc une seule IP source
+ * ne peut pas monopoliser la découverte avec son quota.
+ *
+ * Capacité volontairement supérieure au quota par IP (6 par défaut) : une
+ * seule IP ne peut pas remplir la table d'emplacements.
+ */
+#define CDSM_HS_MAX_CONN 16
+#define CDSM_HS_READ_TIMEOUT_MS_DEFAULT 2000u
+
+typedef struct {
+    int fd;                          /* -1 = emplacement libre */
+    struct sockaddr_in addr;         /* IP source, clé du quota et des sessions */
+    unsigned char buf[CDSM_HS_CLIENT_SEND_SIZE];
+    size_t got;
+    uint64_t deadline_ms;            /* deadline absolue, jamais repoussée */
+} hs_conn_t;
+
+/* Traite une requête complète de 100 octets (version incluse) déjà reçue. */
+static void hs_handle_complete(cdsm_shm_info_t *shm_info, int cfd,
+                               const struct sockaddr_in *caddr,
+                               const unsigned char req[CDSM_HS_CLIENT_SEND_SIZE]) {
+    uint32_t net_ver;
+    memcpy(&net_ver, req, sizeof(net_ver));
+    if (ntohl(net_ver) != (uint32_t)CDSM_PROTO_VERSION) {
+        /* Protocole incompatible : on ferme sans repondre, le client
+           abandonnera. Evolution incompatible assumee (cf. README). */
+        snprintf(buff, sizeof(buff),
+                 "[handshaker.c] Protocole incompatible (recu v%u, attendu v%d) — rejet\n",
+                 ntohl(net_ver), CDSM_PROTO_VERSION);
+        Log(LOG_WARN, buff);
+        return;
+    }
+
+    const unsigned char *eph_c   = req + 4;
+    const unsigned char *nonce_c = eph_c + 32;
+    const unsigned char *iid_c   = nonce_c + CDSM_NONCE_WIRE_SIZE;
+    const unsigned char *tag_c   = iid_c + CDSM_IID_SIZE;
+
+    unsigned char tag_calc[32];
+    if (cdsm_hs_client_tag(eph_c, nonce_c, iid_c, tag_calc) != 0 ||
+        CRYPTO_memcmp(tag_c, tag_calc, sizeof(tag_calc)) != 0) {
+        /* Client sans PSK : aucune réponse. Compté, non journalisé par
+           tentative (le quota de débit borne déjà la cadence). */
+        __sync_fetch_and_add(&shm_info->stat_handshake_tag_rejects, 1);
+        return;
+    }
+
+    unsigned char eph_s_priv[32], eph_s_pub[32];
+    unsigned char ss[32], session[32], tag_s[32];
+    if (cdsm_x25519_keypair(eph_s_priv, eph_s_pub) == 0 &&
+        cdsm_x25519_shared(eph_s_priv, eph_c, ss) == 0 &&
+        cdsm_derive_session(ss, sizeof(ss), nonce_c, CDSM_NONCE_WIRE_SIZE,
+                            iid_c, cdsm_local_iid, session) == 0 &&
+        cdsm_hs_server_tag(eph_c, nonce_c, iid_c, tag_c,
+                           eph_s_pub, cdsm_local_iid, tag_s) == 0) {
+        char peer_ip[INET_ADDRSTRLEN];
+        if (inet_ntop(AF_INET, &caddr->sin_addr, peer_ip, sizeof(peer_ip)) &&
+            memcmp(iid_c, cdsm_local_iid, CDSM_IID_SIZE) != 0) {
+            /* Stocker AVANT de répondre : le client peut émettre dès
+               réception, le serveur doit déjà connaître la clé. Un
+               self-handshake (même iid) n'a pas de session : en loopback il
+               aurait la même IP source que les pairs. */
+            cdsm_sessions_store(peer_ip, iid_c, session);
+        }
+        unsigned char rsp[CDSM_HS_SERVER_SEND_SIZE];
+        memcpy(rsp, eph_s_pub, 32);
+        memcpy(rsp + 32, cdsm_local_iid, CDSM_IID_SIZE);
+        memcpy(rsp + 32 + CDSM_IID_SIZE, tag_s, sizeof(tag_s));
+        if (write_exact(cfd, rsp, sizeof(rsp)) != 0) {
+            snprintf(buff, sizeof(buff),
+                     "[handshaker.c] Erreur écriture réponse handshake [%s]",
+                     strerror(errno));
+            Log(LOG_ERR, buff);
+        }
+    }
+    OPENSSL_cleanse(eph_s_priv, sizeof(eph_s_priv));
+    OPENSSL_cleanse(ss, sizeof(ss));
+    OPENSSL_cleanse(session, sizeof(session));
 }
 
 /* Prépare le socket d'écoute du handshake. Retourne le fd, ou -1.
@@ -273,115 +355,159 @@ void* cdsm_handshake_listener_thread(void *arg) {
     rl.max      = hs_env_uint("CDSM_HS_RATE_MAX", CDSM_HS_RL_MAX_DEFAULT, 1000000u);
     rl.window_s = hs_env_uint("CDSM_HS_RATE_WINDOW", CDSM_HS_RL_WINDOW_DEFAULT, 86400u);
     if (rl.window_s == 0) rl.window_s = CDSM_HS_RL_WINDOW_DEFAULT;
+    unsigned read_timeout_ms = hs_env_uint("CDSM_HS_READ_TIMEOUT_MS",
+                                           CDSM_HS_READ_TIMEOUT_MS_DEFAULT, 60000u);
+    if (read_timeout_ms == 0) read_timeout_ms = CDSM_HS_READ_TIMEOUT_MS_DEFAULT;
+
+    hs_conn_t conns[CDSM_HS_MAX_CONN];
+    for (int i = 0; i < CDSM_HS_MAX_CONN; i++) conns[i].fd = -1;
 
     while (!cdsm_global_stop && !shm_info->stop_thread) {
-        fd_set rfds; FD_ZERO(&rfds); FD_SET(sockfd, &rfds);
-        struct timeval tv; tv.tv_sec = 1; tv.tv_usec = 0;
-        int sel = select(sockfd+1, &rfds, NULL, NULL, &tv);
-        if (sel <= 0) continue; // timeout/interrupt
-        struct sockaddr_in caddr; socklen_t clen=sizeof(caddr);
-        int cfd = accept(sockfd, (struct sockaddr*)&caddr, &clen);
-        if (cfd < 0) {
-            if (errno==EINTR) continue;
-            snprintf(buff,sizeof(buff),"[handshaker.c] Erreur accept [%s]", strerror(errno));
-            Log(LOG_ERR,buff);
-            continue;
-        }
-        /* R-21 : pas de fuite du fd accepté dans un exec. */
-        int cfd_flags = fcntl(cfd, F_GETFD);
-        if (cfd_flags >= 0) (void)fcntl(cfd, F_SETFD, cfd_flags | FD_CLOEXEC);
+        uint64_t now = hs_monotonic_ms();
+        int wait_ms = 100;   /* réveil périodique pour vérifier l'arrêt */
 
-        /* D-13 : quota par IP source. Au-delà, fermeture immédiate — ni
-           lecture (un client muet ne coûte pas 2 s au thread unique), ni
-           réponse (aucun oracle). Le refus est compté pour le bilan de
-           cleanup et journalisé une fois par IP et par fenêtre. */
-        int first_reject = 0;
-        if (!hs_rl_allow(&rl, (uint32_t)caddr.sin_addr.s_addr,
-                         hs_monotonic_s(), &first_reject)) {
-            if (first_reject) {
-                char ipstr[INET_ADDRSTRLEN];
-                if (!inet_ntop(AF_INET, &caddr.sin_addr, ipstr, sizeof(ipstr)))
-                    snprintf(ipstr, sizeof(ipstr), "(illisible)");
-                snprintf(buff, sizeof(buff),
-                         "[handshaker.c] Limite de debit handshake atteinte pour %s (%u requetes / %u s) — connexions refusees jusqu'a la fin de la fenetre",
-                         ipstr, rl.max, rl.window_s);
-                Log(LOG_WARN, buff);
+        struct pollfd pfds[CDSM_HS_MAX_CONN + 1];
+        int pconn[CDSM_HS_MAX_CONN + 1];
+        pfds[0].fd = sockfd;
+        pfds[0].events = POLLIN;
+        pfds[0].revents = 0;
+        pconn[0] = -1;
+        int nfds = 1;
+
+        for (int i = 0; i < CDSM_HS_MAX_CONN; i++) {
+            if (conns[i].fd < 0) continue;
+            if (now >= conns[i].deadline_ms) {
+                /* Deadline absolue dépassée : le client n'a pas envoyé sa
+                   requête complète à temps, on libère l'emplacement. */
+                close(conns[i].fd);
+                conns[i].fd = -1;
+                continue;
             }
-            __sync_fetch_and_add(&shm_info->stat_handshake_throttled, 1);
-            close(cfd);
+            uint64_t rem = conns[i].deadline_ms - now;
+            if (rem < (uint64_t)wait_ms) wait_ms = (int)rem;
+            pfds[nfds].fd = conns[i].fd;
+            pfds[nfds].events = POLLIN;
+            pfds[nfds].revents = 0;
+            pconn[nfds] = i;
+            nfds++;
+        }
+        if (wait_ms < 1) wait_ms = 1;
+
+        int pr = poll(pfds, (nfds_t)nfds, wait_ms);
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            snprintf(buff, sizeof(buff), "[handshaker.c] Erreur poll [%s]", strerror(errno));
+            Log(LOG_ERR, buff);
             continue;
         }
+        if (pr == 0) continue;
 
-        /* Timeout de lecture borne : un client qui se connecte puis se tait ne
-           doit pas immobiliser ce thread (il borne la cadence de decouverte). */
-        struct timeval rtv; rtv.tv_sec = 2; rtv.tv_usec = 0;
-        setsockopt(cfd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
-        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &rtv, sizeof(rtv));
+        now = hs_monotonic_ms();
 
-        uint32_t net_ver = 0;
-        unsigned char hsbuf[CDSM_HS_CLIENT_SEND_SIZE];
-        int valid = 1;
-
-        if (read_exact(cfd, &net_ver, sizeof(net_ver)) != 0) {
-            valid = 0;
-        } else if (ntohl(net_ver) != (uint32_t)CDSM_PROTO_VERSION) {
-            /* Protocole incompatible : on ferme sans repondre, le client
-               abandonnera. Evolution incompatible assumee (cf. README). */
-            snprintf(buff,sizeof(buff),
-                     "[handshaker.c] Protocole incompatible (recu v%u, attendu v%d) — rejet\n",
-                     ntohl(net_ver), CDSM_PROTO_VERSION);
-            Log(LOG_WARN,buff);
-            valid = 0;
-        } else if (read_exact(cfd, hsbuf, sizeof(hsbuf) - 4) != 0) {
-            valid = 0;
+        if (pfds[0].revents & (POLLERR | POLLNVAL)) {
+            snprintf(buff, sizeof(buff), "[handshaker.c] Socket d'ecoute en erreur — arret du listener");
+            Log(LOG_ERR, buff);
+            break;
         }
 
-        if (valid) {
-            /* La version a été lue à part : hsbuf commence à eph_c. */
-            const unsigned char *eph_c  = hsbuf;
-            const unsigned char *nonce_c = eph_c + 32;
-            const unsigned char *iid_c  = nonce_c + CDSM_NONCE_WIRE_SIZE;
-            const unsigned char *tag_c  = iid_c + CDSM_IID_SIZE;
-
-            unsigned char tag_calc[32];
-            if (cdsm_hs_client_tag(eph_c, nonce_c, iid_c, tag_calc) != 0 ||
-                CRYPTO_memcmp(tag_c, tag_calc, sizeof(tag_calc)) != 0) {
-                /* Client sans PSK : aucune réponse. Compté, non journalisé
-                   par tentative (le quota de débit borne déjà la cadence). */
-                __sync_fetch_and_add(&shm_info->stat_handshake_tag_rejects, 1);
+        /* Acceptation d'une nouvelle connexion. Le quota D-13 s'applique
+           avant toute lecture ; au-delà, fermeture immédiate sans réponse. */
+        if (pfds[0].revents & POLLIN) {
+            struct sockaddr_in caddr;
+            socklen_t clen = sizeof(caddr);
+            int cfd = accept(sockfd, (struct sockaddr *)&caddr, &clen);
+            if (cfd < 0) {
+                if (errno != EINTR) {
+                    snprintf(buff, sizeof(buff), "[handshaker.c] Erreur accept [%s]", strerror(errno));
+                    Log(LOG_ERR, buff);
+                }
             } else {
-                unsigned char eph_s_priv[32], eph_s_pub[32];
-                unsigned char ss[32], session[32], tag_s[32];
-                if (cdsm_x25519_keypair(eph_s_priv, eph_s_pub) == 0 &&
-                    cdsm_x25519_shared(eph_s_priv, eph_c, ss) == 0 &&
-                    cdsm_derive_session(ss, sizeof(ss), nonce_c, CDSM_NONCE_WIRE_SIZE,
-                                        iid_c, cdsm_local_iid, session) == 0 &&
-                    cdsm_hs_server_tag(eph_c, nonce_c, iid_c, tag_c,
-                                       eph_s_pub, cdsm_local_iid, tag_s) == 0) {
-                    char peer_ip[INET_ADDRSTRLEN];
-                    if (inet_ntop(AF_INET, &caddr.sin_addr, peer_ip, sizeof(peer_ip)) &&
-                        memcmp(iid_c, cdsm_local_iid, CDSM_IID_SIZE) != 0) {
-                        /* Stocker AVANT de répondre : le client peut émettre
-                           dès réception, le serveur doit déjà connaître la clé.
-                           Un self-handshake (même iid) n'a pas de session : en
-                           loopback il aurait la même IP source que les pairs. */
-                        cdsm_sessions_store(peer_ip, iid_c, session);
+                /* R-21 : pas de fuite du fd accepté dans un exec. */
+                int cfd_flags = fcntl(cfd, F_GETFD);
+                if (cfd_flags >= 0) (void)fcntl(cfd, F_SETFD, cfd_flags | FD_CLOEXEC);
+
+                int first_reject = 0;
+                if (!hs_rl_allow(&rl, (uint32_t)caddr.sin_addr.s_addr,
+                                 hs_monotonic_s(), &first_reject)) {
+                    if (first_reject) {
+                        char ipstr[INET_ADDRSTRLEN];
+                        if (!inet_ntop(AF_INET, &caddr.sin_addr, ipstr, sizeof(ipstr)))
+                            snprintf(ipstr, sizeof(ipstr), "(illisible)");
+                        snprintf(buff, sizeof(buff),
+                                 "[handshaker.c] Limite de debit handshake atteinte pour %s (%u requetes / %u s) — connexions refusees jusqu'a la fin de la fenetre",
+                                 ipstr, rl.max, rl.window_s);
+                        Log(LOG_WARN, buff);
                     }
-                    unsigned char rsp[CDSM_HS_SERVER_SEND_SIZE];
-                    memcpy(rsp, eph_s_pub, 32);
-                    memcpy(rsp + 32, cdsm_local_iid, CDSM_IID_SIZE);
-                    memcpy(rsp + 32 + CDSM_IID_SIZE, tag_s, sizeof(tag_s));
-                    if (write_exact(cfd, rsp, sizeof(rsp)) != 0) {
-                        snprintf(buff,sizeof(buff),"[handshaker.c] Erreur écriture réponse handshake [%s]", strerror(errno));
-                        Log(LOG_ERR,buff);
+                    __sync_fetch_and_add(&shm_info->stat_handshake_throttled, 1);
+                    close(cfd);
+                } else {
+                    int slot = -1;
+                    for (int i = 0; i < CDSM_HS_MAX_CONN; i++) {
+                        if (conns[i].fd < 0) { slot = i; break; }
+                    }
+                    if (slot < 0) {
+                        /* Table d'emplacements saturée par des clients lents
+                           (flood distribué) : on ferme sans lire ni répondre. */
+                        close(cfd);
+                    } else {
+                        conns[slot].fd = cfd;
+                        conns[slot].addr = caddr;
+                        conns[slot].got = 0;
+                        conns[slot].deadline_ms = now + (uint64_t)read_timeout_ms;
+                        struct timeval stv;
+                        stv.tv_sec = read_timeout_ms / 1000;
+                        stv.tv_usec = (read_timeout_ms % 1000) * 1000;
+                        setsockopt(cfd, SOL_SOCKET, SO_SNDTIMEO, &stv, sizeof(stv));
                     }
                 }
-                OPENSSL_cleanse(eph_s_priv, sizeof(eph_s_priv));
-                OPENSSL_cleanse(ss, sizeof(ss));
-                OPENSSL_cleanse(session, sizeof(session));
             }
         }
-        close(cfd);
+
+        /* Lecture des connexions en cours, sans jamais bloquer : chaque
+           emplacement avance au rythme de ses octets, sous sa deadline. */
+        for (int i = 1; i < nfds; i++) {
+            int idx = pconn[i];
+            if (idx < 0 || conns[idx].fd < 0) continue;
+            short re = pfds[i].revents;
+            if (!(re & (POLLIN | POLLHUP | POLLERR | POLLNVAL))) continue;
+            if (now >= conns[idx].deadline_ms) {
+                close(conns[idx].fd);
+                conns[idx].fd = -1;
+                continue;
+            }
+            int complete = 0, drop = 0;
+            for (;;) {
+                size_t room = sizeof(conns[idx].buf) - conns[idx].got;
+                ssize_t r = recv(conns[idx].fd, conns[idx].buf + conns[idx].got,
+                                 room, MSG_DONTWAIT);
+                if (r > 0) {
+                    conns[idx].got += (size_t)r;
+                    if (conns[idx].got == sizeof(conns[idx].buf)) {
+                        complete = 1;
+                        break;
+                    }
+                    continue;
+                }
+                if (r == 0) { drop = 1; break; }
+                if (errno == EINTR) continue;
+                if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+                drop = 1;
+                break;
+            }
+            if (complete) {
+                hs_handle_complete(shm_info, conns[idx].fd, &conns[idx].addr,
+                                   conns[idx].buf);
+                close(conns[idx].fd);
+                conns[idx].fd = -1;
+            } else if (drop) {
+                close(conns[idx].fd);
+                conns[idx].fd = -1;
+            }
+        }
+    }
+
+    for (int i = 0; i < CDSM_HS_MAX_CONN; i++) {
+        if (conns[i].fd >= 0) close(conns[i].fd);
     }
     close(sockfd);
     shm_info->handshake_listener_fd = -1;

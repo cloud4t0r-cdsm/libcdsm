@@ -327,6 +327,7 @@ static int probe_ip(const char *ip, int port, int timeout_ms,
            écriture (elle est morte, ou son listener a été arrêté). write() brut
            tuerait le thread de scan — et donc le nœud — par SIGPIPE. */
         ssize_t w = send(sock, req + sent, sizeof(req) - sent, MSG_NOSIGNAL);
+        if (w < 0 && errno == EINTR) continue;   /* HS-3 : signal transitoire */
         if (w <= 0) {
             OPENSSL_cleanse(eph_priv, sizeof(eph_priv));
             close(sock);
@@ -340,6 +341,7 @@ static int probe_ip(const char *ip, int port, int timeout_ms,
     unsigned char *pr = rsp; size_t need = sizeof(rsp);
     while (need > 0) {
         ssize_t rr = read(sock, pr, need);
+        if (rr < 0 && errno == EINTR) continue;  /* HS-3 : signal transitoire */
         if (rr <= 0) {
             OPENSSL_cleanse(eph_priv, sizeof(eph_priv));
             close(sock);
