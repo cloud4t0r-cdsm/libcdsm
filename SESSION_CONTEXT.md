@@ -1397,9 +1397,15 @@ traiter en M2.
   `shared_list` (en plus de `shared_export`/`shared_sync`) ; test builtin
   **11 assertions**.
 - Totaux `cbash` : table **367**, RPC **64**, builtin **11**, transport
-  **17** ; `check-asan` propre. Restent pour M3 : packaging/systemd socket
-  activation multi-uid, `SUBSCRIBE`/`NOTIFY` (pull via `PROMPT_COMMAND` en
-  attendant), GC des tombes, CI cbash.
+  **17** ; `check-asan` propre.
+- **M3 partiel (`ef9145b`)** : socket activation systemd (`LISTEN_FDS`/
+  `LISTEN_PID`, fd 3), options réseau par variables d'environnement protégées
+  (`CBASH_TOKEN/CIDR/PORT/BUDGET/GROUP`), unités `packaging/cbash-agent@.socket`
+  et `.service`, compte `cdsm-agent` + groupe `cdsm`, token hors ligne de
+  commande. Auth groupe vérifiée avec `setpriv` : client d'un autre uid avec
+  le bon gid accepté, hors groupe refusé. Test `check-socket` PASS.
+  Restent : test systemd réel multi-uid, `SUBSCRIBE`/`NOTIFY` (pull via
+  `PROMPT_COMMAND` en attendant), GC des tombes, CI cbash.
 
 ---
 
