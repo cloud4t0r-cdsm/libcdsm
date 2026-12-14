@@ -1289,8 +1289,10 @@ shell ajoute la couche variables.
 figées dans `DESIGN_F1.md` §11 : agent par machine, merge LWW par clé + hook
 dans la lib, sérialisation complète 1 Mio, builtin chargeable puis clone
 patché, auto-spawn de l'agent par le builtin. Prochain jalon : M0 (prototype
-mono-machine). Cette section est un reflet public de la section 8 de
-`SESSION_CONTEXT.md`, qui reste le document de référence.
+mono-machine). **L'implémentation vit dans le dépôt séparé `cdsm/cbash`**
+(squelette initial créé le 2026-12-14, licence GPLv3 ; `libcdsm` reste MIT et
+ne fournit que le hook de merge). Cette section est un reflet public de la
+section 8 de `SESSION_CONTEXT.md`, qui reste le document de référence.
 
 ### Les trois gaps architecturaux à fermer d'abord
 

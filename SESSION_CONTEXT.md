@@ -1788,6 +1788,9 @@ qui reclasse les priorités du catalogue.
 > loggés/`shared_status`, état volatil, `bash-devel` système, sous-shells
 > héritent et propagent, auto-spawn de l'agent par le builtin. Prochain
 > jalon M0 ; voir aussi le point `max_seen` au redémarrage (M2).
+> **Dépôt d'implémentation : `cdsm/cbash`** (squelette initial local du
+> 2026-12-14, licence GPLv3, copie de `DESIGN_F1.md` dans `docs/`). `libcdsm`
+> reste MIT et ne porte que le hook de merge (M1).
 
 ### Les trois gaps architecturaux à fermer d'abord (vérifiés dans le code)
 

@@ -2,6 +2,8 @@
 
 **Statut : ARBITRÉ le 2026-12-14, aucune ligne de code.** Décisions figées
 en §11 ; prochain jalon M0. Rédigé le 2026-12-13.
+**Implémentation : dépôt séparé `cdsm/cbash`** (copie de ce document dans
+`cbash/docs/DESIGN_F1.md`).
 
 Objectif F-1 (cap fixé le 2026-10-06) : intégrer libcdsm dans un **clone de
 bash** pour offrir des **variables partagées entre des bash de machines
