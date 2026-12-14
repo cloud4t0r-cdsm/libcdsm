@@ -347,9 +347,14 @@ noms/attributs soient identiques entre les deux (`declare -c` ↔
                                1 Mio, hook de merge)
 ```
 
-- **Agent** : `cdsm-agent <token> <cidr> <port> [budget]` ; socket
-  `$XDG_RUNTIME_DIR/cdsm-<hash>.sock` (0600, `SO_PEERCRED` = même uid) ;
-  `PR_SET_DUMPABLE=0` ; journalisation via `Log`.
+- **Agent** : `cdsm-agent` **système**, un par (machine, cluster), config
+  protégée (token/CIDR/port non exposés aux shells) ; socket
+  `/run/cbash/<cluster>.sock`, répertoire 0750 `root:cdsm`, socket 0660
+  `root:cdsm` ; `SO_PEERCRED` + `SO_PEERGROUPS` vérifient l'appartenance au
+  groupe autorisé (v1 : `cdsm`) ; `PR_SET_DUMPABLE=0` ; journalisation via
+  `Log`. Démarrage par `systemd` **socket activation** : le premier client
+  réveille l'agent, qui tourne sous un compte de service (pas sous l'uid du
+  shell).
 - **RPC** : trames `[u32 type][u32 len][payload]` ; `SET`, `DEL`, `GET`,
   `LIST`, `SUBSCRIBE`, `NOTIFY`, `PING`. Une seule écriture à la fois
   (mutex) ; sérialisation du segment sous `cdsm_shm_lock` ; notification des
@@ -404,10 +409,11 @@ que par le hook de merge.
 3. **Conflit même clé** : LWW déterministe (version, origine). Faut-il
    avertir l'utilisateur quand une écriture locale perd ? Proposition :
    `shared_status`/log, pas d'erreur bloquante.
-4. **Sécurité locale** : tout processus du même uid peut lire/écrire toutes
-   les variables partagées (socket 0600 + peer cred). Les secrets d'un shell
-   sont donc visibles par les autres shells de l'utilisateur — à documenter,
-   et à restreindre par politique si besoin.
+4. **Sécurité locale** : agent **partagé** par machine/cluster ; accès par
+   socket 0660 dans `/run/cbash`, groupe autorisé `cdsm` ;
+   `SO_PEERCRED` + `SO_PEERGROUPS`. Tous les membres autorisés lisent/écrivent
+   toutes les variables en v1 (documenté) ; l'isolation par uid ou des ACL par
+   variable sont des évolutions ultérieures.
 5. **Persistance** : l'état vit dans la mémoire de l'agent et le segment ; il
    disparaît si tous les agents s'arrêtent. Persistance disque optionnelle
    (hors v1).
@@ -421,9 +427,10 @@ que par le hook de merge.
 9. **Sous-shells et `export`** : un sous-shell qui écrit une variable partagée
    doit-il propager ? Proposition v1 : oui, l'attribut est hérité ; les
    tableaux et les namerefs sont refusés explicitement.
-10. **Agent unique par cluster et par machine** : plusieurs clusters ⇒
-    plusieurs agents ; le nom de socket inclut l'empreinte (token, cidr,
-    port).
+10. **Agent unique par cluster et par machine** : service système, socket
+    `/run/cbash/<cluster>.sock` (nom de cluster fourni par la config, pas le
+    token) ; plusieurs clusters ⇒ plusieurs instances. L'accès est contrôlé
+    par le groupe autorisé, pas par l'uid du shell.
 
 ---
 
@@ -436,7 +443,7 @@ que par le hook de merge.
 | Emplacement du merge | **Hook dans la lib** | Seul changement du cœur, comportement par défaut inchangé |
 | Taille | **Sérialisation complète, budget 1 Mio** | Pas d'allocateur, compaction gratuite, refus propre |
 | Intégration bash | **Builtin chargeable, puis clone patché** | Valide le backend vite, garde l'UX transparente pour la fin |
-| Démarrage agent | **Auto-spawn par le builtin** | Décision d'arbitrage : pas de lancement manuel imposé ; détails à régler en M0 |
+| Démarrage agent | **Socket activation systemd** | Agent système partagé : le premier client le réveille ; un shell utilisateur ne peut pas lancer un agent sous un autre uid |
 
 Estimation indicative : M0–M2 **1 à 2 semaines**, M3 **2 à 3 jours**,
 M4 (clone bash) **2 à 4 semaines** selon le niveau de transparence visé.
@@ -457,14 +464,15 @@ document sont retenues, sauf le démarrage de l'agent (auto-spawn choisi).
 | **§9.1 — portée** | Opt-in strict via `shared_export` ; refus explicite des variables spéciales bash. |
 | **§9.2 — export local** | `shared_export FOO=bar` crée une variable shell locale **avec attribut exporté** (visible par `$FOO` et dans l'environnement des commandes externes), en plus de l'entrée partagée. |
 | **§9.3 — conflit même clé** | LWW `(version, origine)` ; **log + compteur `shared_status`**, pas d'erreur bloquante. |
-| **§9.4 — sécurité locale** | Confiance au même uid : socket 0600 + `SO_PEERCRED`, `PR_SET_DUMPABLE=0`, documenté ; pas d'ACL par variable en v1. |
+| **§9.4 — sécurité locale** | **Agent partagé multi-utilisateur** : socket 0660 `/run/cbash`, groupe autorisé `cdsm`, `SO_PEERCRED` + `SO_PEERGROUPS`, `PR_SET_DUMPABLE=0`. Tous les membres autorisés partagent les variables en v1 ; isolation par uid/ACL plus tard. |
 | **§9.5 — persistance** | **Volatile en v1** : mémoire agent + segment ; perdu si tous les agents s'arrêtent. Persistance disque hors v1. |
 | **§9.6 — en-têtes bash** | Compilation contre **`bash-devel` système** (en-têtes de la version installée), contrôle de version au build, test `enable -f` à l'installation. |
 | **§9.7 — budget** | Budget dans l'en-tête du payload ; un budget différent est rejeté avec message explicite (logique D-14). |
 | **§9.8 — noms/valeurs** | Noms `[A-Za-z_][A-Za-z0-9_]*`, casse significative ; valeurs octets sans NUL ; défauts nom ≤ 127 o / valeur ≤ 64 Kio, configurables. |
 | **§9.9 — sous-shells** | Le sous-shell **hérite de l'attribut et propage** ses écritures ; tableaux, namerefs et variables spéciales refusés. |
-| **§9.10 — agents** | Un agent par (machine, cluster) ; socket dans `$XDG_RUNTIME_DIR`, nom avec empreinte (token, cidr, port) + uid. |
-| **Démarrage agent** | **Auto-spawn par le builtin** si le socket est absent. À régler en M0/M3 : source de la config (token/cidr/port), détachement, verrou anti-double démarrage, propagation des erreurs au shell. |
+| **§9.10 — agents** | Un agent système par (machine, cluster) ; socket `/run/cbash/<cluster>.sock` (nom de cluster, pas le token), accès par groupe autorisé. |
+| **Multi-uid** | **Oui** : plusieurs uid sur la même machine partagent le cluster via l'agent système et le groupe `cdsm`. Le modèle « même uid » est abandonné. |
+| **Démarrage agent** | **Socket activation systemd** : le premier client réveille l'agent. Le builtin ne peut pas lancer un agent système sous un autre uid ; en mode développement, un agent explicite avec `--socket` reste possible. |
 
 **Point à trancher en M2** (identifié pendant l'arbitrage) : au redémarrage de
 l'agent, `max_seen` repart de 0. Une écriture locale immédiate pourrait perdre

@@ -1648,12 +1648,15 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
     `pkg-config` avec les deux formes d'inclusion, compilation et exécution des
     deux consommateurs — RC=0 dans l'arbre et en clone frais.
 13. **F-1 — projet bash à variables cluster** (voir §8) : **arbitrage rendu
-    le 2026-12-14** (`DESIGN_F1.md` §11). Choix figés : agent par machine,
-    LWW par clé avec hook de merge dans la lib, sérialisation complète avec
-    budget 1 Mio, builtin chargeable puis clone patché, auto-spawn de l'agent
-    par le builtin. **Prochain jalon : M0 (prototype mono-machine)** —
-    bibliothèque de table TLV, agent, RPC Unix, builtin minimal
-    `shared_export`/`shared_sync`, tests de fusion. Point à trancher en M2 :
+    le 2026-12-14** (`DESIGN_F1.md` §11). Choix figés : agent **système
+    partagé** par machine/cluster (socket 0660 `/run/cbash`, groupe autorisé
+    `cdsm`, `SO_PEERCRED`/`SO_PEERGROUPS`, systemd socket activation ;
+    plusieurs uid sur la même machine partagent le cluster), LWW par clé
+    avec hook de merge dans la lib, sérialisation complète avec budget 1 Mio,
+    builtin chargeable puis clone patché. **M0 en cours dans `cdsm/cbash`** :
+    `libvars` (table TLV, budget, merge LWW, 367 assertions + ASan) est fait ;
+    restent agent + RPC Unix, builtin minimal, test deux shells. Point à
+    trancher en M2 :
     réinitialisation de `max_seen` au redémarrage de l'agent. Restent, hors
     blocage : mTLS/identité par nœud, relecture du handshake maison.
 14. ~~**Findings P2 R-10 à R-23**~~ — **faits** (voir §2v) : écho de
@@ -1781,13 +1784,16 @@ même segment réseau. La lib fournit la couche SHM + réseau + élection de
 jeton ; le shell ajoute la couche variables. C'est l'objectif à moyen terme
 qui reclasse les priorités du catalogue.
 
-> **Arbitrage F-1 (2026-12-14)** : décisions figées dans `DESIGN_F1.md` §11 —
-> agent par machine, LWW par clé `(Lamport, origine)` + hook de merge dans la
-> lib, sérialisation complète avec budget 1 Mio, builtin chargeable d'abord,
-> clone patché ensuite, `shared_export` local + exporté, conflits LWW
-> loggés/`shared_status`, état volatil, `bash-devel` système, sous-shells
-> héritent et propagent, auto-spawn de l'agent par le builtin. Prochain
-> jalon M0 ; voir aussi le point `max_seen` au redémarrage (M2).
+> **Arbitrage F-1 (2026-12-14, complété multi-uid)** : décisions figées dans
+> `DESIGN_F1.md` §11 — agent **système partagé** par machine/cluster (socket
+> 0660 `/run/cbash`, groupe autorisé `cdsm`, `SO_PEERCRED` + `SO_PEERGROUPS`,
+> démarrage systemd socket activation ; plusieurs uid partagent le cluster),
+> LWW par clé `(Lamport, origine)` + hook de merge dans la lib, sérialisation
+> complète avec budget 1 Mio, builtin chargeable d'abord, clone patché
+> ensuite, `shared_export` local + exporté, conflits LWW loggés/`shared_status`,
+> état volatil, `bash-devel` système, sous-shells héritent et propagent.
+> M0 en cours dans `cdsm/cbash` : `libvars` fait ; restent agent/RPC, builtin,
+> test deux shells. Voir aussi le point `max_seen` au redémarrage (M2).
 > **Dépôt d'implémentation : `cdsm/cbash`** (squelette initial local du
 > 2026-12-14, licence GPLv3, copie de `DESIGN_F1.md` dans `docs/`). `libcdsm`
 > reste MIT et ne porte que le hook de merge (M1).
