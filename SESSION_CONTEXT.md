@@ -16,6 +16,8 @@ reste à faire.
 > HS-3, HS-4 et HS-5 corrigés ; HS-2 documenté comme résidu assumé (§2ad).
 > **F-1 M1 fait** : hook de merge `cdsm_set_merge_fn` dans `libcdsm` (§2ae),
 > agent cbash relié au transport, convergence LWW multi-nœuds testée.
+> **F-1 M2 cœur fait** : barrière de reprise agent/`max_seen`, SIGKILL,
+> valeurs binaires, builtins étendus (§2af).
 > (Rejouée le 2026-12-11 : ASan 3× d'affilée 9/0 ; boucle ASan S1+S3
 > **3 runs / 0 rapport** ; CI ASan/TSan/install rejouée depuis un clone frais
 > simulé — les trois scripts RC=0.)
@@ -1377,6 +1379,30 @@ traiter en M2.
 
 ---
 
+### af) M2 cbash — reprise agent, binaire, builtins étendus — 2026-12-14
+
+- **Barrière de reprise** : après `cdsm_init` + hook + chargement du segment,
+  l'agent attend le premier snapshot si des pairs existent et que
+  `shm_initialized` est faux (`CDSM_AGENT_SYNC_TIMEOUT_MS`, défaut 5000 ms,
+  max 60 s). Sans cela, une écriture immédiate après redémarrage partait avec
+  `max_seen=0` et perdait au merge. Un cluster vide ou injoignable n'est pas
+  bloqué au-delà du timeout (avertissement loggé).
+- **Redémarrage brutal testé** : B est tué par SIGKILL (pas de `cdsm_cleanup`),
+  puis relancé ; le socket/segment périmés sont repris, A garde l'état, B
+  recharge `max_seen`/les clés A avant d'accepter `RKEY`. Test transport
+  **17 assertions**, stable 3 runs + ASan agent.
+- **Valeurs binaires** : `SET/GET` RPC transportent des octets avec NUL
+  (test agent, `64 assertions`).
+- **Builtins étendus** : `shared_status`, `shared_get`, `shared_unset`,
+  `shared_list` (en plus de `shared_export`/`shared_sync`) ; test builtin
+  **11 assertions**.
+- Totaux `cbash` : table **367**, RPC **64**, builtin **11**, transport
+  **17** ; `check-asan` propre. Restent pour M3 : packaging/systemd socket
+  activation multi-uid, `SUBSCRIBE`/`NOTIFY` (pull via `PROMPT_COMMAND` en
+  attendant), GC des tombes, CI cbash.
+
+---
+
 ## 3. Défauts encore ouverts
 
 | # | Défaut | Fichier | Priorité |
@@ -1696,9 +1722,11 @@ ont dû être réécrits parce qu'ils passaient systématiquement.
     avec hook de merge dans la lib, sérialisation complète avec budget 1 Mio,
     builtin chargeable puis clone patché. **M0 et M1 terminés dans
     `cdsm/cbash`** : libvars, agent/RPC, builtin, deux shells, hook de merge
-    `libcdsm` et convergence multi-nœuds (367 + 57 + 8 + 12 assertions,
-    ASan/UBSan propres). **Prochain jalon M2** : redémarrage agent/`max_seen`,
-    `SUBSCRIBE/NOTIFY`, GC des tombes. Point à trancher en M2 :
+    `libcdsm`, convergence multi-nœuds, puis M2 cœur (barrière reprise
+    `max_seen`, SIGKILL, binaire, builtins étendus) — 367 + 64 + 11 + 17
+    assertions, ASan/UBSan propres. **Prochain jalon M3** : packaging/systemd
+    multi-uid, `SUBSCRIBE/NOTIFY`, GC des tombes, CI cbash. Point à trancher en
+    M2 :
     réinitialisation de `max_seen` au redémarrage de l'agent. Restent, hors
     blocage : mTLS/identité par nœud, relecture du handshake maison.
 14. ~~**Findings P2 R-10 à R-23**~~ — **faits** (voir §2v) : écho de
@@ -1836,8 +1864,9 @@ qui reclasse les priorités du catalogue.
 > état volatil, `bash-devel` système, sous-shells héritent et propagent.
 > **M0 et M1 terminés dans `cdsm/cbash`** : libvars + agent/RPC + builtin +
 > test deux shells, puis hook de merge `cdsm_set_merge_fn` dans `libcdsm` et
-> convergence multi-nœuds (367/57/8/12 assertions). Prochain jalon M2 :
-> redémarrage agent/`max_seen`, `SUBSCRIBE/NOTIFY`, GC des tombes.
+> convergence multi-nœuds, puis M2 cœur (barrière reprise `max_seen`, SIGKILL,
+> binaire, builtins étendus ; 367/64/11/17 assertions). Prochain jalon M3 :
+> packaging/systemd multi-uid, `SUBSCRIBE/NOTIFY`, GC des tombes, CI cbash.
 > **Dépôt d'implémentation : `cdsm/cbash`** (squelette initial local du
 > 2026-12-14, licence GPLv3, copie de `DESIGN_F1.md` dans `docs/`). `libcdsm`
 > reste MIT et ne porte que le hook de merge (M1).
