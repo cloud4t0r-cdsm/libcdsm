@@ -1404,8 +1404,11 @@ traiter en M2.
   et `.service`, compte `cdsm-agent` + groupe `cdsm`, token hors ligne de
   commande. Auth groupe vérifiée avec `setpriv` : client d'un autre uid avec
   le bon gid accepté, hors groupe refusé. Test `check-socket` PASS.
-  Restent : test systemd réel multi-uid, `SUBSCRIBE`/`NOTIFY` (pull via
-  `PROMPT_COMMAND` en attendant), GC des tombes, CI cbash.
+  **CI cbash livrée (`b98487c`)** : `.gitlab-ci.yml` (build, unit+ASan,
+  intégration), clone `libcdsm` via `CI_JOB_TOKEN` (allowlist ajoutée) ;
+  pipeline **293** vert 3/3 (table 367 normal+ASan, agent 64, builtin 11,
+  socket activation, transport 17). Restent : test systemd réel multi-uid,
+  `SUBSCRIBE`/`NOTIFY` (pull via `PROMPT_COMMAND` en attendant), GC des tombes.
 
 ---
 
