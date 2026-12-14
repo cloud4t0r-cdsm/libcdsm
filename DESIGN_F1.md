@@ -1,7 +1,7 @@
 # libcdsm — conception F-1 : variables bash partagées entre machines
 
-**Statut : proposition, aucune ligne de code.** Document à arbitrer avant
-d'implémenter. Rédigé le 2026-12-13.
+**Statut : ARBITRÉ le 2026-12-14, aucune ligne de code.** Décisions figées
+en §11 ; prochain jalon M0. Rédigé le 2026-12-13.
 
 Objectif F-1 (cap fixé le 2026-10-06) : intégrer libcdsm dans un **clone de
 bash** pour offrir des **variables partagées entre des bash de machines
@@ -434,9 +434,41 @@ que par le hook de merge.
 | Emplacement du merge | **Hook dans la lib** | Seul changement du cœur, comportement par défaut inchangé |
 | Taille | **Sérialisation complète, budget 1 Mio** | Pas d'allocateur, compaction gratuite, refus propre |
 | Intégration bash | **Builtin chargeable, puis clone patché** | Valide le backend vite, garde l'UX transparente pour la fin |
+| Démarrage agent | **Auto-spawn par le builtin** | Décision d'arbitrage : pas de lancement manuel imposé ; détails à régler en M0 |
 
 Estimation indicative : M0–M2 **1 à 2 semaines**, M3 **2 à 3 jours**,
 M4 (clone bash) **2 à 4 semaines** selon le niveau de transparence visé.
+
+---
+
+## 11. Décisions d'arbitrage (2026-12-14)
+
+Arbitrage rendu avec Cloud4t0r. Les options marquées « recommandées » dans le
+document sont retenues, sauf le démarrage de l'agent (auto-spawn choisi).
+
+| Sujet | Décision |
+|---|---|
+| **P1 — multi-shell** | **Agent par machine** (`cdsm-agent`, un par couple machine/cluster), shells via socket Unix. Pas d'API d'attach ni d'élection de propriétaire. |
+| **P2 — merge** | **LWW par clé** `(version Lamport, origine 16 o)` + **hook de merge dans la lib** ; le `memcpy` reste le comportement par défaut sans hook. |
+| **P3 — taille** | **Sérialisation complète** de la table dans le segment, budget **1 Mio** par défaut, identique sur le cluster, refus `ENOSPC` propre. |
+| **P4 — bash** | **Builtin chargeable d'abord** (`enable -f`), clone patché (`declare -c`) ensuite. |
+| **§9.1 — portée** | Opt-in strict via `shared_export` ; refus explicite des variables spéciales bash. |
+| **§9.2 — export local** | `shared_export FOO=bar` crée une variable shell locale **avec attribut exporté** (visible par `$FOO` et dans l'environnement des commandes externes), en plus de l'entrée partagée. |
+| **§9.3 — conflit même clé** | LWW `(version, origine)` ; **log + compteur `shared_status`**, pas d'erreur bloquante. |
+| **§9.4 — sécurité locale** | Confiance au même uid : socket 0600 + `SO_PEERCRED`, `PR_SET_DUMPABLE=0`, documenté ; pas d'ACL par variable en v1. |
+| **§9.5 — persistance** | **Volatile en v1** : mémoire agent + segment ; perdu si tous les agents s'arrêtent. Persistance disque hors v1. |
+| **§9.6 — en-têtes bash** | Compilation contre **`bash-devel` système** (en-têtes de la version installée), contrôle de version au build, test `enable -f` à l'installation. |
+| **§9.7 — budget** | Budget dans l'en-tête du payload ; un budget différent est rejeté avec message explicite (logique D-14). |
+| **§9.8 — noms/valeurs** | Noms `[A-Za-z_][A-Za-z0-9_]*`, casse significative ; valeurs octets sans NUL ; défauts nom ≤ 127 o / valeur ≤ 64 Kio, configurables. |
+| **§9.9 — sous-shells** | Le sous-shell **hérite de l'attribut et propage** ses écritures ; tableaux, namerefs et variables spéciales refusés. |
+| **§9.10 — agents** | Un agent par (machine, cluster) ; socket dans `$XDG_RUNTIME_DIR`, nom avec empreinte (token, cidr, port) + uid. |
+| **Démarrage agent** | **Auto-spawn par le builtin** si le socket est absent. À régler en M0/M3 : source de la config (token/cidr/port), détachement, verrou anti-double démarrage, propagation des erreurs au shell. |
+
+**Point à trancher en M2** (identifié pendant l'arbitrage) : au redémarrage de
+l'agent, `max_seen` repart de 0. Une écriture locale immédiate pourrait perdre
+au merge face aux versions déjà présentes. Options : attendre la première
+synchro avant d'accepter un `SET`, ou initialiser le compteur d'une manière
+compatible avec les pairs. À documenter/tester avant M2.
 Le risque principal n'est ni le réseau ni la crypto (déjà en place) : c'est
 la **sémantique bash** (portée, sous-shells, synchronisation) et la
 maintenance du fork.
