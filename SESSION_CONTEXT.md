@@ -84,7 +84,7 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `b71ce70` | D-13 limite de débit : quota handshake par IP source, oracle `test_handshake_ratelimit` |
 | `1e01263` | **Proto v6** : arbre de clés HKDF, handshake ECDHE-PSK X25519, snapshots chiffrés par session, oracles `test_keys` / `test_sessions` |
 | `33f2921` | **Proto v7** : étirement Argon2id (64 MiB, t=3, p=1), sel KDF v2, KATs rebasés |
-| ce commit | Harnais loopback (netns sans privilège), pré-vol sur l'IP locale, pas de session avec soi-même, `ci/netns.sh` sans SKIP |
+| `89f22e7` | Harnais loopback (netns sans privilège), pré-vol sur l'IP locale, pas de session avec soi-même, `ci/netns.sh` sans SKIP |
 
 ---
 
@@ -348,7 +348,9 @@ Trois défauts, chacun avec son oracle dans `tests/unit` :
    sur des `pthread_t` non initialisés (SEGV réel, reproduit) → corrigé par
    `calloc` ; `pthread_mutexattr` jamais détruit (condition inverse) ; test
    `lock.__data.__owner` (interne glibc) → destroy inconditionnel.
-   Oracle : `test_init_fail_threads` (RLIMIT_NPROC + interposition de `close()`).
+   Oracle : `test_init_fail_threads` (interposition de `close()` ; l'échec de
+   `pthread_create` est désormais forcé par interposition, l'ancien
+   `RLIMIT_NPROC` n'étant pas appliqué sous root — voir §2y).
 
 ### m) CI et `make check` réparés (`56e15be`)
 
@@ -1385,7 +1387,7 @@ un benchmark non lancé par check :
 | `test_peers_race` | course table des pairs / réélection — **fatal sous ASan** si l'UAF revient, silencieux sinon |
 | `test_init_args` | refus propres de token NULL/vide/trop long, CIDR NULL/vide, port hors [1,65533] et `shm_size` nul/trop grand (R-7/R-8) |
 | `test_token_listener` | un client silencieux ne gèle plus la circulation du jeton |
-| `test_init_fail_threads` | échec `pthread_create` (RLIMIT_NPROC) nettoyé sans double close ni cancel garbage |
+| `test_init_fail_threads` | échec `pthread_create` forcé par interposition dans le binaire de test (indépendant de l'uid, `-rdynamic`) ; nettoyé sans double close ni cancel garbage |
 | `test_scan_local` | `find_local_ip_in_network_cidr` (inet_ntop, appels concurrents, interposition de l'ancienne `inet_ntoa`, refus CIDR strict R-13) |
 | `test_peers_scan` | un scan vide ne purge pas la table, un scan non vide purge les absents (R-6), copie `peer_min_ip` valable après free (R-14), tri numérique et préservation `fail_count`/backoff (R-24/R-26) |
 | `test_cleanup_global` | init/cleanup/init sans globale pendante (R-1), nom de segment sans token (R-12), second init refusé et retry après échec (R-18), `cleanup(NULL)` sûr et idempotent (R-20) |
