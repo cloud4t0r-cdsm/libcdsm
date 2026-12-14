@@ -12,8 +12,8 @@ reste à faire.
 > INSTALL/PKG-CONFIG — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : build `-Werror` **0 warning** ; `make check`
 > **13 PASS / 0 FAIL** ; **ASan 13/0** ; **TSan 13/0 sans rapport** ; netns
-> **25 PASS / 0 FAIL** (netns et loopback). Relecture handshake v7 : HS-1 et
-> HS-3 corrigés (§2ad).
+> **25 PASS / 0 FAIL** (netns et loopback). Relecture handshake v7 : HS-1,
+> HS-3, HS-4 et HS-5 corrigés ; HS-2 documenté comme résidu assumé (§2ad).
 > (Rejouée le 2026-12-11 : ASan 3× d'affilée 9/0 ; boucle ASan S1+S3
 > **3 runs / 0 rapport** ; CI ASan/TSan/install rejouée depuis un clone frais
 > simulé — les trois scripts RC=0.)
@@ -87,6 +87,7 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `33f2921` | **Proto v7** : étirement Argon2id (64 MiB, t=3, p=1), sel KDF v2, KATs rebasés |
 | `89f22e7` | Harnais loopback (netns sans privilège), pré-vol sur l'IP locale, pas de session avec soi-même, `ci/netns.sh` sans SKIP |
 | `561e27c` | Relecture handshake v7 : HS-1 deadline absolue + concurrence (`poll`, 16 emplacements), HS-3 `EINTR` client, oracle `test_handshake_slow` |
+| `9edb6c1` | Relecture handshake v7 : HS-4 `OPENSSL_cleanse` dans HKDF/HMAC, HS-5 commentaires/logs Argon2id ; HS-2 documenté résidu assumé |
 
 ---
 
@@ -1313,14 +1314,25 @@ rapport** (un run lancé en parallèle d'ASan a vu `test_token_listener` échoue
 sur le timing ; relancé seul → 13/0) ; netns **25/0** en mode netns **et**
 loopback ; `ci/install_check.sh` **RC=0**.
 
-**Findings encore ouverts (non corrigés dans ce lot)** :
-- **HS-2** : rejeu d'un hello valide → session inutilisable stockée sous l'IP
-  source de l'attaquant, rotation de la table de 256 sessions en attaque
-  distribuée.
-- **HS-4** : `memset` au lieu d'`OPENSSL_cleanse` pour `prk`/`t1`/`block`/`full`
-  dans `cdsm_hkdf_info` et `cdsm_hmac_tag`.
-- **HS-5** : commentaires périmés « PBKDF2 » dans `handshake.c`,
-  `cdsm_crypto.c` et `cdsm_proto.h` (remplacé par Argon2id en v7).
+**Lot suivant (`9edb6c1`, 2026-12-14)** :
+- **HS-4 (CORRIGÉ)** : `cdsm_hkdf_info` et `cdsm_hmac_tag` (`src/cdsm_crypto.c`)
+  effacent `prk`, `t1`, `block`, `full` avec `OPENSSL_cleanse` (et aussi sur
+  les chemins d'échec) au lieu de `memset`, que le compilateur peut éliminer.
+- **HS-5 (CORRIGÉ)** : commentaires et messages périmés « PBKDF2 » remplacés
+  par Argon2id / « PBKDF2 en v4-v6 » dans `handshake.c`, `cdsm_crypto.c`,
+  `cdsm_proto.h`, `cdsm_crypto.h`, `cdsm_common.h`, `libcdsm.c` et
+  `test_protocol.c`. Les mentions historiques de README/SESSION/DESIGN sont
+  conservées. Validation : `make check` 13/0, ASan 13/0, TSan 13/0 sans rapport.
+
+**Résidu assumé — HS-2 (documenté, non corrigé)** : rejeu d'un hello valide.
+Un attaquant qui rejoue un `tag_c` capturé depuis une autre IP source
+déclenche un X25519 et stocke une session qu'il **ne peut pas dériver** (il
+n'a pas l'éphémère privé client, détruit après le handshake) ; il ne peut ni
+déchiffrer ni usurper. Effet limité à la rotation de la table de 256 sessions
+en attaque **distribuée** (une IP = un emplacement) et au coût X25519. Fermer
+ce résidu demanderait une confirmation de clé côté client (échange
+supplémentaire, bump de protocole) ; assumé en l'état et documenté dans
+README (Limitations / Securite) et `DESIGN_PROTO_V6.md`.
 
 ---
 

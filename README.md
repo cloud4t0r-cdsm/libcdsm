@@ -589,8 +589,14 @@ Limitations / Securite:
   handshake, HMAC jeton et noms de logs/segment.
 - Le sel du KDF est **public** (réseau + port observables) : il sépare les
   clusters, il n'ajoute aucun secret.
-- Pas de protection anti-rejeu active (un attaquant pourrait rejouer le hash si le
-  même nonce était répété; probabilités faibles car nonce aléatoire 128 bits).
+- **Rejeu d'un hello valide (HS-2, résidu assumé)** : le serveur ne mémorise
+  pas les `nonce_c`/`eph_c` déjà vus. Rejouer un `tag_c` capturé depuis une
+  autre IP source déclenche un X25519 et enregistre une session que
+  l'attaquant **ne peut pas dériver** (il lui manque l'éphémère privé client,
+  détruit après le handshake) : ni déchiffrement ni usurpation. Seul effet :
+  rotation de la table de 256 sessions en attaque **distribuée** (une IP = un
+  emplacement) et coût X25519. Fermer ce résidu demanderait une confirmation
+  de clé client (échange supplémentaire, bump de protocole).
 - Pas de canal chiffré (TLS) — un MITM peut forcer des nonces contrôlés pour
   collecter des équations ; il ne peut pas produire de tag valide sans la PSK.
 
@@ -1092,7 +1098,7 @@ Action:
 - **CI réelle 2026-12-11** : jobs `sanitizer-asan`, `sanitizer-tsan` (clang) et `install-check` en stage `test` ; scripts `ci/` (ASan, TSan, `make install` + pkg-config) ; les six rapports TSan fermés — atomiques C11 pour `cdsm_global_stop`, `stop_thread` et `listener_fd` (échange atomique du fd listener), lectures de `has_jeton` verrouillées dans les harnais. Baselines : ASan **9/0**, TSan **9/0 sans rapport**, `make check` **9/0**, netns **25/0**, boucle ASan S1+S3 **3 runs propres**. Pipelines **271–273** encore rouges sur `runner_system_failure` (démon Docker du runner `192.168.0.183:2375` non joignable), jobs de test `skipped`.
 - **Pipeline 275 (2026-12-11)** : runner réparé, `build-job` et `install-check-job` **success** ; quatre jobs de test rouges, corrigés ensuite : interposition `pthread_create` dans `test_init_fail_threads` (le conteneur CI en root n'applique pas `RLIMIT_NPROC`) ; course réelle sur `first_scan_done` lue hors verrou dans `update_ips` (R-35, TSan) ; job netns réparé via `ci/netns.sh` (paquet `iproute` sous Fedora, préflight userns avec **SKIP** explicite sur runner non privilégié). Baselines après correctif : `make check` **9/0**, ASan **9/0**, TSan **9/0 sans rapport**, netns **25/0**. **Pipeline 276 (`2f09468`) : VERT, 6/6 jobs `success`** (unit/ASan/TSan 9/0, install OK) ; le job netns passe par un **SKIP** explicite car le seccomp du runner refuse les user namespaces — les 25 scénarios netns restent validés localement.
 - **Protocoles v6/v7 et harnais sans privilège (2026-12-13)** : v6 (arbre de clés HKDF, handshake ECDHE-PSK X25519, snapshots chiffrés par session) et v7 (étirement Argon2id 64 MiB/t=3/p=1, sel KDF v2) ; `make check` **12/0**, ASan **12/0**, TSan **12/0**, netns **25/0**. Le job CI `netns` ne se saute plus : `ci/netns.sh` bascule en **mode loopback** quand les user namespaces sont refusés, et les 25 scénarios y passent aussi. Au passage, le pré-vol lie désormais les trois ports à l'IP locale (comme les listeners depuis D-1/8c), et un nœud n'enregistre plus de session avec lui-même.
-- **Relecture handshake v7 (2026-12-14)** : HS-1 — le listener handshake passe à une boucle `poll()` mono-thread (16 connexions en cours, deadline absolue à l'accept(), `CDSM_HS_READ_TIMEOUT_MS`), fermant le slowloris par réarmement de `SO_RCVTIMEO` et la saturation par une seule IP ; HS-3 — `EINTR` réessayé côté sonde `probe_ip`. Nouveau test `test_handshake_slow`. Baselines : `make check` **13/0**, ASan **13/0**, TSan **13/0 sans rapport**, netns **25/0** (netns + loopback). Restent ouverts HS-2 (rejeu de hello / rotation de sessions), HS-4 (effacement `memset` dans HKDF/HMAC) et HS-5 (commentaires PBKDF2 périmés).
+- **Relecture handshake v7 (2026-12-14)** : HS-1 — le listener handshake passe à une boucle `poll()` mono-thread (16 connexions en cours, deadline absolue à l'accept(), `CDSM_HS_READ_TIMEOUT_MS`), fermant le slowloris par réarmement de `SO_RCVTIMEO` et la saturation par une seule IP ; HS-3 — `EINTR` réessayé côté sonde `probe_ip`. Nouveau test `test_handshake_slow`. Baselines : `make check` **13/0**, ASan **13/0**, TSan **13/0 sans rapport**, netns **25/0** (netns + loopback). HS-4 (`OPENSSL_cleanse` dans HKDF/HMAC) et HS-5 (commentaires/logs Argon2id) corrigés dans `9edb6c1` ; HS-2 (rejeu de hello / rotation de sessions en attaque distribuée) est documenté comme résidu assumé dans « Limitations / Securite ».
 - Scan initial synchronisé dans `cdsm_init` (réduction latence de découverte).
 - Suppression de l'auto-initialisation « seul après premier scan » ; initialisation locale seulement après mutation réelle ou snapshot.
 - Incrément de l'epoch désormais effectué aussi en mode solo lors de la première mutation.

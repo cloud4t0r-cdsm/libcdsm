@@ -286,6 +286,12 @@ Nouveaux compteurs R-28 : `sessions_etablies`, `sessions_expirees`,
 - Argon2id, mTLS, protocole formellement vérifié : hors v6.
 - Le payload SHM reste non sérialisé (R-11) : endianness et layout identiques
   requis.
+- **Rejeu d'un hello valide (HS-2)** : sans cache des `nonce_c`/`eph_c`, un
+  `tag_c` capturé peut être rejoué depuis une autre IP ; le serveur stocke
+  alors une session que l'attaquant ne peut pas dériver (éphémère privé client
+  détruit). Effet limité à la rotation de la table de sessions en attaque
+  distribuée et au coût X25519. Assumé ; fermeture ultérieure possible via une
+  confirmation de clé client (bump de protocole).
 
 ---
 
