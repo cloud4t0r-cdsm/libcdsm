@@ -1407,8 +1407,11 @@ traiter en M2.
   **CI cbash livrée (`b98487c`)** : `.gitlab-ci.yml` (build, unit+ASan,
   intégration), clone `libcdsm` via `CI_JOB_TOKEN` (allowlist ajoutée) ;
   pipeline **293** vert 3/3 (table 367 normal+ASan, agent 64, builtin 11,
-  socket activation, transport 17). Restent : test systemd réel multi-uid,
-  `SUBSCRIBE`/`NOTIFY` (pull via `PROMPT_COMMAND` en attendant), GC des tombes.
+  socket activation, transport 17). Unités validées par
+  `systemd-analyze verify --root`, auth multi-uid réelle avec un second compte
+  local (uid 1002, gid autorisé). **M3 v1 clos** avec deux limites assumées :
+  pas de push `SUBSCRIBE`/`NOTIFY` (pull via `shared_sync`/`PROMPT_COMMAND`),
+  pas de GC des tombes (table bornée par le budget).
 - **Flake netns CI S2 (pipeline 291)** : `A n'a pas recu la valeur de B`. Cause
   établie sur trace : B peut rendre `cdsm_init` en mode solo avant d'avoir vu
   A ; S2 écrit alors depuis B, puis le snapshot initial **vide** d'A (epoch
