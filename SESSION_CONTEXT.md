@@ -1409,6 +1409,15 @@ traiter en M2.
   pipeline **293** vert 3/3 (table 367 normal+ASan, agent 64, builtin 11,
   socket activation, transport 17). Restent : test systemd réel multi-uid,
   `SUBSCRIBE`/`NOTIFY` (pull via `PROMPT_COMMAND` en attendant), GC des tombes.
+- **Flake netns CI S2 (pipeline 291)** : `A n'a pas recu la valeur de B`. Cause
+  établie sur trace : B peut rendre `cdsm_init` en mode solo avant d'avoir vu
+  A ; S2 écrit alors depuis B, puis le snapshot initial **vide** d'A (epoch
+  supérieure) écrase la valeur de B dans le modèle `memcpy` legacy, et B ne la
+  rediffuse plus. Correctif harnais : S1 attend `init=1` dans `node.log` de B
+  (preuve d'application du snapshot initial d'A) avant S2. Validation locale :
+  S1/S2 loopback 5 runs PASS, suites complètes loopback **25/0** et netns
+  **25/0**. Le modèle legacy reste sujet à cette course en bootstrap ; le hook
+  de merge F-1 l'élimine.
 
 ---
 

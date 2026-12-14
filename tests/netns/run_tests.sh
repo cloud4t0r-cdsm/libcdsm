@@ -255,6 +255,14 @@ sc_basic() {
     wait_for "$WORK/B/node.log" 'ready' 30 || { ko "S1 B n'a pas demarre"; dump_node B; return; }
     ok "les deux noeuds ont initialise (cdsm_init rendu)"
 
+    # `cdsm_init` peut rendre la main en mode solo si le scan initial de B n'a
+    # pas encore vu A. Le premier snapshot (vide) d'A, d'epoch superieure, peut
+    # alors ecraser une valeur ecrite par B avant que B ne connaisse A : le flake
+    # S2 « A n'a pas recu la valeur de B ». On attend donc que B ait reellement
+    # applique le snapshot initial d'A avant de lancer S2.
+    wait_for "$WORK/B/node.log" 'init=1' 30 \
+        || { ko "S1 B n'a pas applique de snapshot initial (init=1 attendu)"; dump_node A; dump_node B; return; }
+
     # --- S2 empile : aucun hote fantome ne doit apparaitre -----------------
     # Le scan initial est une course de demarrage : A demarre 1 s avant B et peut
     # legitimement ne voir que lui-meme au premier scan. Ce qui compte pour D-1
