@@ -177,9 +177,10 @@ dérivation (`OPENSSL_cleanse`).
 
 +64 octets par requête, +32 par réponse, une génération X25519 et un DH par
 connexion. Le scan fait un handshake par pair toutes les 10 s : coût
-négligeable (X25519 ≈ dizaines de µs), très loin du PBKDF2 de démarrage.
-Timeouts inchangés (2 s de lecture, 800 ms de connect) ; pas de message
-supplémentaire, donc pas de gel supplémentaire d'un client muet.
+négligeable (X25519 ≈ dizaines de µs), très loin du KDF de démarrage.
+Depuis HS-1 (2026-12-14), la lecture a une deadline absolue de 2 s par
+connexion (`CDSM_HS_READ_TIMEOUT_MS`) et jusqu'à 16 connexions sont servies
+concurremment par `poll()` ; le connect client reste à 800 ms.
 
 ---
 

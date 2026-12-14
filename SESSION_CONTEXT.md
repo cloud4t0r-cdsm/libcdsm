@@ -11,8 +11,9 @@ reste à faire.
 > LOOPBACK** (netns en CI sans privilège), R-1 à R-35, ASan/TSan,
 > INSTALL/PKG-CONFIG — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : build `-Werror` **0 warning** ; `make check`
-> **12 PASS / 0 FAIL** ; **ASan 12/0** ; **TSan 12/0 sans rapport** ; netns
-> **25 PASS / 0 FAIL**.
+> **13 PASS / 0 FAIL** ; **ASan 13/0** ; **TSan 13/0 sans rapport** ; netns
+> **25 PASS / 0 FAIL** (netns et loopback). Relecture handshake v7 : HS-1 et
+> HS-3 corrigés (§2ad).
 > (Rejouée le 2026-12-11 : ASan 3× d'affilée 9/0 ; boucle ASan S1+S3
 > **3 runs / 0 rapport** ; CI ASan/TSan/install rejouée depuis un clone frais
 > simulé — les trois scripts RC=0.)
@@ -85,6 +86,7 @@ Branche `main`, à jour avec `origin/main`. Derniers commits (ordre chronologiqu
 | `1e01263` | **Proto v6** : arbre de clés HKDF, handshake ECDHE-PSK X25519, snapshots chiffrés par session, oracles `test_keys` / `test_sessions` |
 | `33f2921` | **Proto v7** : étirement Argon2id (64 MiB, t=3, p=1), sel KDF v2, KATs rebasés |
 | `89f22e7` | Harnais loopback (netns sans privilège), pré-vol sur l'IP locale, pas de session avec soi-même, `ci/netns.sh` sans SKIP |
+| `561e27c` | Relecture handshake v7 : HS-1 deadline absolue + concurrence (`poll`, 16 emplacements), HS-3 `EINTR` client, oracle `test_handshake_slow` |
 
 ---
 
@@ -1269,6 +1271,59 @@ répond).
 
 ---
 
+### ad) Relecture du handshake v7 — HS-1 (deadline + concurrence) et HS-3 (EINTR) — 2026-12-14
+
+Relecture du handshake v7 (code, crypto, sessions, appelants). Points solides
+confirmés : transcript complet et comparé en temps constant, serveur qui
+vérifie `tag_c` avant réponse, X25519 éphémère avec rejet du secret tout-à-zéro,
+séparation de domaine, sessions purgées par iid, aucun repli statique.
+
+**HS-1 — slowloris sur le listener handshake (CORRIGÉ, `561e27c`).**
+`read_exact()` bouclait sur `read()` avec `SO_RCVTIMEO` 2 s : le timeout est
+réarmé à **chaque** lecture partielle, donc 1 octet toutes les 1,9 s gardait
+le thread mono-thread bloqué ~190 s pour 100 octets. Même sans drip, le quota
+de 6 tentatives / 10 s × 2 s = 12 s > fenêtre permettait à une seule IP de
+saturer le listener. Correctif (`src/handshake.c`) : boucle d'événements
+`poll()` mono-thread, jusqu'à **16 connexions simultanées** (`CDSM_HS_MAX_CONN`,
+> quota par IP), lecture non bloquante (`recv(MSG_DONTWAIT)`), **deadline
+absolue fixée à l'accept()** et jamais repoussée ; au-delà, l'emplacement est
+fermé. Timeout configurable par `CDSM_HS_READ_TIMEOUT_MS` (défaut 2000 ms).
+Plus de thread supplémentaire, donc pas de risque de fuite sur le chemin
+`pthread_cancel` de `err_init`. Résidu assumé : un flood **distribué** peut
+remplir les 16 emplacements (même limite que le quota par IP).
+
+**HS-3 — `EINTR` non géré côté client (CORRIGÉ, `561e27c`).**
+`src/scanlan.c` (`probe_ip`) traite désormais `EINTR` en réessayant dans les
+boucles `send()` et `read()` de la réponse, au lieu d'abandonner la sonde.
+Pas d'oracle dédié (pas d'injection de signal), validé par relecture et suite
+existante.
+
+**Oracle HS-1** : `tests/unit/test_handshake_slow.c` (13e test de `make check`,
+timeout surchargé à 1 s). (1) client slowloris 1 octet / 50 ms : la connexion
+doit être coupée avant ~2 s (la boucle dure 3 s) ; (2) un client lent en cours
+ne doit pas retarder un handshake valide concurrent (> 600 ms = échec).
+**Contre-preuve rejouée** : copie de `src` avec la deadline repoussée à chaque
+lecture partielle (comportement de l'ancien `read_exact`) → **FAIL « client
+lent toujours ouvert apres 3 s (deadline ignoree) »** ; la propriété de
+concurrence n'a pas de contre-preuve séparée.
+
+**Validation (2026-12-14)** : build `-Werror` **0 warning** ; `make check`
+**13/0** ; test lent **5 runs PASS** ; ASan **13/0** ; TSan **13/0 sans
+rapport** (un run lancé en parallèle d'ASan a vu `test_token_listener` échouer
+sur le timing ; relancé seul → 13/0) ; netns **25/0** en mode netns **et**
+loopback ; `ci/install_check.sh` **RC=0**.
+
+**Findings encore ouverts (non corrigés dans ce lot)** :
+- **HS-2** : rejeu d'un hello valide → session inutilisable stockée sous l'IP
+  source de l'attaquant, rotation de la table de 256 sessions en attaque
+  distribuée.
+- **HS-4** : `memset` au lieu d'`OPENSSL_cleanse` pour `prk`/`t1`/`block`/`full`
+  dans `cdsm_hkdf_info` et `cdsm_hmac_tag`.
+- **HS-5** : commentaires périmés « PBKDF2 » dans `handshake.c`,
+  `cdsm_crypto.c` et `cdsm_proto.h` (remplacé par Argon2id en v7).
+
+---
+
 ## 3. Défauts encore ouverts
 
 | # | Défaut | Fichier | Priorité |
@@ -1371,14 +1426,14 @@ des epochs.
 ### `make check` — tests unitaires (depuis le dossier de build)
 
 ```sh
-cd build && make check        # 12 PASS / 0 FAIL attendu
+cd build && make check        # 13 PASS / 0 FAIL attendu
 ```
 
-Le même jeu de 12 tests est rejoué sous ASan (`ci/asan.sh`, **12/0**) et sous
-TSan (`ci/tsan.sh`, **12/0 sans rapport**) — c'est l'oracle des courses
+Le même jeu de 13 tests est rejoué sous ASan (`ci/asan.sh`, **13/0**) et sous
+TSan (`ci/tsan.sh`, **13/0 sans rapport**) — c'est l'oracle des courses
 inter-threads ; voir §2x.
 
-Douze programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
+Treize programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
 un benchmark non lancé par check :
 
 | Test | Ce qu'il couvre |
@@ -1393,6 +1448,7 @@ un benchmark non lancé par check :
 | `test_cleanup_global` | init/cleanup/init sans globale pendante (R-1), nom de segment sans token (R-12), second init refusé et retry après échec (R-18), `cleanup(NULL)` sûr et idempotent (R-20) |
 | `test_token_liveness` | ré-élection pendant l'attente du jeton (R-3) |
 | `test_handshake_ratelimit` | handshake v6 : tag invalide = aucune réponse ; quota par IP source (5/1 s) : 5 servies, 6e refusée, compteur, reprise après la fenêtre |
+| `test_handshake_slow` | HS-1 : deadline absolue contre client slowloris (1 octet/50 ms, timeout 1 s) et handshake valide servi concurremment à un client lent |
 | `test_keys` | arbre de clés (KAT K_hs/K_token/K_name), noms log/shm, KAT clé/IV de trame et session, X25519 RFC 7748, sensibilité des tags au transcript |
 | `test_sessions` | TTL/grâce des clés de session, purge sur changement d'iid, indépendance des IP, invalidation et effacement |
 
@@ -1459,8 +1515,8 @@ A servi à reproduire le heap-UAF S3.1 sur `d8c4fef` (R-14) et à vérifier
 
 | Script | Oracle | Baseline |
 |---|---|---|
-| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **12 PASS / 0 FAIL** |
-| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **12/0, aucun rapport** |
+| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **13 PASS / 0 FAIL** |
+| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **13/0, aucun rapport** |
 | `ci/install_check.sh` | `make install DESTDIR=` staging + `pkg-config`, deux formes d'inclusion | **RC=0**, versions consommées |
 | `ci/netns.sh` | netns si userns disponibles (outils par distro), sinon **loopback** sans privilège | **25/0** dans les deux modes ; plus de SKIP |
 
@@ -1608,11 +1664,11 @@ avec « source directory already configured ») :
 cd /home/brunets/BUILD/CDSM/libcdsm
 make clean-build 2>/dev/null      # repartir de zéro si build/ existe
 ./autoregenere.sh                 # autoreconf + configure + make dans build/
-cd build && make check            # 12 PASS / 0 FAIL attendu
+cd build && make check            # 13 PASS / 0 FAIL attendu
 cd tests/netns && ./run_tests.sh  # 25 PASS / 0 FAIL attendu (netns ou loopback)
 cd /home/brunets/BUILD/CDSM/libcdsm
-./ci/asan.sh                      # ASan+UBSan, 12/0 attendu
-./ci/tsan.sh                      # TSan (clang), 12/0 sans rapport
+./ci/asan.sh                      # ASan+UBSan, 13/0 attendu
+./ci/tsan.sh                      # TSan (clang), 13/0 sans rapport
 ./ci/install_check.sh             # make install + pkg-config, RC=0 attendu
 ```
 

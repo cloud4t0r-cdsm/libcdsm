@@ -102,9 +102,9 @@ voir `tests/fuzz/README.md` (build libFuzzer + mode fichier). Boucle
 ASan+UBSan S1+S3 : `tests/netns/run_asan_loop.sh`.
 
 Sanitizers et installation, rejouables à la main et dans la CI (stage `test`) :
-`ci/asan.sh` (ASan/UBSan sur la suite unitaire, **12 PASS attendu**),
+`ci/asan.sh` (ASan/UBSan sur la suite unitaire, **13 PASS attendu**),
 `ci/tsan.sh` (TSan via clang — échoue explicitement si le runtime ne se lie pas,
-**12 PASS sans rapport attendu**) et `ci/install_check.sh` (`make install` dans
+**13 PASS sans rapport attendu**) et `ci/install_check.sh` (`make install` dans
 un staging temporaire + `pkg-config`, compilations **et exécutions** des deux
 formes d'inclusion `<libcdsm.h>` / `<cdsm/libcdsm.h>`).
 
@@ -353,6 +353,7 @@ Variables d'environnement du scan reseau (implementees):
 | `CDSM_CONNECT_TIMEOUT_MS` | `800` | Timeout (ms) du `connect()` non bloquant utilise pour toutes les connexions sortantes : sonde de scan (handshake sur `port+1`), diffusion des snapshots et passage de la file `pending_init`. Empeche un hote injoignable de bloquer un worker ou la diffusion sur le timeout SYN du noyau. Les timeouts send/recv sont alignes (plancher 5 s pour ne pas tronquer un transfert legitime). |
 | `CDSM_HS_RATE_MAX` | `6` | Quota de reponses du handshake **par IP source** et par fenetre. Au-dela, la connexion est acceptee puis fermee sans reponse (D-13, limite de debit). `0` desactive la limite. |
 | `CDSM_HS_RATE_WINDOW` | `10` | Largeur (s) de la fenetre fixe du quota handshake. Un noeud legitime sonde chaque pair une fois par scan (10 s) : 6 / 10 s laisse six fois la marge nominale. |
+| `CDSM_HS_READ_TIMEOUT_MS` | `2000` | Deadline **absolue** (ms) de lecture d'une requete handshake, fixee a l'accept(). Un client slowloris est ferme a l'echeance ; plusieurs connexions (max 16) sont servies concurremment par la boucle `poll()`. |
 | `CDSM_SESSION_TTL_MS` | `30000` | Duree de vie (ms) d'une cle de session avant renouvellement par le scan suivant. |
 | `CDSM_SESSION_GRACE_MS` | `10000` | Duree (ms) pendant laquelle l'ancienne cle reste acceptee en reception, pour absorber deux handshakes simultanes dans les deux sens. |
 
@@ -1091,6 +1092,7 @@ Action:
 - **CI réelle 2026-12-11** : jobs `sanitizer-asan`, `sanitizer-tsan` (clang) et `install-check` en stage `test` ; scripts `ci/` (ASan, TSan, `make install` + pkg-config) ; les six rapports TSan fermés — atomiques C11 pour `cdsm_global_stop`, `stop_thread` et `listener_fd` (échange atomique du fd listener), lectures de `has_jeton` verrouillées dans les harnais. Baselines : ASan **9/0**, TSan **9/0 sans rapport**, `make check` **9/0**, netns **25/0**, boucle ASan S1+S3 **3 runs propres**. Pipelines **271–273** encore rouges sur `runner_system_failure` (démon Docker du runner `192.168.0.183:2375` non joignable), jobs de test `skipped`.
 - **Pipeline 275 (2026-12-11)** : runner réparé, `build-job` et `install-check-job` **success** ; quatre jobs de test rouges, corrigés ensuite : interposition `pthread_create` dans `test_init_fail_threads` (le conteneur CI en root n'applique pas `RLIMIT_NPROC`) ; course réelle sur `first_scan_done` lue hors verrou dans `update_ips` (R-35, TSan) ; job netns réparé via `ci/netns.sh` (paquet `iproute` sous Fedora, préflight userns avec **SKIP** explicite sur runner non privilégié). Baselines après correctif : `make check` **9/0**, ASan **9/0**, TSan **9/0 sans rapport**, netns **25/0**. **Pipeline 276 (`2f09468`) : VERT, 6/6 jobs `success`** (unit/ASan/TSan 9/0, install OK) ; le job netns passe par un **SKIP** explicite car le seccomp du runner refuse les user namespaces — les 25 scénarios netns restent validés localement.
 - **Protocoles v6/v7 et harnais sans privilège (2026-12-13)** : v6 (arbre de clés HKDF, handshake ECDHE-PSK X25519, snapshots chiffrés par session) et v7 (étirement Argon2id 64 MiB/t=3/p=1, sel KDF v2) ; `make check` **12/0**, ASan **12/0**, TSan **12/0**, netns **25/0**. Le job CI `netns` ne se saute plus : `ci/netns.sh` bascule en **mode loopback** quand les user namespaces sont refusés, et les 25 scénarios y passent aussi. Au passage, le pré-vol lie désormais les trois ports à l'IP locale (comme les listeners depuis D-1/8c), et un nœud n'enregistre plus de session avec lui-même.
+- **Relecture handshake v7 (2026-12-14)** : HS-1 — le listener handshake passe à une boucle `poll()` mono-thread (16 connexions en cours, deadline absolue à l'accept(), `CDSM_HS_READ_TIMEOUT_MS`), fermant le slowloris par réarmement de `SO_RCVTIMEO` et la saturation par une seule IP ; HS-3 — `EINTR` réessayé côté sonde `probe_ip`. Nouveau test `test_handshake_slow`. Baselines : `make check` **13/0**, ASan **13/0**, TSan **13/0 sans rapport**, netns **25/0** (netns + loopback). Restent ouverts HS-2 (rejeu de hello / rotation de sessions), HS-4 (effacement `memset` dans HKDF/HMAC) et HS-5 (commentaires PBKDF2 périmés).
 - Scan initial synchronisé dans `cdsm_init` (réduction latence de découverte).
 - Suppression de l'auto-initialisation « seul après premier scan » ; initialisation locale seulement après mutation réelle ou snapshot.
 - Incrément de l'epoch désormais effectué aussi en mode solo lors de la première mutation.
