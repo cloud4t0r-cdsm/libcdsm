@@ -1963,3 +1963,18 @@ qui reclasse les priorités du catalogue.
   public**.
 - **F-1** (multi-processus / agent) est la prochaine grande fonctionnalité
   de la lib, à ouvrir une fois le catalogue de sécurité fermé.
+
+> **Décision interface cbash (2026-12-15)** : le projet ne propose **que le
+> shell `cbash`** (bash 5.3.15 patché) ; le chargement du builtin dans un bash
+> standard est abandonné (helper `cbash.bash` retiré, `shared_sync` et
+> `shared_get` supprimés). `cbash` charge automatiquement `sharedvars.so` au
+> démarrage (`$CBASH_BUILTIN` puis `/usr/local/lib`, `/usr/lib64`, `/usr/lib`),
+> synchronise automatiquement avant chaque prompt et avant chaque commande de
+> haut niveau non interactive (script/stdin/`-c`), propage les affectations
+> `declare -C` et `unset` par hook, et retire localement les variables dont la
+> tombe distante arrive. Commandes restantes : `shared_export`,
+> `shared_unset`, `shared_status`, `shared_list`. `check-m4` passe à **25
+> assertions** ; tests `check_builtin` bash standard supprimés ; socket
+> activation testée en RPC Python ; RPM `cbash` inclut désormais le binaire
+> `/usr/bin/cbash` et le `sharedvars.so` compilé contre les en-têtes patchés.
+> Pipelines et commits à vérifier après push (voir `cbash/README.md`).
