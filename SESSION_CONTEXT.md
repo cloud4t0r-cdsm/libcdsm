@@ -1411,7 +1411,11 @@ traiter en M2.
   `systemd-analyze verify --root`, auth multi-uid réelle avec un second compte
   local (uid 1002, gid autorisé). **M3 v1 clos** avec deux limites assumées :
   pas de push `SUBSCRIBE`/`NOTIFY` (pull via `shared_sync`/`PROMPT_COMMAND`),
-  pas de GC des tombes (table bornée par le budget).
+  pas de GC des tombes (table bornée par le budget). Ajout M3 : cible
+  `make install DESTDIR=`, helper `packaging/cbash.bash` (chargement des
+  builtins + `PROMPT_COMMAND=shared_sync`), complétion bash, validés en
+  staging ; pipelines **298** (`libcdsm`, netns 25/0 avec fix S1), **297** et
+  **299** (`cbash`) verts.
 - **Flake netns CI S2 (pipeline 291)** : `A n'a pas recu la valeur de B`. Cause
   établie sur trace : B peut rendre `cdsm_init` en mode solo avant d'avoir vu
   A ; S2 écrit alors depuis B, puis le snapshot initial **vide** d'A (epoch
