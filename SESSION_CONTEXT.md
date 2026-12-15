@@ -2044,3 +2044,19 @@ qui reclasse les priorités du catalogue.
 > (GC agent avec intervalle 1 s/TTL 0, `max_seen` inchangé), `test_transport`
 > 22, `check-m4`/`check-asan-m4` 31 inchangés. Docs/README/env example mis à
 > jour. Reste pour la V1 : SUBSCRIBE/NOTIFY et packaging générique/statique.
+
+> **Chantier V1 publique/stable — lot 4 (2026-12-15)** : `SUBSCRIBE`/`NOTIFY`.
+> RPC `CBASH_RPC_SUBSCRIBE` (8) / `CBASH_RPC_NOTIFY` (9), client
+> `cbash_rpc_subscribe()`. L'agent accepte les abonnements persistants dans un
+> thread dédié (pipe de réveil non bloquant), maintient `revision` incrémentée
+> sur SET/DEL/RESET local, merge distant changé et GC ; chaque changement
+> diffuse `NOTIFY` (révision) aux abonnés. Le builtin cbash garde un
+> abonnement persistant par processus shell (fermé/recréé si fork/parent
+> différent), draine les notifications non bloquantes et ne refait un `LIST`
+> qu'à la première sync, après notification, ou après reconnexion (repli pull
+> si abonnement impossible) ; `shared_reset --yes` force toujours un sync
+> complet. Tests : `test_agent` **99** assertions (SUBSCRIBE + NOTIFY après
+> SET), `test_transport` **25** (NOTIFY reçu sur B après merge distant),
+> `test_vars` 426, `check-m4`/`check-asan-m4` 31, `check-asan-agent` 99/25,
+> `check-auth` 8. Docs/README/agent/M4_PLAN mis à jour. Reste avant V1
+> publique : packaging générique/statique et scénario systemd complet sur cible.
