@@ -1424,7 +1424,10 @@ traiter en M2.
   `declare -C FOO=bar`, `FOO=...` et `unset FOO` propagent SET/UNSET vers
   l'agent ; `declare -p` affiche `C` ; `declare -C -a` refusé ; attributs `C`/`x`
   orthogonaux ; **hook de prompt interne** (`cbash_run_prompt_hook`) synchronise
-  avant chaque invite sans `PROMPT_COMMAND`.
+  avant chaque invite sans `PROMPT_COMMAND`. **CI M4 livrée** :
+  `bash/build_patched.sh` (Savannah + patchs officiels GNU `bash53-001..015`,
+  repli tarball GNU) et job `m4-bash-patch-job` ; pipeline `cbash` **311**
+  vert 4/4, `check-m4` **9 assertions PASS**.
 - **Flake netns CI S2 (pipeline 291)** : `A n'a pas recu la valeur de B`. Cause
   établie sur trace : B peut rendre `cdsm_init` en mode solo avant d'avoir vu
   A ; S2 écrit alors depuis B, puis le snapshot initial **vide** d'A (epoch
