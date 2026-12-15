@@ -59,11 +59,11 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 
 ### Paquet RPM
 
-Le pipeline produit `libcdsm-1.0.0-1.fc<dist>.x86_64.rpm` (artifact
+Le pipeline produit `libcdsm-1.0.0-1.x86_64.rpm` (artifact
 `expire_in: never`, et Generic Packages sur tag) :
 
 ```sh
-sudo dnf install ./libcdsm-1.0.0-1.fc44.x86_64.rpm
+sudo dnf install ./libcdsm-1.0.0-1.x86_64.rpm
 sudo ldconfig
 pkg-config --modversion libcdsm
 ```
@@ -1113,7 +1113,7 @@ Action:
 - **CI réelle 2026-12-11** : jobs `sanitizer-asan`, `sanitizer-tsan` (clang) et `install-check` en stage `test` ; scripts `ci/` (ASan, TSan, `make install` + pkg-config) ; les six rapports TSan fermés — atomiques C11 pour `cdsm_global_stop`, `stop_thread` et `listener_fd` (échange atomique du fd listener), lectures de `has_jeton` verrouillées dans les harnais. Baselines : ASan **9/0**, TSan **9/0 sans rapport**, `make check` **9/0**, netns **25/0**, boucle ASan S1+S3 **3 runs propres**. Pipelines **271–273** encore rouges sur `runner_system_failure` (démon Docker du runner `192.168.0.183:2375` non joignable), jobs de test `skipped`.
 - **Pipeline 275 (2026-12-11)** : runner réparé, `build-job` et `install-check-job` **success** ; quatre jobs de test rouges, corrigés ensuite : interposition `pthread_create` dans `test_init_fail_threads` (le conteneur CI en root n'applique pas `RLIMIT_NPROC`) ; course réelle sur `first_scan_done` lue hors verrou dans `update_ips` (R-35, TSan) ; job netns réparé via `ci/netns.sh` (paquet `iproute` sous Fedora, préflight userns avec **SKIP** explicite sur runner non privilégié). Baselines après correctif : `make check` **9/0**, ASan **9/0**, TSan **9/0 sans rapport**, netns **25/0**. **Pipeline 276 (`2f09468`) : VERT, 6/6 jobs `success`** (unit/ASan/TSan 9/0, install OK) ; le job netns passe par un **SKIP** explicite car le seccomp du runner refuse les user namespaces — les 25 scénarios netns restent validés localement.
 - **Protocoles v6/v7 et harnais sans privilège (2026-12-13)** : v6 (arbre de clés HKDF, handshake ECDHE-PSK X25519, snapshots chiffrés par session) et v7 (étirement Argon2id 64 MiB/t=3/p=1, sel KDF v2) ; `make check` **12/0**, ASan **12/0**, TSan **12/0**, netns **25/0**. Le job CI `netns` ne se saute plus : `ci/netns.sh` bascule en **mode loopback** quand les user namespaces sont refusés, et les 25 scénarios y passent aussi. Au passage, le pré-vol lie désormais les trois ports à l'IP locale (comme les listeners depuis D-1/8c), et un nœud n'enregistre plus de session avec lui-même.
-- **Arbitrage F-1 (2026-12-14)** : décisions figées dans `DESIGN_F1.md` §11 — agent système partagé par machine (socket 0660, groupe autorisé `cdsm`, démarrage systemd socket activation, multi-uid supporté), LWW par clé + hook de merge dans la lib, sérialisation complète 1 Mio, builtin chargeable puis clone patché. Implémentation dans le dépôt séparé `cdsm/cbash` : **M0/M1 terminés et M2 cœur livré** (libvars, agent/RPC, builtin `shared_export`/`shared_sync`/`shared_get`/`shared_unset`/`shared_status`/`shared_list` ; hook `cdsm_set_merge_fn` dans `libcdsm`, convergence multi-nœuds LWW, reprise agent après SIGKILL avec barrière `max_seen`, valeurs binaires ; M3 partiel : socket activation systemd, packaging et auth groupe). Restent : test systemd multi-uid réel, `SUBSCRIBE`/`NOTIFY`, GC des tombes, CI cbash.
+- **F-1 / cbash (état 2026-12-15)** : décisions figées dans `DESIGN_F1.md` §11 (agent système partagé par machine/cluster, socket 0660 `/run/cbash`, groupe `cdsm`, `SO_PEERCRED` + `SO_PEERGROUPS`, socket activation systemd, LWW par clé + hook `cdsm_set_merge_fn`, sérialisation 1 Mio). L'implémentation vit dans le dépôt séparé `cdsm/cbash` (GPLv3) et **M0 à M4 sont livrés** : `libvars`, agent RPC + transport libcdsm, redémarrage agent/SIGKILL, valeurs binaires, packaging RPM x86_64 et shell **`cbash`** (bash 5.3.15 patché). Le projet ne propose que ce shell : plus de bash standard, `shared_sync`/`shared_get` supprimés ; `declare -C` propage automatiquement, le builtin est chargé automatiquement et la sync a lieu avant chaque prompt/commande de haut niveau. Tests cbash : 367 libvars, 64 RPC agent, 15 transport, 25 assertions `check-m4` ; pipelines `cbash` 326 / `libcdsm` 325 verts.
 - **Relecture handshake v7 (2026-12-14)** : HS-1 — le listener handshake passe à une boucle `poll()` mono-thread (16 connexions en cours, deadline absolue à l'accept(), `CDSM_HS_READ_TIMEOUT_MS`), fermant le slowloris par réarmement de `SO_RCVTIMEO` et la saturation par une seule IP ; HS-3 — `EINTR` réessayé côté sonde `probe_ip`. Nouveau test `test_handshake_slow`. Baselines : `make check` **13/0**, ASan **13/0**, TSan **13/0 sans rapport**, netns **25/0** (netns + loopback). HS-4 (`OPENSSL_cleanse` dans HKDF/HMAC) et HS-5 (commentaires/logs Argon2id) corrigés dans `9edb6c1` ; HS-2 (rejeu de hello / rotation de sessions en attaque distribuée) est documenté comme résidu assumé dans « Limitations / Securite ».
 - Scan initial synchronisé dans `cdsm_init` (réduction latence de découverte).
 - Suppression de l'auto-initialisation « seul après premier scan » ; initialisation locale seulement après mutation réelle ou snapshot.
@@ -1295,78 +1295,41 @@ Politique de bump suggérée :
 
 ## Projet bash a variables cluster (F-1)
 
-Cap fixé le 2026-10-06 : intégrer libcdsm dans un **clone de bash** pour proposer
-des **variables partagées entre bash de machines différentes** sur un même segment
-réseau. La bibliothèque fournit la couche SHM + réseau + élection de jeton ; le
-shell ajoute la couche variables.
+Cap fixé le 2026-10-06 : intégrer libcdsm dans un **shell bash patché** pour
+proposer des **variables partagées entre machines** sur un même réseau. La
+bibliothèque fournit le transport (SHM + réseau + élection de jeton) ; le shell
+ajoute la couche variables.
 
-**État : conception ARBITRÉE le 2026-12-14, M0/M1 terminés et M2 cœur livré
-dans `cdsm/cbash`.** Décisions figées dans `DESIGN_F1.md` §11 : agent **système
-partagé** par machine/cluster (socket 0660 `/run/cbash`, groupe autorisé
-`cdsm`, `SO_PEERCRED`/`SO_PEERGROUPS`, démarrage systemd socket activation,
-plusieurs uid sur la même machine partagent le cluster), merge LWW par clé +
-hook dans la lib, sérialisation complète 1 Mio, builtin chargeable puis clone
-patché. **L'implémentation vit dans le dépôt séparé `cdsm/cbash`** (licence
-GPLv3 ; `libcdsm` reste MIT et fournit le hook de merge `cdsm_set_merge_fn`,
-§2ae de `SESSION_CONTEXT.md`). M0 livré : libvars, agent/RPC, builtin
-`shared_export`/`shared_sync`, deux shells. M1 livré : hook de merge sous
-verrou SHM, transport agent↔libcdsm, convergence multi-nœuds LWW testée en
-loopback. M2 cœur livré : barrière de reprise agent/`max_seen`, SIGKILL,
-valeurs binaires, builtins `shared_get`/`shared_unset`/`shared_status`/
-`shared_list`. M3 partiel : socket activation systemd, unités de packaging,
-options par environnement protégé, auth groupe vérifiée multi-uid. Restent :
-test systemd réel, `SUBSCRIBE`/`NOTIFY`, GC des tombes, CI cbash. Cette
-section est un reflet public de la section 8 de `SESSION_CONTEXT.md`, qui
-reste le document de référence.
+**État au 2026-12-15 : F-1 livré jusqu'à M4 dans le dépôt séparé `cdsm/cbash`
+(GPLv3).** Décisions figées dans `DESIGN_F1.md` §11 :
 
-### Les trois gaps architecturaux à fermer d'abord
+- **Agent système** `cdsm-agent` par couple (machine, cluster) : socket
+  `/run/cbash/<cluster>.sock` (0660 `root:cdsm`), groupe autorisé `cdsm`,
+  `SO_PEERCRED` + `SO_PEERGROUPS`, socket activation systemd ; plusieurs uid
+  partagent le même cluster.
+- **Table LWW par clé** `(Lamport, origine)`, hook `cdsm_set_merge_fn` dans
+  `libcdsm`, sérialisation complète avec budget 1 Mio.
+- **Shell `cbash` uniquement** (bash 5.3.15 + patchs GNU 001..015 + patch
+  `cbash-cluster.patch`) : attribut **`declare -C`**, hooks SET/UNSET, builtin
+  `sharedvars.so` **chargé automatiquement** au démarrage (`$CBASH_BUILTIN`,
+  puis `/usr/local/lib`, `/usr/lib64`, `/usr/lib`), synchronisation
+  automatique avant chaque prompt et chaque commande de haut niveau
+  (script/stdin/`-c`), tombes distantes retirant les copies locales.
+  `shared_sync` et `shared_get` **n'existent pas** dans cbash ; le chargement
+  du builtin dans un bash standard n'est plus fourni ni supporté.
+- Commandes d'administration restantes : `shared_export`, `shared_unset`,
+  `shared_status`, `shared_list` ; `declare -Cx` combine cluster et export.
+- **Packaging** : deux RPM x86_64 au nom générique (sans `.fcXX`) —
+  `libcdsm-1.0.0-1.x86_64.rpm` et `cbash-0.1.0-1.x86_64.rpm` — produits en CI
+  et conservés en artifacts (`expire_in: never`, Generic Packages sur tag).
+  Le contenu binaire reste lié à l'ABI de l'image de build (glibc/OpenSSL).
 
-1. **Un seul processus par machine et par cluster — le bloquant n°1.** Le
-   pré-vol de `cdsm_init` exige les ports `base`/`base+1`/`base+2` libres : un
-   second bash sur la même machine est éjecté avant même de mapper le segment.
-   Et `cdsm_cleanup` fait `shm_unlink` : un shell qui meurt supprime le **nom**
-   du segment. Les mappings existants survivent (sémantique POSIX), mais un
-   nouveau `cdsm_init` recrée un segment neuf remis à zéro, donc diverge des
-   voisins encore en place. Deux directions possibles :
-   - **modèle agent** : un démon `cdsm-agent` par machine détient le segment et
-     les ports, les bash lui parlent en local (socket unix). Le clone n'embarque
-     qu'un client. C'est ce qui colle le mieux à un shell dont les sessions
-     naissent et meurent en permanence.
-   - ou **API d'attach multi-processus** dans la lib : compteur de références
-     dans l'en-tête du segment (les champs `reserved` sont là pour ça), et
-     `shm_unlink` seulement quand le compteur tombe à zéro.
-2. **Last-writer-wins sur le blob entier.** La diffusion pousse le segment
-   **entier** : `export FOO=1` sur un nœud et `BAR=2` sur l'autre en même temps
-   → le broadcast du détenteur du jeton écrase la table du voisin. Pour des
-   variables, ça plaide pour une **table TLV avec merge par variable**
-   (`name\0 value\0` + flags + version/horodatage par entrée) plutôt qu'un blob
-   opaque. Ou alors on assume « dernier écrivain gagne » et on le documente —
-   mais dans un shell, ça surprend.
-3. **Taille fixe = budget à définir.** Le segment est réservé au `cdsm_init` ;
-   la table de variables a besoin d'un plafond (64 Ko ? 1 Mo ?) et d'un refus
-   propre à l'écriture quand ça déborde. Le rejet des tailles SHM différentes
-   entre nœuds (D-14, tracé au log) est le garde-fou déjà en place pour cet objet.
-
-### Chemin d'integration bash (ordre propose)
-
-1. **Loadable builtin** (`enable -f sharedvars.so`, commande `shared_export
-   FOO=bar`) : banc d'essai sans fork de bash, qui valide la lib de bout en bout
-   (init, table TLV, merge, cleanup) avant de toucher l'interpréteur.
-2. **Clone patché** : attribut cluster `declare -c FOO` branché dans
-   `bind_variable()`, resynchronisation depuis le segment sur `PROMPT_COMMAND`.
-   Les variables partagées deviennent alors de simples variables pour
-   l'utilisateur.
-
-### Effet sur le catalogue
-
-- **Sécurité** : de vrais shells manipuleront de vrais tokens sur de vrais LAN.
-  L'oracle de brute-force du token (D-13) devient donc une sécurité sérieuse,
-  plus une curiosité de revue. L'étirement Argon2id (v7), la limite de débit du
-  handshake (v5), la séparation de domaine et les sessions éphémères X25519
-  (v6) sont en place. Ce qui reste avant un déploiement public : mTLS/identité
-  par nœud, et une relecture du handshake ECDHE-PSK maison.
-- **Architecture** : la suppression de l'état global (voir la Roadmap) n'est pas
-  un nettoyage d'API de plus — c'est la condition d'existence du gap n°1.
+Voir [`../cbash/docs/INSTALL.md`](../cbash/docs/INSTALL.md) et
+`../cbash/docs/M4_PLAN.md` pour l'installation et la sémantique cbash.
+`DESIGN_F1.md` conserve la conception initiale et ses options historiques ;
+les choix retenus sont ceux ci-dessus. Limites v1 assumées : pas de push
+`SUBSCRIBE`/`NOTIFY` (sync avant la commande/prompt suivante), pas de GC des
+tombes.
 
 ## Roadmap
 

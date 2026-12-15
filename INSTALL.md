@@ -2,16 +2,16 @@
 
 ## Paquet RPM (x86_64)
 
-Le pipeline GitLab produit `libcdsm-1.0.0-1.fc<dist>.x86_64.rpm` en artifact
+Le pipeline GitLab produit `libcdsm-1.0.0-1.x86_64.rpm` en artifact
 (`expire_in: never`) dans le job `rpm-job` (téléchargeable depuis l'UI du
 pipeline ou via l'API `/jobs/:id/artifacts`) et, sur tag, dans le registre
 Generic Packages du projet (`/packages/generic/libcdsm/<tag>/<fichier>`).
 
 ```sh
 # depuis un artifact de pipeline téléchargé, ou depuis le registre de paquets
-sudo dnf install ./libcdsm-1.0.0-1.fc44.x86_64.rpm
+sudo dnf install ./libcdsm-1.0.0-1.x86_64.rpm
 # ou
-sudo rpm -Uvh ./libcdsm-1.0.0-1.fc44.x86_64.rpm
+sudo rpm -Uvh ./libcdsm-1.0.0-1.x86_64.rpm
 sudo ldconfig
 ```
 
@@ -31,6 +31,12 @@ pkg-config --cflags --libs libcdsm
 
 > Les paquets produits par la CI ne sont pas signés GPG ; utiliser
 > `--nogpgcheck` avec dnf si nécessaire.
+>
+> Le nom est générique (`<nom>-<version>-<release>.x86_64.rpm`, sans `.fcXX`),
+> mais le binaire est compilé dans l'image CI Fedora 44 : les dépendances
+> ELF/ABI (glibc, OpenSSL avec `libssl.so.4`/`libcrypto.so.4`, zlib) doivent
+> être disponibles sur la cible. Pour une autre base, reconstruire depuis les
+> sources dans un environnement compatible.
 
 ## Installation depuis les sources
 

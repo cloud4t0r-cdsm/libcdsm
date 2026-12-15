@@ -1,7 +1,11 @@
 # libcdsm — conception F-1 : variables bash partagées entre machines
 
-**Statut : ARBITRÉ le 2026-12-14, aucune ligne de code.** Décisions figées
-en §11 ; prochain jalon M0. Rédigé le 2026-12-13.
+**Statut : ARBITRÉ le 2026-12-14 ; M0–M4 livrés.** Décisions figées en §11.
+Note d'interface (2026-12-15) : le projet ne propose que le shell `cbash`
+(bash patché) ; le chargement du builtin dans un bash standard est abandonné,
+et `shared_sync`/`shared_get` ne sont plus exposés (synchronisation et lecture
+automatiques). Les sections historiques ci-dessous décrivent la conception
+initiale.
 **Implémentation : dépôt séparé `cdsm/cbash`** (copie de ce document dans
 `cbash/docs/DESIGN_F1.md`).
 

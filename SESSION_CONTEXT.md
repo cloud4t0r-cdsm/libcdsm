@@ -1,8 +1,20 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-12-13 (8e session, protocole v7).** Document de reprise pour une
-session future. État du travail, décisions prises, ce qui est vérifié, ce qui
-reste à faire.
+**Mis à jour le 2026-12-15 (état F-1 : M0–M4 livrés, cbash uniquement).**
+Document de reprise pour une session future. État du travail, décisions prises,
+ce qui est vérifié, ce qui reste à faire.
+
+> **État courant F-1 (2026-12-15)** : le dépôt séparé `cdsm/cbash` livre M0–M4.
+> Le projet ne propose que le shell `cbash` (bash 5.3.15 patché) : chargement
+> automatique de `sharedvars.so`, `declare -C`, sync automatique
+> (prompt/scripts/`-c`), tombes distantes retirées localement. `shared_sync`,
+> `shared_get`, le helper bash standard `cbash.bash` et `check_builtin` ont été
+> supprimés. Commandes restantes : `shared_export`, `shared_unset`,
+> `shared_status`, `shared_list`. RPM génériques `libcdsm-1.0.0-1.x86_64.rpm`
+> et `cbash-0.1.0-1.x86_64.rpm` (sans `.fcXX`) ; `check-m4` 25 assertions.
+> Voir le bloc « Décision interface cbash » en fin de §8 ; les entrées
+> historiques ci-dessus (M0/M1/M2, `shared_sync`, `fc44`) documentent les étapes
+> antérieures.
 
 > **ÉTAT À LA REPRISE : D-1, D-5, COLLISION EPOCH, D-8/D-7, D-11,
 > INDUSTRIALISATION, CI, UAF RÉÉLECTION, ROBUSTESSE, S3, D-14, D-12,
