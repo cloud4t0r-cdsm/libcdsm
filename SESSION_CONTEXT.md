@@ -1990,3 +1990,18 @@ qui reclasse les priorités du catalogue.
 > activation testée en RPC Python ; RPM `cbash` inclut désormais le binaire
 > `/usr/bin/cbash` et le `sharedvars.so` compilé contre les en-têtes patchés.
 > Pipelines et commits à vérifier après push (voir `cbash/README.md`).
+
+> **Chantier V1 publique/stable — lot 1 (2026-12-15)** : durcissement
+> confiance/tests. `/etc/cbash/<cluster>.env` passe en `0600 root:root` et le
+> répertoire en `0750 root:root` (vérifié avec `systemd-run -p User=nobody -p
+> EnvironmentFile=...` : systemd lit le fichier root-only avant le drop et
+> passe la variable ; les membres du groupe `cdsm` ne lisent plus le token).
+> Ajout `tests/test_auth.py` (`make check-auth`, 8 assertions, root+setpriv :
+> agent uid `nobody`, client root accepté via groupe autorisé / refusé hors
+> groupe) intégré au job `integration-job`. Ajout `make check-asan-agent`
+> (agent + libvars compilés ASan/UBSan : `test_agent` 64 + `test_transport`
+> 18) intégré à `unit-test-job`. `test_transport` passe à 18 assertions avec
+> scénario de remise à zéro (arrêt propre des deux agents, sockets/SHM
+> retirés, redémarrage, tables vides). Procédure de reset des tombes
+> documentée dans `docs/INSTALL.md` §5 (fermer les shells, arrêter tous les
+> agents, redémarrer, vérifier `shared_status`). Docs/packaging mis à jour.
