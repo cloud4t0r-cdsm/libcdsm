@@ -2005,3 +2005,11 @@ qui reclasse les priorités du catalogue.
 > retirés, redémarrage, tables vides). Procédure de reset des tombes
 > documentée dans `docs/INSTALL.md` §5 (fermer les shells, arrêter tous les
 > agents, redémarrer, vérifier `shared_status`). Docs/packaging mis à jour.
+
+> **Chantier V1 publique/stable — lot 1b (2026-12-15)** : `bash/build_patched.sh`
+> produit aussi `sharedvars-bash53-asan.so` (`M4_SHAREDVARS_ASAN`) compilé
+> avec `libvars/vars.c` + `libvars/client.c` + `builtin/sharedvars.c` sous
+> ASan/UBSan ; `make check-asan-m4` rejoue les 25 assertions M4 avec
+> `LD_PRELOAD` libasan (`detect_leaks=0`, shell bash non instrumenté) et est
+> ajouté au job `m4-bash-patch-job`. Validation locale : build complet via
+> `build_patched.sh` + `check-asan-m4` PASS 25 assertions.
