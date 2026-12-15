@@ -41,6 +41,8 @@ AC_CHECK_FUNCS([socket localtime_r])
 
 AC_CHECK_LIB([crypto], [EVP_CIPHER_CTX_new], [have_crypto=yes], [have_crypto=no])
 AC_CHECK_LIB([z], [compress], [have_zlib=yes], [have_zlib=no])
+AC_SEARCH_LIBS([pthread_create], [pthread], [], [AC_MSG_ERROR([pthread library not found])])
+AC_SEARCH_LIBS([shm_open], [rt], [], [AC_MSG_ERROR([rt library not found for shm_open])])
 
 if test "$have_crypto" = "yes" && test "$have_zlib" = "yes"; then
     SSL_LIBS="-lcrypto"

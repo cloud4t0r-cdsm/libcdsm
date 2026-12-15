@@ -7,6 +7,9 @@ Le pipeline GitLab produit `libcdsm-1.0.0-1.x86_64.rpm` en artifact
 pipeline ou via l'API `/jobs/:id/artifacts`) et, sur tag, dans le registre
 Generic Packages du projet (`/packages/generic/libcdsm/<tag>/<fichier>`).
 
+Le RPM CI est produit par `ci/build_portable_rpm.sh` (conteneur Debian 11,
+> OpenSSL/zlib statiques). `ci/build_rpm.sh` reste un build RPM natif local.
+
 ```sh
 # depuis un artifact de pipeline téléchargé, ou depuis le registre de paquets
 sudo dnf install ./libcdsm-1.0.0-1.x86_64.rpm
@@ -32,12 +35,13 @@ pkg-config --cflags --libs libcdsm
 > Les paquets produits par la CI ne sont pas signés GPG ; utiliser
 > `--nogpgcheck` avec dnf si nécessaire.
 >
-> Le nom est générique (`<nom>-<version>-<release>.x86_64.rpm`, sans `.fcXX`),
-> mais le binaire est compilé dans l'image CI Fedora 44 : les dépendances
-> ELF/ABI (glibc, OpenSSL de l'image — `libssl.so.3`/`libcrypto.so.3` en CI,
-> `.so.4` sur Fedora 45 local — et zlib) doivent être disponibles sur la cible.
-> Pour une autre base, reconstruire depuis les sources dans un environnement
-> compatible.
+> Le paquet CI est **portable** : il est construit dans une base **Debian 11
+> (glibc 2.31)** avec **OpenSSL et zlib liés statiquement**. Le RPM ne dépend
+> donc pas de `libssl.so.X`/`libcrypto.so.X` ni de `libz.so.1` ; il requiert
+> une glibc ≥ **2.31** (Debian 11+, Ubuntu 22.04+, Fedora récent, RHEL/Rocky 9+).
+> Pour une distribution avec une glibc antérieure (RHEL/Rocky 8, Debian 10…)
+> ou une libc non-glibc, **installer depuis les sources** dans l'environnement
+> cible (voir ci-dessous).
 
 ## Installation depuis les sources
 

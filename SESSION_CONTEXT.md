@@ -2060,3 +2060,19 @@ qui reclasse les priorités du catalogue.
 > `test_vars` 426, `check-m4`/`check-asan-m4` 31, `check-asan-agent` 99/25,
 > `check-auth` 8. Docs/README/agent/M4_PLAN mis à jour. Reste avant V1
 > publique : packaging générique/statique et scénario systemd complet sur cible.
+
+> **Chantier V1 publique/stable — lot 5 (2026-12-15)** : RPM portables.
+> `ci/build_portable_rpm.sh` construit le RPM dans un conteneur Debian 11
+> (glibc 2.31) lancé via le socket Docker du runner, sans bind mount (source et
+> RPM via stdin/stdout). OpenSSL 3.5.4 et zlib 1.3.1 sont compilés statiques
+> avec `-fPIC` dans `/opt/cdsm-static` ; `rpmbuild -bb --nodeps` avec payload
+> gzip (`%define _binary_payload w6.gzdio`). Portabilité corrigée pour
+> glibc 2.31 : `AC_SEARCH_LIBS(pthread_create, pthread)`,
+> `AC_SEARCH_LIBS(shm_open, rt)`, `libcdsm_la_LIBADD` ajoute `-lpthread -lrt`.
+> Validation locale : `libcdsm-1.0.0-1.x86_64.rpm` (2,6 Mo) sans dépendance
+> libssl/libcrypto/libz, symboles GLIBC max 2.25 ; `cbash-0.1.0-1.x86_64.rpm`
+> (785 Ko) dépend de libcdsm>=1.0.0, libc/libdl/libpthread/libtinfo.so.6,
+> symboles GLIBC max 2.27, payload gzip. Jobs `rpm-job` des deux `.gitlab-ci.yml`
+> passent sur `build_portable_rpm.sh` ; docs précisent glibc ≥ 2.31 et
+> recommandent l'installation depuis les sources pour les versions antérieures
+> ou libc non-glibc. `ci/build_rpm.sh` reste le build natif Fedora local.

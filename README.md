@@ -57,10 +57,13 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 
 **Installation RPM et sources détaillée : [`INSTALL.md`](INSTALL.md).**
 
-### Paquet RPM
+### Paquet RPM portable
 
 Le pipeline produit `libcdsm-1.0.0-1.x86_64.rpm` (artifact
-`expire_in: never`, et Generic Packages sur tag) :
+`expire_in: never`, et Generic Packages sur tag), construit en base
+**Debian 11 / glibc 2.31** avec OpenSSL et zlib **statiques** : glibc ≥ 2.31
+requise (Debian 11+, Ubuntu 22.04+, RHEL/Rocky 9+, Fedora récent). Pour une
+glibc antérieure ou une autre libc, installer depuis les sources.
 
 ```sh
 sudo dnf install ./libcdsm-1.0.0-1.x86_64.rpm

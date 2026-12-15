@@ -111,7 +111,7 @@ install-check-job:
 rpm-job:
   stage: test
   script:
-    - ./ci/build_rpm.sh
+    - ./ci/build_portable_rpm.sh
     - |
       if [ -n "${CI_COMMIT_TAG:-}" ]; then
         for f in rpm/libcdsm-*.rpm; do

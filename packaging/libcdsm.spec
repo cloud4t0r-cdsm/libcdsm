@@ -1,4 +1,5 @@
 %global debug_package %{nil}
+%define _binary_payload w6.gzdio
 
 Name:           libcdsm
 Version:        1.0.0
@@ -21,14 +22,14 @@ headers, static library, pkg-config file and the demo binaries.
 %setup -q
 
 %build
-autoreconf -fi
+[ -x configure ] || autoreconf -fi
 # libcdsm est conçu pour un build hors-arbre (src/Makefile.am utilise
 # -I../../include) : le build RPM se fait donc dans build-rpm/.
 mkdir -p build-rpm
 cd build-rpm
 ../configure --prefix=/usr --libdir=%{_libdir} --bindir=%{_bindir} \
     --includedir=%{_includedir} --datadir=%{_datadir} --sysconfdir=/etc
-%make_build
+make %{?_smp_mflags}
 
 %install
 make -C build-rpm install DESTDIR=%{buildroot}
