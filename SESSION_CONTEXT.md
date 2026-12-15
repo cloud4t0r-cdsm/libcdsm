@@ -2013,3 +2013,20 @@ qui reclasse les priorités du catalogue.
 > `LD_PRELOAD` libasan (`detect_leaks=0`, shell bash non instrumenté) et est
 > ajouté au job `m4-bash-patch-job`. Validation locale : build complet via
 > `build_patched.sh` + `check-asan-m4` PASS 25 assertions.
+
+> **Chantier V1 publique/stable — lot 2 (2026-12-15)** : reset LWW / purge des
+> tombes sans arrêt des agents. Format filaire `libvars` **v2** (`CBV2`,
+> en-tête 48 o) avec marqueur `(reset_version, reset_origin)` ; au merge, le
+> marqueur le plus grand (version puis origine) remplace la table perdante et
+> les vieilles entrées/tombes ne peuvent plus ressusciter ; `max_seen` reste
+> monotone. API `cbash_vars_reset()` / `cbash_vars_reset_version()`. RPC
+> `CBASH_RPC_RESET` (7) + client `cbash_rpc_reset()`, handler agent, builtin
+> `shared_reset --yes` (confirmation obligatoire) chargé automatiquement (5e
+> builtin dans le patch bash). `do_sync` retire désormais les variables
+> locales `C` absentes de la table de l'agent, donc un shell ouvert se nettoie
+> au sync suivant après un reset distant. Tests : `test_vars` **404**
+> assertions (dont reset, resets concurrents, rejet format), `test_agent` **73**
+> (RESET + budget 100), `test_transport` **22** (reset propagé en ligne +
+> écriture post-reset + reset par arrêt/redémarrage), `test_m4` **31**
+> (`shared_reset --yes`, refus sans `--yes`, purge locale/distante, nettoyage
+> d'un shell ouvert). Docs/README/INSTALL/M4_PLAN/complétion mis à jour.
