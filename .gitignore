@@ -67,3 +67,4 @@ tests/netns/conn_probe
 #Ignore vscode AI rules
 .github/instructions/codacy.instructions.md
 
+rpm/

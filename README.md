@@ -55,18 +55,33 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 
 ## Installation
 
+**Installation RPM et sources détaillée : [`INSTALL.md`](INSTALL.md).**
+
+### Paquet RPM
+
+Le pipeline produit `libcdsm-1.0.0-1.fc<dist>.x86_64.rpm` (artifact
+`expire_in: never`, et Generic Packages sur tag) :
+
+```sh
+sudo dnf install ./libcdsm-1.0.0-1.fc44.x86_64.rpm
+sudo ldconfig
+pkg-config --modversion libcdsm
+```
+
 ### Prerequis
 
 - Linux (POSIX)
-- Bibliothèques : OpenSSL, zlib, pthread
+- Bibliothèques : OpenSSL ≥ 3.2 (Argon2id), zlib, pthread
 - Outils : autotools, gcc
 
-### Compilation
+### Compilation depuis les sources
 
 ```sh
 ./autoregenere.sh
 cd build
 make
+sudo make install     # installe lib, en-têtes /usr/local/include/cdsm, .pc
+sudo ldconfig
 ```
 
 ## Quick start

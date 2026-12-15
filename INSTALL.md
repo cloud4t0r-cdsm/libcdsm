@@ -1,0 +1,77 @@
+# Installation de libcdsm
+
+## Paquet RPM (x86_64)
+
+Le pipeline GitLab produit `libcdsm-1.0.0-1.fc<dist>.x86_64.rpm` en artifact
+(`expire_in: never`) et, sur tag, dans le registre Generic Packages du projet.
+
+```sh
+# depuis un artifact de pipeline téléchargé, ou depuis le registre de paquets
+sudo dnf install ./libcdsm-1.0.0-1.fc44.x86_64.rpm
+# ou
+sudo rpm -Uvh ./libcdsm-1.0.0-1.fc44.x86_64.rpm
+sudo ldconfig
+```
+
+Le RPM installe :
+
+- `libcdsm.so.1` / `libcdsm.so`, `libcdsm.a` ;
+- les en-têtes dans `/usr/include/cdsm/` ;
+- `libcdsm.pc` dans `/usr/lib64/pkgconfig/` ;
+- les binaires de démonstration `cdsm_node` et `cdsm_view` dans `/usr/bin/`.
+
+Vérification :
+
+```sh
+pkg-config --modversion libcdsm
+pkg-config --cflags --libs libcdsm
+```
+
+> Les paquets produits par la CI ne sont pas signés GPG ; utiliser
+> `--nogpgcheck` avec dnf si nécessaire.
+
+## Installation depuis les sources
+
+Prérequis (Fedora) : `gcc make autoconf automake libtool pkgconf openssl-devel zlib-devel`
+(OpenSSL ≥ 3.2 avec Argon2id, zlib).
+
+```sh
+git clone https://gitlab.cloud4t0r.freeddns.org/cdsm/libcdsm.git
+cd libcdsm
+./autoregenere.sh          # autoreconf + configure + make dans build/
+cd build
+make check                 # 13/0 attendu
+sudo make install
+sudo ldconfig
+```
+
+Par défaut l'installation va sous `/usr/local` (bibliothèque, en-têtes
+installeés dans `include/cdsm/`, `libcdsm.pc`). Pour un préfixe personnalisé :
+
+```sh
+./configure --prefix=/opt/cdsm
+make -j4
+sudo make install
+```
+
+Utilisation par `pkg-config` avec un préfixe non standard :
+
+```sh
+export PKG_CONFIG_PATH=/opt/cdsm/lib/pkgconfig
+pkg-config --cflags --libs libcdsm
+```
+
+## Compilation d'un programme
+
+```c
+#include <cdsm/libcdsm.h>
+
+int main(void) {
+    printf("libcdsm %s\n", cdsm_version());
+    return 0;
+}
+```
+
+```sh
+cc main.c $(pkg-config --cflags --libs libcdsm) -o demo
+```

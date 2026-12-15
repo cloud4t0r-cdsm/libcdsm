@@ -1,0 +1,48 @@
+%global debug_package %{nil}
+
+Name:           libcdsm
+Version:        1.0.0
+Release:        1%{?dist}
+Summary:        Shared memory synchronization library for LAN clusters
+License:        MIT
+URL:            https://gitlab.cloud4t0r.freeddns.org/cdsm/libcdsm
+Source0:        %{name}-%{version}.tar.gz
+BuildRequires:  autoconf automake libtool pkgconfig gcc make
+BuildRequires:  openssl-devel zlib-devel
+
+%description
+libcdsm synchronizes a POSIX shared memory segment between machines on a LAN
+using discovery scanning, token coordination, AES-256-GCM snapshots and
+authenticated handshakes. This package includes the runtime library, public
+headers, static library, pkg-config file and the demo binaries.
+
+%prep
+%setup -q
+
+%build
+autoreconf -fi
+# libcdsm est conçu pour un build hors-arbre (src/Makefile.am utilise
+# -I../../include) : le build RPM se fait donc dans build-rpm/.
+mkdir -p build-rpm
+cd build-rpm
+../configure --prefix=/usr --libdir=%{_libdir} --bindir=%{_bindir} \
+    --includedir=%{_includedir} --datadir=%{_datadir} --sysconfdir=/etc
+%make_build
+
+%install
+make -C build-rpm install DESTDIR=%{buildroot}
+rm -f %{buildroot}%{_libdir}/libcdsm.la
+
+%files
+%license LICENSE
+%doc README.md
+%{_bindir}/cdsm_node
+%{_bindir}/cdsm_view
+%{_includedir}/cdsm
+%{_libdir}/libcdsm.so*
+%{_libdir}/libcdsm.a
+%{_libdir}/pkgconfig/libcdsm.pc
+
+%changelog
+* Tue Dec 15 2026 Cloud4t0r <superbezo@gmail.com> - 1.0.0-1
+- Initial RPM package
