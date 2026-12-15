@@ -34,9 +34,10 @@ pkg-config --cflags --libs libcdsm
 >
 > Le nom est générique (`<nom>-<version>-<release>.x86_64.rpm`, sans `.fcXX`),
 > mais le binaire est compilé dans l'image CI Fedora 44 : les dépendances
-> ELF/ABI (glibc, OpenSSL avec `libssl.so.4`/`libcrypto.so.4`, zlib) doivent
-> être disponibles sur la cible. Pour une autre base, reconstruire depuis les
-> sources dans un environnement compatible.
+> ELF/ABI (glibc, OpenSSL de l'image — `libssl.so.3`/`libcrypto.so.3` en CI,
+> `.so.4` sur Fedora 45 local — et zlib) doivent être disponibles sur la cible.
+> Pour une autre base, reconstruire depuis les sources dans un environnement
+> compatible.
 
 ## Installation depuis les sources
 

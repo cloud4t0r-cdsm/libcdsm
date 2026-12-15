@@ -2,7 +2,7 @@
 
 Name:           libcdsm
 Version:        1.0.0
-# Release générique : pas de %{?dist}, fichier produit sans suffixe .fcXX.
+# Release générique : pas de balise de distribution, fichier sans suffixe .fcXX.
 Release:        1
 Summary:        Shared memory synchronization library for LAN clusters
 License:        MIT
