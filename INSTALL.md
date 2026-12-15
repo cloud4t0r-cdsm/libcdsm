@@ -3,7 +3,9 @@
 ## Paquet RPM (x86_64)
 
 Le pipeline GitLab produit `libcdsm-1.0.0-1.fc<dist>.x86_64.rpm` en artifact
-(`expire_in: never`) et, sur tag, dans le registre Generic Packages du projet.
+(`expire_in: never`) dans le job `rpm-job` (téléchargeable depuis l'UI du
+pipeline ou via l'API `/jobs/:id/artifacts`) et, sur tag, dans le registre
+Generic Packages du projet (`/packages/generic/libcdsm/<tag>/<fichier>`).
 
 ```sh
 # depuis un artifact de pipeline téléchargé, ou depuis le registre de paquets

@@ -1416,6 +1416,7 @@ traiter en M2.
   builtins + `PROMPT_COMMAND=shared_sync`), complétion bash, validés en
   staging ; pipelines **298** (`libcdsm`, netns 25/0 avec fix S1), **297** et
   **299** (`cbash`) verts.
+- **RPM (2026-12-15)** : `packaging/libcdsm.spec` + `ci/build_rpm.sh` + job `rpm-job` (artifact `rpm/libcdsm-1.0.0-1.fc44.x86_64.rpm`, `expire_in: never`, Generic Packages sur tag). Pipeline **320** : `rpm-job` success ; `netns-test-job` a encore flaké. `INSTALL.md` (RPM + sources) ajouté.
 - **M4 stratégie** : patch maintenu dans `cbash/bash/cbash-cluster.patch` (pas de fork/sous-module pour l'instant ; script/CI reconstruisent bash Savannah + patchs GNU, garde-fou patchlevel 15).
 - **M4 démarré (`93e7f9f`)** : reconnaissance bash Savannah **tag `bash-5.3` +
   patchlevels 1..15**, patch minimal `cbash-cluster.patch` (att `att_cluster`,
