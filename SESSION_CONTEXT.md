@@ -1420,7 +1420,7 @@ traiter en M2.
   patchlevels 1..15**, patch minimal `cbash-cluster.patch` (att `att_cluster`,
   `declare -C`, hook `cbash_set_var_hook`) appliqué, **compilé** depuis les
   sources Savannah ; plan figé dans `cbash/docs/M4_PLAN.md`. `-c` reste
-  `att_capcase`. **Hook builtin validé (`check-m4`, 6 assertions)** :
+  `att_capcase`. **Hook builtin validé (`check-m4`, 8 assertions)** :
   `declare -C FOO=bar`, `FOO=...` et `unset FOO` propagent SET/UNSET vers
   l'agent ; `declare -p` affiche `C` ; `declare -C -a` refusé.
 - **Flake netns CI S2 (pipeline 291)** : `A n'a pas recu la valeur de B`. Cause
