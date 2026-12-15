@@ -1416,6 +1416,11 @@ traiter en M2.
   builtins + `PROMPT_COMMAND=shared_sync`), complétion bash, validés en
   staging ; pipelines **298** (`libcdsm`, netns 25/0 avec fix S1), **297** et
   **299** (`cbash`) verts.
+- **M4 démarré (`93e7f9f`)** : reconnaissance bash Savannah **tag `bash-5.3` +
+  patchlevels 1..15**, patch minimal `cbash-cluster.patch` (att `att_cluster`,
+  `declare -C`, hook `cbash_set_var_hook`) appliqué, **compilé** depuis les
+  sources Savannah ; plan figé dans `cbash/docs/M4_PLAN.md`. `-c` reste
+  `att_capcase`.
 - **Flake netns CI S2 (pipeline 291)** : `A n'a pas recu la valeur de B`. Cause
   établie sur trace : B peut rendre `cdsm_init` en mode solo avant d'avoir vu
   A ; S2 écrit alors depuis B, puis le snapshot initial **vide** d'A (epoch
