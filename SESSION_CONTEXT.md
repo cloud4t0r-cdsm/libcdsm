@@ -1420,9 +1420,11 @@ traiter en M2.
   patchlevels 1..15**, patch minimal `cbash-cluster.patch` (att `att_cluster`,
   `declare -C`, hook `cbash_set_var_hook`) appliqué, **compilé** depuis les
   sources Savannah ; plan figé dans `cbash/docs/M4_PLAN.md`. `-c` reste
-  `att_capcase`. **Hook builtin validé (`check-m4`, 8 assertions)** :
+  `att_capcase`. **Hook builtin validé (`check-m4`, 9 assertions)** :
   `declare -C FOO=bar`, `FOO=...` et `unset FOO` propagent SET/UNSET vers
-  l'agent ; `declare -p` affiche `C` ; `declare -C -a` refusé.
+  l'agent ; `declare -p` affiche `C` ; `declare -C -a` refusé ; attributs `C`/`x`
+  orthogonaux ; **hook de prompt interne** (`cbash_run_prompt_hook`) synchronise
+  avant chaque invite sans `PROMPT_COMMAND`.
 - **Flake netns CI S2 (pipeline 291)** : `A n'a pas recu la valeur de B`. Cause
   établie sur trace : B peut rendre `cdsm_init` en mode solo avant d'avoir vu
   A ; S2 écrit alors depuis B, puis le snapshot initial **vide** d'A (epoch
