@@ -2085,3 +2085,10 @@ qui reclasse les priorités du catalogue.
 > nom de conteneur + `trap cleanup EXIT INT TERM` (`docker rm -f`), et
 > `DEBIAN_FRONTEND=noninteractive`. `cbash.spec` utilise
 > `JOBS="${JOBS:-macro}"`.
+
+> **Correctif CI portable 2 (2026-12-15)** : jobs 759/764 bloqués >15 min
+> dans `apt-get install` (conteneur sans `DEBIAN_FRONTEND` côté libcdsm et
+> tarball source non consommé sur stdin avant apt). Scripts corrigés : lecture
+> / extraction du tarball source en premier, `DEBIAN_FRONTEND=noninteractive`,
+> `ForceIPv4`, timeouts globaux `timeout 240/480` sur apt, `Acquire::*Timeout=20`,
+> logs `apt deps ok` / `source extraite`.

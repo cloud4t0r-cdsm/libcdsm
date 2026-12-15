@@ -44,19 +44,21 @@ tar -C "$TMP/src" -czf "$TMP/input.tar.gz" .
 CONTAINER_SCRIPT=$(cat <<'CONTAINER'
 exec 3>&1
 exec 1>&2
+export DEBIAN_FRONTEND=noninteractive
 JOBS="${JOBS:-4}"
-echo "[portable] jobs=$JOBS nproc=$(nproc)"
+mkdir -p /work /out /opt/cdsm-static
+cat > /work/input.tar.gz
+tar -C /work -xzf /work/input.tar.gz
+echo "[portable] jobs=$JOBS nproc=$(nproc) source extraite"
 echo "[portable] apt deps"
 cat >/etc/apt/sources.list <<'EOF'
 deb http://snapshot.debian.org/archive/debian/20260824T000000Z bullseye main
 deb http://snapshot.debian.org/archive/debian-security/20260824T000000Z bullseye-security main
 EOF
-apt-get -o Acquire::Check-Valid-Until=false -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 update -qq
-apt-get -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 -o Acquire::Retries=3 install -y -qq build-essential libtool pkg-config perl curl ca-certificates xz-utils file rpm >/dev/null
-
-mkdir -p /work /out /opt/cdsm-static
-cat > /work/input.tar.gz
-tar -C /work -xzf /work/input.tar.gz
+APT_OPTS="-o Acquire::Check-Valid-Until=false -o Acquire::ForceIPv4=true -o Acquire::http::Timeout=20 -o Acquire::https::Timeout=20 -o Acquire::Retries=2"
+timeout 240 apt-get $APT_OPTS update -qq
+timeout 480 apt-get $APT_OPTS install -y -qq build-essential libtool pkg-config perl curl ca-certificates xz-utils file rpm >/dev/null
+echo "[portable] apt deps ok"
 SRCDIR="/work/libcdsm-${LIB_VERSION}"
 [ -d "$SRCDIR" ]
 
