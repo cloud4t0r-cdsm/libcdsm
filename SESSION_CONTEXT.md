@@ -2030,3 +2030,17 @@ qui reclasse les priorités du catalogue.
 > écriture post-reset + reset par arrêt/redémarrage), `test_m4` **31**
 > (`shared_reset --yes`, refus sans `--yes`, purge locale/distante, nettoyage
 > d'un shell ouvert). Docs/README/INSTALL/M4_PLAN/complétion mis à jour.
+
+> **Chantier V1 publique/stable — lot 3 (2026-12-15)** : GC automatique des
+> tombes. Format filaire `libvars` **v3** (`CBV3`, en-tête 48 o, entrée 40 o)
+> avec timestamp Unix `deleted_at` par tombe ; API `cbash_vars_del_at()` et
+> `cbash_vars_gc(v, now, ttl, &purged)` (purge `deleted_at + ttl <= now`, sans
+> toucher `max_seen` ni le marqueur de reset). Agent : variables
+> `CBASH_TOMBSTONE_TTL_S` (défaut 604800 s = 7 jours) et
+> `CBASH_GC_INTERVAL_S` (défaut 60 s, 0 désactive), passe périodique sous
+> verrou SHM+table avec écriture SHM et log ; avertissement documenté sur les
+> nœuds hors ligne plus longtemps que le TTL. Tests : `test_vars` **426**
+> assertions (GC TTL, timestamp, validation wire), `test_agent` **90**
+> (GC agent avec intervalle 1 s/TTL 0, `max_seen` inchangé), `test_transport`
+> 22, `check-m4`/`check-asan-m4` 31 inchangés. Docs/README/env example mis à
+> jour. Reste pour la V1 : SUBSCRIBE/NOTIFY et packaging générique/statique.
