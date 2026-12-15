@@ -2076,3 +2076,12 @@ qui reclasse les priorités du catalogue.
 > passent sur `build_portable_rpm.sh` ; docs précisent glibc ≥ 2.31 et
 > recommandent l'installation depuis les sources pour les versions antérieures
 > ou libc non-glibc. `ci/build_rpm.sh` reste le build natif Fedora local.
+
+> **Correctif CI portable (2026-12-15)** : les `rpm-job` 747/752 sont restés
+> silencieux >20 min (builds imbriqués concurrents sur runner2, sorties
+> redirigées). Scripts `ci/build_portable_rpm.sh` durcis : logs d'étapes
+> `[portable] ...`, timeouts `apt`/`curl`, `JOBS=4` par défaut (surchargeable,
+> transmis au conteneur et respecté par bash/build_patched via `JOBS` env),
+> nom de conteneur + `trap cleanup EXIT INT TERM` (`docker rm -f`), et
+> `DEBIAN_FRONTEND=noninteractive`. `cbash.spec` utilise
+> `JOBS="${JOBS:-macro}"`.
