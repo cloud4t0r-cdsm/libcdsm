@@ -22,6 +22,9 @@ headers, static library, pkg-config file and the demo binaries.
 %setup -q
 
 %build
+%if 0%{?portable_stage:1}
+# Binaires construits en base Debian 11 (glibc 2.31) par ci/build_portable_rpm.sh.
+%else
 [ -x configure ] || autoreconf -fi
 # libcdsm est conçu pour un build hors-arbre (src/Makefile.am utilise
 # -I../../include) : le build RPM se fait donc dans build-rpm/.
@@ -30,10 +33,17 @@ cd build-rpm
 ../configure --prefix=/usr --libdir=%{_libdir} --bindir=%{_bindir} \
     --includedir=%{_includedir} --datadir=%{_datadir} --sysconfdir=/etc
 make %{?_smp_mflags}
+%endif
 
 %install
+%if 0%{?portable_stage:1}
+mkdir -p %{buildroot}
+cp -a %{portable_stage}/. %{buildroot}/
+rm -f %{buildroot}%{_libdir}/libcdsm.la
+%else
 make -C build-rpm install DESTDIR=%{buildroot}
 rm -f %{buildroot}%{_libdir}/libcdsm.la
+%endif
 
 %files
 %license LICENSE

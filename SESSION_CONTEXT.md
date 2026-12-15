@@ -2092,3 +2092,16 @@ qui reclasse les priorités du catalogue.
 > / extraction du tarball source en premier, `DEBIAN_FRONTEND=noninteractive`,
 > `ForceIPv4`, timeouts globaux `timeout 240/480` sur apt, `Acquire::*Timeout=20`,
 > logs `apt deps ok` / `source extraite`.
+
+> **Correctif CI portable 3 (2026-12-15)** : l'APT du conteneur imbriqué
+> dépassait systématiquement le timeout sur la VM runner (exit 124). Nouvelle
+> approche sans APT : image `buildpack-deps:bullseye` (Debian 11 / glibc 2.31,
+> gcc/make/curl/perl/curses inclus), compilation OpenSSL 3.5.4 + zlib 1.3.1
+> statiques et du projet dans le conteneur, staging extrait par stdout, puis
+> `rpmbuild -bb --nodeps --define portable_stage=...` sur l'hôte (buildenv
+> Fedora). `libcdsm.spec` et `cbash.spec` ont une branche `%if
+> 0%{?portable_stage:1}` qui installe le staging. `bash/build_patched.sh`
+> supporte `BASH_TARBALL_ONLY=1` (tarball GNU sans git/bison) et `SKIP_ASAN=1`
+> pour le build portable. Validation locale : libcdsm 2,7 Mo et cbash 776 Ko,
+> payload gzip, deps inchangées (libc/libpthread/librt ; libcdsm>=1.0.0,
+> libdl, libpthread, libtinfo.so.6), `cbash --version` OK.
