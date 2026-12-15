@@ -1416,6 +1416,7 @@ traiter en M2.
   builtins + `PROMPT_COMMAND=shared_sync`), complétion bash, validés en
   staging ; pipelines **298** (`libcdsm`, netns 25/0 avec fix S1), **297** et
   **299** (`cbash`) verts.
+- **M4 stratégie** : patch maintenu dans `cbash/bash/cbash-cluster.patch` (pas de fork/sous-module pour l'instant ; script/CI reconstruisent bash Savannah + patchs GNU, garde-fou patchlevel 15).
 - **M4 démarré (`93e7f9f`)** : reconnaissance bash Savannah **tag `bash-5.3` +
   patchlevels 1..15**, patch minimal `cbash-cluster.patch` (att `att_cluster`,
   `declare -C`, hook `cbash_set_var_hook`) appliqué, **compilé** depuis les
