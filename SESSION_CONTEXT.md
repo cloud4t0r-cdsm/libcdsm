@@ -2123,3 +2123,13 @@ qui reclasse les priorités du catalogue.
 > (RSA/SHA512), `rpmkeys --checksig` OK, `cbash --version` -> `cbash
 > 1.0.0@cloud4t0r`, `test_m4` 31 assertions PASS sur le binaire extrait du RPM.
 > Docs ajoutent empreinte/import clé/check signatures.
+
+> **Incident release (2026-12-17)** : le job tag `cbash` v1.0.0 a échoué au
+> téléchargement de `bash-5.3.tar.gz` depuis `ftp.gnu.org` et
+> `ftpmirror.gnu.org` (timeouts réseau, gnu.org injoignable aussi depuis le
+> poste). Aucun problème de build/signature. `cbash/bash/build_patched.sh`
+> tente désormais les miroirs GNU de repli (FAU, IBCP, Dogado, NLUUG) avec
+> `--connect-timeout 8` pour l'archive et les patchs, surchargeable via
+> `BASH_TARBALLS` / `PATCH_BASES`. Test local complet OK (bash 5.3.15 patché,
+> `cbash 1.0.0@cloud4t0r`). Le tag `cbash` `v1.0.0` est déplacé sur ce correctif
+> CI puis pipeline tag relancé.
