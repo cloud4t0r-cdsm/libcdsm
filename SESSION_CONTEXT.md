@@ -2105,3 +2105,21 @@ qui reclasse les priorités du catalogue.
 > pour le build portable. Validation locale : libcdsm 2,7 Mo et cbash 776 Ko,
 > payload gzip, deps inchangées (libc/libpthread/librt ; libcdsm>=1.0.0,
 > libdl, libpthread, libtinfo.so.6), `cbash --version` OK.
+
+> **Release v1.0.0 + RPM signés (2026-12-17)** : `cbash` passe en **1.0.0**
+> (`VERSION`, `CBASH_VERSION` du patch, spec, tests/docs). Une clé de signature
+> dédiée `Cloud4t0r RPM Signing <superbezo@gmail.com>` (RSA 4096, expire
+> 2029-12-31, empreinte `96212C2ED364CDF09CDD09CAFF491709126ABD7C`) a été
+> créée ; clé publique dans `packaging/RPM-GPG-KEY-cloud4t0r.asc` (commitée
+> dans les deux dépôts et installée par le RPM libcdsm dans
+> `/usr/share/keyrings/`), sauvegarde locale privée `0600` hors dépôt
+> `/home/brunets/RPM-GPG-CDSM-RELEASE.private`. Clé privée stockée uniquement
+> dans les variables CI GitLab protégées/masquées `RPM_GPG_PRIVATE_KEY` +
+> `RPM_GPG_KEY_ID` (projets 1 et 4), tags `v*` protégés. `ci/sign_rpm.sh`
+> importe la clé dans un GNUPGHOME temporaire, signe avec `rpmsign --addsign`
+> et vérifie avec `rpmkeys --checksig` ; appelé par `ci/build_portable_rpm.sh`
+> et `ci/build_rpm.sh` si clé présente ou sur main/tag CI. Validation locale :
+> `cbash-1.0.0-1.x86_64.rpm` et `libcdsm-1.0.0-1.x86_64.rpm` signés
+> (RSA/SHA512), `rpmkeys --checksig` OK, `cbash --version` -> `cbash
+> 1.0.0@cloud4t0r`, `test_m4` 31 assertions PASS sur le binaire extrait du RPM.
+> Docs ajoutent empreinte/import clé/check signatures.

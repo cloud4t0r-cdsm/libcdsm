@@ -59,7 +59,7 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 
 ### Paquet RPM portable
 
-Le pipeline produit `libcdsm-1.0.0-1.x86_64.rpm` (artifact
+Le pipeline produit `libcdsm-1.0.0-1.x86_64.rpm` signé GPG (artifact
 `expire_in: never`, et Generic Packages sur tag), construit en base
 **Debian 11 / glibc 2.31** avec OpenSSL et zlib **statiques** : glibc ≥ 2.31
 requise (Debian 11+, Ubuntu 22.04+, RHEL/Rocky 9+, Fedora récent). Pour une
@@ -1324,7 +1324,7 @@ ajoute la couche variables.
   `shared_status`, `shared_list`, `shared_reset --yes` (reset LWW, format
   filaire v3) ; GC automatique TTL des tombes ; `SUBSCRIBE`/`NOTIFY` ; `declare -Cx` combine cluster et export.
 - **Packaging** : deux RPM x86_64 au nom générique (sans `.fcXX`) —
-  `libcdsm-1.0.0-1.x86_64.rpm` et `cbash-0.1.0-1.x86_64.rpm` — produits en CI
+  `libcdsm-1.0.0-1.x86_64.rpm` et `cbash-1.0.0-1.x86_64.rpm` — produits en CI
   et conservés en artifacts (`expire_in: never`, Generic Packages sur tag).
   Le contenu binaire reste lié à l'ABI de l'image de build (glibc/OpenSSL).
 

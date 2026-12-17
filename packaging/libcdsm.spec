@@ -44,6 +44,8 @@ rm -f %{buildroot}%{_libdir}/libcdsm.la
 make -C build-rpm install DESTDIR=%{buildroot}
 rm -f %{buildroot}%{_libdir}/libcdsm.la
 %endif
+install -D -m 0644 packaging/RPM-GPG-KEY-cloud4t0r.asc \
+    %{buildroot}%{_datadir}/keyrings/RPM-GPG-KEY-cloud4t0r.asc
 
 %files
 %license LICENSE
@@ -54,6 +56,7 @@ rm -f %{buildroot}%{_libdir}/libcdsm.la
 %{_libdir}/libcdsm.so*
 %{_libdir}/libcdsm.a
 %{_libdir}/pkgconfig/libcdsm.pc
+%{_datadir}/keyrings/RPM-GPG-KEY-cloud4t0r.asc
 
 %changelog
 * Tue Dec 15 2026 Cloud4t0r <superbezo@gmail.com> - 1.0.0-1

@@ -32,8 +32,7 @@ pkg-config --modversion libcdsm
 pkg-config --cflags --libs libcdsm
 ```
 
-> Les paquets produits par la CI ne sont pas signés GPG ; utiliser
-> `--nogpgcheck` avec dnf si nécessaire.
+> Les paquets CI sont **signés GPG** (voir §Vérification ci-dessous).
 >
 > Le paquet CI est **portable** : il est construit dans une base **Debian 11
 > (glibc 2.31)** avec **OpenSSL et zlib liés statiquement**. Le RPM ne dépend
@@ -42,6 +41,30 @@ pkg-config --cflags --libs libcdsm
 > Pour une distribution avec une glibc antérieure (RHEL/Rocky 8, Debian 10…)
 > ou une libc non-glibc, **installer depuis les sources** dans l'environnement
 > cible (voir ci-dessous).
+
+## Vérification de la signature RPM
+
+Les paquets sont signés avec la clé `Cloud4t0r RPM Signing
+<superbezo@gmail.com>` :
+
+- empreinte : `96212C2ED364CDF09CDD09CAFF491709126ABD7C` ;
+- validité : jusqu'au 2029-12-31 ;
+- clé publique dans le dépôt : `packaging/RPM-GPG-KEY-cloud4t0r.asc`
+  (également installée par le RPM dans
+  `/usr/share/keyrings/RPM-GPG-KEY-cloud4t0r.asc`).
+
+Importer la clé publique puis vérifier avant installation :
+
+```sh
+curl -fsSL https://gitlab.cloud4t0r.freeddns.org/cdsm/libcdsm/-/raw/main/packaging/RPM-GPG-KEY-cloud4t0r.asc \
+    | sudo rpm --import -
+rpm --checksig ./libcdsm-1.0.0-1.x86_64.rpm
+# ou : rpmkeys --checksig ./libcdsm-1.0.0-1.x86_64.rpm
+```
+
+Sur un dépôt GitLab privé, utiliser une copie locale de
+`packaging/RPM-GPG-KEY-cloud4t0r.asc` à la place de l'URL. Le paquet
+`cbash` est signé par la même clé.
 
 ## Installation depuis les sources
 

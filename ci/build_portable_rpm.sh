@@ -108,3 +108,7 @@ mkdir -p "$ROOT/rpm"
 rm -f "$ROOT"/rpm/libcdsm-*.rpm
 cp "$TMP"/top/RPMS/x86_64/libcdsm-*.rpm "$ROOT/rpm/"
 ls -l "$ROOT"/rpm/libcdsm-*.rpm
+if [ -n "${RPM_GPG_PRIVATE_KEY:-}" ] || [ "${RPM_SIGN_REQUIRED:-0}" = "1" ] || \
+   [ "${CI_COMMIT_BRANCH:-}" = "main" ] || [ -n "${CI_COMMIT_TAG:-}" ]; then
+    "$ROOT/ci/sign_rpm.sh" "$ROOT"/rpm/libcdsm-*.rpm
+fi
