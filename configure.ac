@@ -1,7 +1,7 @@
 #                                               -*- Autoconf -*-
 # Process this file with autoconf to produce a configure script.
 
-AC_PREREQ([2.72])
+AC_PREREQ([2.69])
 AC_INIT([libcdsm], [1.0.0], [superbezo@gmail.com])
 AM_INIT_AUTOMAKE([foreign -Wall -Werror])
 

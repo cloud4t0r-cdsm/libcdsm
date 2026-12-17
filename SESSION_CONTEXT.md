@@ -2133,3 +2133,27 @@ qui reclasse les priorités du catalogue.
 > `BASH_TARBALLS` / `PATCH_BASES`. Test local complet OK (bash 5.3.15 patché,
 > `cbash 1.0.0@cloud4t0r`). Le tag `cbash` `v1.0.0` est déplacé sur ce correctif
 > CI puis pipeline tag relancé.
+
+> **Matrice release v1.0.0 (2026-12-17)** : tests d'installation en conteneurs.
+> - **RPM** : Fedora 44 (glibc 2.43) et Rocky Linux 9.9 (glibc 2.34) —
+>   `rpmkeys --checksig` OK, `dnf install` OK, `cbash --version` ->
+>   `cbash 1.0.0@cloud4t0r`, smoke `shared_export`/`shared_list`/`shared_status`
+>   OK. Défaut trouvé : le RPM cbash construit sur Debian 11 exigeait
+>   `libtinfo.so.6(NCURSES6_TINFO_5.0.19991023)(64bit)`, fourni par Debian mais
+>   absent des ncurses RPM (RHEL/Rocky/Fedora) -> `dnf` refusait l'installation.
+>   Correctif : `bash/build_patched.sh` accepte `BASH_TERMCAP_LIB` et
+>   `ci/build_portable_rpm.sh` lie statiquement
+>   `/usr/lib/x86_64-linux-gnu/libtinfo.a` (plus de dépendance `libtinfo.so.6`
+>   ni de warning de version au chargement). RPM cbash reconstruit et republié.
+> - **Sources** : Debian 10 (glibc 2.28), Debian 11 (glibc 2.31), Ubuntu 22.04
+>   (glibc 2.35) avec OpenSSL 3.5.4 statique (dépôts buster/bullseye sur
+>   archive.debian.org) — `make check` 426 assertions, `make check-m4` 31
+>   assertions, `make install` + smoke OK. Défauts trouvés et corrigés :
+>   `configure.ac` exigeait `AC_PREREQ([2.72])` (Debian 10/11 ont autoconf
+>   2.69) -> abaissé à 2.69 ; `cbash/Makefile` n'utilisait pas `$(LDFLAGS)`
+>   (OpenSSL dans `/opt/openssl` introuvable) -> ajouté à `CDSM_LIBS` ;
+>   `builtin/sharedvars.c` cast `(char *)value` pour les en-têtes bash 5.1/5.0
+>   de Debian (`bind_variable` attend `char *`) ; recette OpenSSL 3.5.4
+>   documentée dans `libcdsm/INSTALL.md` et `cbash/docs/INSTALL.md`.
+> - Tags `v1.0.0` (libcdsm et cbash) réalignés sur les commits de correctifs ;
+>   releases GitLab mises à jour.

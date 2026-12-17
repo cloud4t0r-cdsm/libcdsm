@@ -68,8 +68,28 @@ Sur un dépôt GitLab privé, utiliser une copie locale de
 
 ## Installation depuis les sources
 
-Prérequis (Fedora) : `gcc make autoconf automake libtool pkgconf openssl-devel zlib-devel`
-(OpenSSL ≥ 3.2 avec Argon2id, zlib).
+Prérequis : `gcc make autoconf` (≥ 2.69) `automake libtool pkg-config`,
+zlib et OpenSSL ≥ 3.2 avec Argon2id. Paquets : Fedora
+`gcc make autoconf automake libtool pkgconf openssl-devel zlib-devel` ;
+Debian/Ubuntu `build-essential autoconf automake libtool pkg-config libssl-dev zlib1g-dev`.
+
+> **OpenSSL < 3.2** (Debian 10/11/12, Ubuntu 22.04…) : compiler OpenSSL 3.5.4
+> puis exporter les chemins avant `./autoregenere.sh` :
+>
+> ```sh
+> curl -fsSL -o /tmp/openssl-3.5.4.tar.gz \
+>   https://www.openssl.org/source/openssl-3.5.4.tar.gz
+> tar -C /tmp -xzf /tmp/openssl-3.5.4.tar.gz
+> ( cd /tmp/openssl-3.5.4 && ./Configure no-shared no-tests no-docs \
+>   no-module no-dso -fPIC --prefix=/opt/openssl --libdir=lib && \
+>   make -j4 && sudo make install_sw )
+> export CPPFLAGS="-I/opt/openssl/include"
+> export LDFLAGS="-L/opt/openssl/lib"
+> export LIBS="-ldl -lpthread"
+> ```
+>
+> Conserver ces variables pour la compilation de `cbash` (son Makefile
+> utilise `CPPFLAGS` et `LDFLAGS`).
 
 ```sh
 git clone https://gitlab.cloud4t0r.freeddns.org/cdsm/libcdsm.git
@@ -89,6 +109,11 @@ installeés dans `include/cdsm/`, `libcdsm.pc`). Pour un préfixe personnalisé 
 make -j4
 sudo make install
 ```
+
+> Matrice validée le 2026-12-17 : RPM portable sur Fedora 44 (glibc 2.43) et
+> Rocky Linux 9.9 (glibc 2.34) ; sources sur Debian 10 (glibc 2.28), Debian 11
+> (glibc 2.31) et Ubuntu 22.04 (glibc 2.35), avec OpenSSL 3.5.4 statique pour
+> ces trois dernières.
 
 Utilisation par `pkg-config` avec un préfixe non standard :
 
