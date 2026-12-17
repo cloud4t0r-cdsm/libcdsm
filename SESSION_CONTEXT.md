@@ -2157,3 +2157,9 @@ qui reclasse les priorités du catalogue.
 >   documentée dans `libcdsm/INSTALL.md` et `cbash/docs/INSTALL.md`.
 > - Tags `v1.0.0` (libcdsm et cbash) réalignés sur les commits de correctifs ;
 >   releases GitLab mises à jour.
+> **Correctif fallback miroirs (2026-12-17)** : l'échec du pipeline main
+> `cbash` 359 (`m4-bash-patch-job`, `rpm-job`) venait de `curl` sans `-L` :
+> quand `ftp.gnu.org` échouait, le repli `ftpmirror.gnu.org` renvoyait un 302
+> (corps HTML), `curl -f` sortait 0 et le fichier invalide partait dans
+> `patch`/`tar`. `fetch_first` utilise désormais `curl -fsSL` et exige un
+> fichier non vide. Pipeline main/tag revérifiés après correctif.
