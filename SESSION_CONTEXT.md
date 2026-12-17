@@ -2163,3 +2163,21 @@ qui reclasse les priorités du catalogue.
 > (corps HTML), `curl -f` sortait 0 et le fichier invalide partait dans
 > `patch`/`tar`. `fetch_first` utilise désormais `curl -fsSL` et exige un
 > fichier non vide. Pipeline main/tag revérifiés après correctif.
+
+> **Miroir PR GitHub -> MR GitLab (2026-12-17)** : `ci/github_sync.py prs`
+> ajouté (même script dans libcdsm et cbash), exécuté toutes les 15 min avec
+> `issues` dans `github-issues-sync-job` (GIT_DEPTH=0 pour les fetchs/pushs de
+> branches). Fonctionnement : poll des PR GitHub (`state=all`), fetch de
+> `refs/pull/<n>/head` (y compris forks), push forcé vers la branche GitLab
+> `github/pr-<n>`, création/reprise d'une MR vers la branche de base (fallback
+> `main`) avec label `github-pr` et marqueur caché `<!-- github-sync-pr: {...} -->`
+> (head_sha + état). Mises à jour du head PR = push forcé de la branche et maj
+> du marqueur. État bidirectionnel (GitLab prioritaire en cas de conflit) :
+> PR fermée/fusionnée ferme la MR avec note ; MR fermée/merge ferme la PR avec
+> commentaire (commit de merge si MR mergée). Commentaires bidirectionnels :
+> commentaires PR (`github-pr-comment`), revues (`github-pr-review`),
+> commentaires de revue en ligne (`github-pr-review-comment`) importés en notes
+> MR ; notes MR poussées en commentaires PR (`gitlab-mr-note`). Les
+> notifications d'état utilisent `github-sync-state` / `gitlab-sync-state` pour
+> éviter toute boucle. Testé localement : création MR, head update, commentaires
+> les deux sens, revue, fermeture/réouverture des deux côtés, idempotence.

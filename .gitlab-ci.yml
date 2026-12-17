@@ -193,9 +193,12 @@ github-release-job:
 # Synchronisation bidirectionnelle des issues GitHub (pipeline planifie).
 github-issues-sync-job:
   stage: publish
+  variables:
+    GIT_DEPTH: "0"
   before_script: []
   script:
     - python3 ci/github_sync.py issues
+    - python3 ci/github_sync.py prs
   tags:
     - docker
   rules:
