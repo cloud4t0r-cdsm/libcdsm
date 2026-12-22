@@ -12,7 +12,7 @@
 
 #define CDSM_VERSION_MAJOR 1
 #define CDSM_VERSION_MINOR 0
-#define CDSM_VERSION_PATCH 0
+#define CDSM_VERSION_PATCH 1
 
 /* Construction de la chaîne "MAJOR.MINOR.PATCH" */
 #define CDSM_VERSION_STR_HELPER(x) #x

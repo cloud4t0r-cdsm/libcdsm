@@ -59,14 +59,14 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 
 ### Paquet RPM portable
 
-Le pipeline produit `libcdsm-1.0.0-1.x86_64.rpm` signé GPG (artifact
+Le pipeline produit `libcdsm-1.0.1-1.x86_64.rpm` signé GPG (artifact
 `expire_in: never`, et Generic Packages sur tag), construit en base
 **Debian 11 / glibc 2.31** avec OpenSSL et zlib **statiques** : glibc ≥ 2.31
 requise (Debian 11+, Ubuntu 22.04+, RHEL/Rocky 9+, Fedora récent). Pour une
 glibc antérieure ou une autre libc, installer depuis les sources.
 
 ```sh
-sudo dnf install ./libcdsm-1.0.0-1.x86_64.rpm
+sudo dnf install ./libcdsm-1.0.1-1.x86_64.rpm
 sudo ldconfig
 pkg-config --modversion libcdsm
 ```
@@ -1281,7 +1281,7 @@ Trois versionnements indépendants coexistent ; ne pas les confondre.
 
 | Versionnement | Où | Valeur actuelle | Rôle |
 |---------------|-----|-----------------|------|
-| Version bibliothèque | `include/cdsm_version.h` (`CDSM_VERSION_*`) + `configure.ac` (`AC_INIT`) | **1.0.0** | Version « produit » de libcdsm, exposée par `cdsm_version()` et loggée au démarrage. |
+| Version bibliothèque | `include/cdsm_version.h` (`CDSM_VERSION_*`) + `configure.ac` (`AC_INIT`) | **1.0.1** | Version « produit » de libcdsm, exposée par `cdsm_version()` et loggée au démarrage. |
 | Version protocole réseau | `include/cdsm_proto.h` (`CDSM_PROTO_VERSION`) | **7** | Transportée dans le header de frame **et en tête du handshake**, vérifiée à la réception (rejet si incompatible). Historique : v2 = iid au handshake, v3 = HKDF clé/IV, v4 = secret étiré, v5 = header crypto authentifié en AAD GCM, v6 = arbre de clés + handshake X25519 + snapshots par session, v7 = Argon2id + sel v2. |
 | Version ABI (libtool) | `src/Makefile.am` (`-version-info current:revision:age`) | **1:0:0** → `libcdsm.so.1` | Compatibilité binaire du `.so`. |
 
@@ -1324,7 +1324,7 @@ ajoute la couche variables.
   `shared_status`, `shared_list`, `shared_reset --yes` (reset LWW, format
   filaire v3) ; GC automatique TTL des tombes ; `SUBSCRIBE`/`NOTIFY` ; `declare -Cx` combine cluster et export.
 - **Packaging** : deux RPM x86_64 au nom générique (sans `.fcXX`) —
-  `libcdsm-1.0.0-1.x86_64.rpm` et `cbash-1.0.0-1.x86_64.rpm` — produits en CI
+  `libcdsm-1.0.1-1.x86_64.rpm` et `cbash-1.0.1-1.x86_64.rpm` — produits en CI
   et conservés en artifacts (`expire_in: never`, Generic Packages sur tag).
   Le contenu binaire reste lié à l'ABI de l'image de build (glibc/OpenSSL).
 

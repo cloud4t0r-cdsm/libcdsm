@@ -2181,3 +2181,11 @@ qui reclasse les priorités du catalogue.
 > notifications d'état utilisent `github-sync-state` / `gitlab-sync-state` pour
 > éviter toute boucle. Testé localement : création MR, head update, commentaires
 > les deux sens, revue, fermeture/réouverture des deux côtés, idempotence.
+
+> **Release v1.0.1 (2026-12-22)** : bump `libcdsm` 1.0.1 (API/ABI/protocole
+> inchanges ; packaging/documentation/outillage GitHub synchronises) et
+> `cbash` 1.0.1 (`cbash --version` -> 1.0.1, install.sh + --uninstall,
+> selection automatique de CBASH_SOCKET, messages multi-clusters, correctif
+> CDSM_AGENT_SYNC_TIMEOUT_MS, banniere ASCII zero barre, miroir GitHub/PRs).
+> Fichiers de notes `docs/releases/v1.0.1.md` dans les deux depots ; tags
+> `v1.0.1` a creer/pousser pour reconstruire et publier les RPM signes.

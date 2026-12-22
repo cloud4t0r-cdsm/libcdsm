@@ -2,7 +2,7 @@
 
 ## Paquet RPM (x86_64)
 
-Le pipeline GitLab produit `libcdsm-1.0.0-1.x86_64.rpm` en artifact
+Le pipeline GitLab produit `libcdsm-1.0.1-1.x86_64.rpm` en artifact
 (`expire_in: never`) dans le job `rpm-job` (téléchargeable depuis l'UI du
 pipeline ou via l'API `/jobs/:id/artifacts`) et, sur tag, dans le registre
 Generic Packages du projet (`/packages/generic/libcdsm/<tag>/<fichier>`).
@@ -12,9 +12,9 @@ Le RPM CI est produit par `ci/build_portable_rpm.sh` (conteneur Debian 11,
 
 ```sh
 # depuis un artifact de pipeline téléchargé, ou depuis le registre de paquets
-sudo dnf install ./libcdsm-1.0.0-1.x86_64.rpm
+sudo dnf install ./libcdsm-1.0.1-1.x86_64.rpm
 # ou
-sudo rpm -Uvh ./libcdsm-1.0.0-1.x86_64.rpm
+sudo rpm -Uvh ./libcdsm-1.0.1-1.x86_64.rpm
 sudo ldconfig
 ```
 
@@ -58,8 +58,8 @@ Importer la clé publique puis vérifier avant installation :
 ```sh
 curl -fsSL https://gitlab.cloud4t0r.freeddns.org/cdsm/libcdsm/-/raw/main/packaging/RPM-GPG-KEY-cloud4t0r.asc \
     | sudo rpm --import -
-rpm --checksig ./libcdsm-1.0.0-1.x86_64.rpm
-# ou : rpmkeys --checksig ./libcdsm-1.0.0-1.x86_64.rpm
+rpm --checksig ./libcdsm-1.0.1-1.x86_64.rpm
+# ou : rpmkeys --checksig ./libcdsm-1.0.1-1.x86_64.rpm
 ```
 
 Sur un dépôt GitLab privé, utiliser une copie locale de
