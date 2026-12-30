@@ -25,8 +25,8 @@ ce qui est vérifié, ce qui reste à faire.
 > LOOPBACK** (netns en CI sans privilège), R-1 à R-35, ASan/TSan,
 > INSTALL/PKG-CONFIG — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : build `-Werror` **0 warning** ; `make check`
-> **13 PASS / 0 FAIL** ; **ASan 13/0** ; **TSan 13/0 sans rapport** ; netns
-> **25 PASS / 0 FAIL** (netns et loopback). Relecture handshake v7 : HS-1,
+> **15 PASS / 0 FAIL** ; **ASan 15/0** ; **TSan 15/0 sans rapport** ; netns
+> **25 PASS / 0 FAIL** (netns et loopback) ; couverture **75,4 %**. Relecture handshake v7 : HS-1,
 > HS-3, HS-4 et HS-5 corrigés ; HS-2 documenté comme résidu assumé (§2ad).
 > **F-1 M1 fait** : hook de merge `cdsm_set_merge_fn` dans `libcdsm` (§2ae),
 > agent cbash relié au transport, convergence LWW multi-nœuds testée.
@@ -1559,14 +1559,14 @@ des epochs.
 ### `make check` — tests unitaires (depuis le dossier de build)
 
 ```sh
-cd build && make check        # 13 PASS / 0 FAIL attendu
+cd build && make check        # 15 PASS / 0 FAIL attendu
 ```
 
-Le même jeu de 13 tests est rejoué sous ASan (`ci/asan.sh`, **13/0**) et sous
-TSan (`ci/tsan.sh`, **13/0 sans rapport**) — c'est l'oracle des courses
+Le même jeu de 15 tests est rejoué sous ASan (`ci/asan.sh`, **15/0**) et sous
+TSan (`ci/tsan.sh`, **15/0 sans rapport**) — c'est l'oracle des courses
 inter-threads ; voir §2x.
 
-Treize programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
+Quinze programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
 un benchmark non lancé par check :
 
 | Test | Ce qu'il couvre |
@@ -1584,6 +1584,8 @@ un benchmark non lancé par check :
 | `test_handshake_slow` | HS-1 : deadline absolue contre client slowloris (1 octet/50 ms, timeout 1 s) et handshake valide servi concurremment à un client lent |
 | `test_keys` | arbre de clés (KAT K_hs/K_token/K_name), noms log/shm, KAT clé/IV de trame et session, X25519 RFC 7748, sensibilité des tags au transcript |
 | `test_sessions` | TTL/grâce des clés de session, purge sur changement d'iid, indépendance des IP, invalidation et effacement |
+| `test_compress` | `cdsm_compress`/`cdsm_encrypt`/`cdsm_decrypt_uncompress` : aller-retour binaire et combiné, arguments NULL, tag/ciphertext/AAD altérés, capacité insuffisante, `original_len > CDSM_MAX_PLAIN_SIZE` |
+| `test_connect` | `establish_connection` : succès loopback, IP invalide, port fermé (ECONNREFUSED), `CDSM_LAB_LOCAL_IP` valide/invalide, `CDSM_CONNECT_TIMEOUT_MS` invalide |
 
 `test_peers_race` ne devient un oracle fort que sous ASan :
 
@@ -1648,8 +1650,9 @@ A servi à reproduire le heap-UAF S3.1 sur `d8c4fef` (R-14) et à vérifier
 
 | Script | Oracle | Baseline |
 |---|---|---|
-| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **13 PASS / 0 FAIL** |
-| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **13/0, aucun rapport** |
+| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **15 PASS / 0 FAIL** |
+| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **15/0, aucun rapport** |
+| `ci/coverage.sh` | couverture `gcov` : `make check` + harnais loopback | **15/0, 25/0, 75,4 % des lignes** |
 | `ci/install_check.sh` | `make install DESTDIR=` staging + `pkg-config`, deux formes d'inclusion | **RC=0**, versions consommées |
 | `ci/netns.sh` | netns si userns disponibles (outils par distro), sinon **loopback** sans privilège | **25/0** dans les deux modes ; plus de SKIP |
 
@@ -1807,11 +1810,12 @@ avec « source directory already configured ») :
 cd /home/brunets/BUILD/CDSM/libcdsm
 make clean-build 2>/dev/null      # repartir de zéro si build/ existe
 ./autoregenere.sh                 # autoreconf + configure + make dans build/
-cd build && make check            # 13 PASS / 0 FAIL attendu
+cd build && make check            # 15 PASS / 0 FAIL attendu
 cd tests/netns && ./run_tests.sh  # 25 PASS / 0 FAIL attendu (netns ou loopback)
 cd /home/brunets/BUILD/CDSM/libcdsm
-./ci/asan.sh                      # ASan+UBSan, 13/0 attendu
-./ci/tsan.sh                      # TSan (clang), 13/0 sans rapport
+./ci/asan.sh                      # ASan+UBSan, 15/0 attendu
+./ci/tsan.sh                      # TSan (clang), 15/0 sans rapport
+./ci/coverage.sh                  # gcov unitaires + loopback, 75,4 % attendu
 ./ci/install_check.sh             # make install + pkg-config, RC=0 attendu
 ```
 

@@ -120,11 +120,13 @@ voir `tests/fuzz/README.md` (build libFuzzer + mode fichier). Boucle
 ASan+UBSan S1+S3 : `tests/netns/run_asan_loop.sh`.
 
 Sanitizers et installation, rejouables à la main et dans la CI (stage `test`) :
-`ci/asan.sh` (ASan/UBSan sur la suite unitaire, **13 PASS attendu**),
+`ci/asan.sh` (ASan/UBSan sur la suite unitaire, **15 PASS attendu**),
 `ci/tsan.sh` (TSan via clang — échoue explicitement si le runtime ne se lie pas,
-**13 PASS sans rapport attendu**) et `ci/install_check.sh` (`make install` dans
+**15 PASS sans rapport attendu**) et `ci/install_check.sh` (`make install` dans
 un staging temporaire + `pkg-config`, compilations **et exécutions** des deux
 formes d'inclusion `<libcdsm.h>` / `<cdsm/libcdsm.h>`).
+Couverture : `ci/coverage.sh` (build `--coverage`, `make check`, harnais
+loopback puis résumé `gcov` par fichier ; total mesuré **75,4 %**).
 
 Sur deux machines réelles, même token / même réseau / même port :
 
