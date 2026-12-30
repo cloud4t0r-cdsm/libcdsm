@@ -52,6 +52,7 @@ src/cdsm_node
 build/
 build-asan/
 build-tsan/
+build-cov/
 autotools/
 
 # Binaires des tests
