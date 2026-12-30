@@ -122,6 +122,10 @@ static unsigned char *decrypt_and_uncompress(const void *input, size_t input_len
 unsigned char *cdsm_decrypt_uncompress(const void *cipher, size_t cipher_len, size_t *plain_len,
                                        const unsigned char *key, const unsigned char *iv, size_t original_len,
                                        const unsigned char *aad, size_t aad_len) {
+    /* Meme validation d'entree que cdsm_encrypt : sans elle, un appel avec
+       cipher/plain_len/key/iv NULL dereference dans OpenSSL. */
+    if (!cipher || !plain_len || !key || !iv) return NULL;
+    if (aad_len > 0 && !aad) return NULL;
     *plain_len = original_len; /* capacité voulue */
     return decrypt_and_uncompress(cipher, cipher_len, plain_len, key, iv, aad, aad_len);
 }
