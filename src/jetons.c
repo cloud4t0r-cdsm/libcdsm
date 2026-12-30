@@ -11,6 +11,7 @@
 #include <fcntl.h>
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
+#include "cdsm_delta.h"
 #include "cdsm_sessions.h"
 #include <time.h>
 #include <openssl/crypto.h>
@@ -117,12 +118,22 @@ void cdsm_flush_pending_init() {
     }
     int sending_empty = (!shm_non_vide);
 
-    /* 3) Compression UNE fois ; le chiffrement est refait par destinataire
-       avec sa clé de session (proto v6, forward secrecy). */
+    /* 3) Payload interne plein (proto v8 : kind=0 + SHM), puis compression
+       UNE fois ; le chiffrement est refait par destinataire avec sa clé de
+       session (proto v6, forward secrecy). */
+    unsigned char *inner = NULL;
+    if (copy && inst->shm_size <= SIZE_MAX - 1u) {
+        inner = malloc(inst->shm_size + 1u);
+        if (inner) {
+            inner[0] = CDSM_PAYLOAD_FULL;
+            memcpy(inner + 1, copy, inst->shm_size);
+        }
+    }
+    free(copy);
     unsigned char *comp = NULL;
     size_t comp_len = 0;
-    if (copy) comp = cdsm_compress(copy, inst->shm_size, &comp_len);
-    free(copy);
+    if (inner) comp = cdsm_compress(inner, inst->shm_size + 1u, &comp_len);
+    free(inner);
     unsigned char aad[CDSM_AAD_SIZE];
     cdsm_build_aad(aad, (uint64_t)epoch, (uint32_t)inst->shm_size);
 

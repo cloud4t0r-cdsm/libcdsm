@@ -166,6 +166,18 @@ fuzz-job:
   rules:
     - if: $CI_PIPELINE_SOURCE == "schedule"
 
+# Couverture de lignes (gcov) : make check + harnais loopback sur la
+# bibliotheque instrumentee. Uniquement sur pipeline planifie (comme
+# fuzz-job) pour suivre la tendance sans rallonger main/MR.
+coverage-job:
+  stage: test
+  script:
+    - ./ci/coverage.sh
+  tags:
+    - docker
+  rules:
+    - if: $CI_PIPELINE_SOURCE == "schedule"
+
 # Paquet RPM x86_64 : artifact conserve (expire_in: never), et publication
 # dans le registre Generic Packages du projet sur tag.
 rpm-job:

@@ -113,6 +113,9 @@ typedef struct {
        redémarrage ; un compteur qui grimpe en régime stable signale un
        désaccord de clés. */
     unsigned long stat_frames_no_session;
+    /* Proto v8 : diffs incrementaux — snapshots delta emis / recus et appliques. */
+    unsigned long stat_delta_sent;
+    unsigned long stat_delta_recv;
     /* F-1 : hook de merge applicatif (NULL = comportement historique memcpy).
        Protégés par `lock` ; cdsm_set_merge_fn() les pose. */
     cdsm_merge_fn_t merge_fn;

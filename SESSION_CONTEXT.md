@@ -1,6 +1,6 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-12-30 (état F-1 : M0–M4 livrés, cbash v1.0.1, libcdsm v1.0.1).**
+**Mis à jour le 2026-12-30 (état F-1 : M0–M4 livrés, cbash v1.0.1, libcdsm v1.0.2).**
 Document de reprise pour une session future. État du travail, décisions prises,
 ce qui est vérifié, ce qui reste à faire.
 
@@ -11,7 +11,7 @@ ce qui est vérifié, ce qui reste à faire.
 > `shared_get`, le helper bash standard `cbash.bash` et `check_builtin` ont été
 > supprimés. Commandes restantes : `shared_export`, `shared_unset`,
 > `shared_status`, `shared_list`, `shared_reset --yes`. RPM génériques
-> `libcdsm-1.0.1-1.x86_64.rpm` et `cbash-1.0.1-1.x86_64.rpm` (sans `.fcXX`) ;
+> `libcdsm-1.0.2-1.x86_64.rpm` et `cbash-1.0.1-1.x86_64.rpm` (sans `.fcXX`) ;
 > `check-m4` 31 assertions couvertes côté cbash (25 assertions dans la version
 > M4 initiale), `SUBSCRIBE`/`NOTIFY` et GC TTL des tombes livrés en 1.0.1.
 > Voir le bloc « Décision interface cbash » en fin de §8 ; les entrées
@@ -25,8 +25,8 @@ ce qui est vérifié, ce qui reste à faire.
 > LOOPBACK** (netns en CI sans privilège), R-1 à R-35, ASan/TSan,
 > INSTALL/PKG-CONFIG — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : build `-Werror` **0 warning** ; `make check`
-> **15 PASS / 0 FAIL** ; **ASan 15/0** ; **TSan 15/0 sans rapport** ; netns
-> **25 PASS / 0 FAIL** (netns et loopback) ; couverture **75,4 %**. Relecture handshake v7 : HS-1,
+> **18 PASS / 0 FAIL** ; **ASan 18/0** ; **TSan 18/0 sans rapport** ; netns
+> **25 PASS / 0 FAIL** (netns et loopback) ; couverture **80,6 %**. Relecture handshake v7 : HS-1,
 > HS-3, HS-4 et HS-5 corrigés ; HS-2 documenté comme résidu assumé (§2ad).
 > **F-1 M1 fait** : hook de merge `cdsm_set_merge_fn` dans `libcdsm` (§2ae),
 > agent cbash relié au transport, convergence LWW multi-nœuds testée.
@@ -1559,14 +1559,14 @@ des epochs.
 ### `make check` — tests unitaires (depuis le dossier de build)
 
 ```sh
-cd build && make check        # 15 PASS / 0 FAIL attendu
+cd build && make check        # 18 PASS / 0 FAIL attendu
 ```
 
-Le même jeu de 15 tests est rejoué sous ASan (`ci/asan.sh`, **15/0**) et sous
-TSan (`ci/tsan.sh`, **15/0 sans rapport**) — c'est l'oracle des courses
+Le même jeu de 18 tests est rejoué sous ASan (`ci/asan.sh`, **18/0**) et sous
+TSan (`ci/tsan.sh`, **18/0 sans rapport**) — c'est l'oracle des courses
 inter-threads ; voir §2x.
 
-Quinze programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
+Dix-huit programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
 un benchmark non lancé par check :
 
 | Test | Ce qu'il couvre |
@@ -1586,6 +1586,9 @@ un benchmark non lancé par check :
 | `test_sessions` | TTL/grâce des clés de session, purge sur changement d'iid, indépendance des IP, invalidation et effacement |
 | `test_compress` | `cdsm_compress`/`cdsm_encrypt`/`cdsm_decrypt_uncompress` : aller-retour binaire et combiné, arguments NULL, tag/ciphertext/AAD altérés, capacité insuffisante, `original_len > CDSM_MAX_PLAIN_SIZE` |
 | `test_connect` | `establish_connection` : succès loopback, IP invalide, port fermé (ECONNREFUSED), `CDSM_LAB_LOCAL_IP` valide/invalide, `CDSM_CONNECT_TIMEOUT_MS` invalide |
+| `test_delta` | payload interne v8 : plein, delta simple/multiple, repli plein si delta plus gros, rejets structurels (kind, troncature, bornes, nb patchs, octets en trop) |
+| `test_delta_send` | `broadcast_shm_to_cluster` : plein initial, deltas enchaînés (base_epoch/base_crc, application), repli après échec de connexion, plafond `CDSM_DELTA_MAX_STREAK`, mode merge, delta trop gros |
+| `test_refresh_shm` | `update_shm` : plein/delta acceptés, delta mauvaise base, obsolète, payloads invalides, D-14, corps incohérent/trop court, sans session, échec de déchiffrement, merge accepté/rejeté/delta ignoré, verrou SHM indisponible, epochs ==/< non initialisé, trame invalide, arrêt |
 
 `test_peers_race` ne devient un oracle fort que sous ASan :
 
@@ -1650,14 +1653,16 @@ A servi à reproduire le heap-UAF S3.1 sur `d8c4fef` (R-14) et à vérifier
 
 | Script | Oracle | Baseline |
 |---|---|---|
-| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **15 PASS / 0 FAIL** |
-| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **15/0, aucun rapport** |
-| `ci/coverage.sh` | couverture `gcov` : `make check` + harnais loopback | **15/0, 25/0, 75,4 % des lignes** |
+| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **18 PASS / 0 FAIL** |
+| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **18/0, aucun rapport** |
+| `ci/coverage.sh` | couverture `gcov` : `make check` + harnais loopback | **18/0, 25/0, 80,6 % des lignes** |
 | `ci/install_check.sh` | `make install DESTDIR=` staging + `pkg-config`, deux formes d'inclusion | **RC=0**, versions consommées |
 | `ci/netns.sh` | netns si userns disponibles (outils par distro), sinon **loopback** sans privilège | **25/0** dans les deux modes ; plus de SKIP |
 
 Jobs `.gitlab-ci.yml` : `sanitizer-asan-job`, `sanitizer-tsan-job`
-(installe clang si absent) et `install-check-job`, stage `test`, main + MR.
+(installe clang si absent), `install-check-job` et `lint-job` (shellcheck
+`-S warning` + syntaxe Python), stage `test`, main + MR ; `fuzz-job` et
+`coverage-job` (couverture gcov) tournent uniquement sur pipeline planifie.
 Les scripts sont dans le dépôt et rejouables à la main ; ils régénèrent
 `configure` s'il est absent (clone frais). Validation 2026-12-11 dans l'arbre
 **et** en clone frais simulé, les trois RC=0 ; pipeline GitLab observé (§2x,
@@ -1810,12 +1815,12 @@ avec « source directory already configured ») :
 cd /home/brunets/BUILD/CDSM/libcdsm
 make clean-build 2>/dev/null      # repartir de zéro si build/ existe
 ./autoregenere.sh                 # autoreconf + configure + make dans build/
-cd build && make check            # 15 PASS / 0 FAIL attendu
+cd build && make check            # 18 PASS / 0 FAIL attendu
 cd tests/netns && ./run_tests.sh  # 25 PASS / 0 FAIL attendu (netns ou loopback)
 cd /home/brunets/BUILD/CDSM/libcdsm
-./ci/asan.sh                      # ASan+UBSan, 15/0 attendu
-./ci/tsan.sh                      # TSan (clang), 15/0 sans rapport
-./ci/coverage.sh                  # gcov unitaires + loopback, 75,4 % attendu
+./ci/asan.sh                      # ASan+UBSan, 18/0 attendu
+./ci/tsan.sh                      # TSan (clang), 18/0 sans rapport
+./ci/coverage.sh                  # gcov unitaires + loopback, 80,6 % attendu
 ./ci/install_check.sh             # make install + pkg-config, RC=0 attendu
 ```
 
@@ -2195,3 +2200,23 @@ qui reclasse les priorités du catalogue.
 > CDSM_AGENT_SYNC_TIMEOUT_MS, banniere ASCII zero barre, miroir GitHub/PRs).
 > Fichiers de notes `docs/releases/v1.0.1.md` dans les deux depots ; tags
 > `v1.0.1` a creer/pousser pour reconstruire et publier les RPM signes.
+>
+> **Proto v8 / delta sync + couverture (2026-12-30)** : bump
+> `CDSM_PROTO_VERSION` 7 -> 8 (payload interne prefixe par un octet de type :
+> `0` plein `[0][SHM]`, `1` delta `[1][base_epoch u64][base_crc32 u32][nb u32]`
+> + patchs `{offset,len,octets}` ; `include/cdsm_delta.h`, `src/cdsm_delta.c`).
+> L'emetteur (`broadcast_shm_to_cluster`) envoie un delta seulement s'il est
+> strictement plus petit qu'un plein, si tous les pairs ont recu la frame
+> precedente et hors mode merge ; repli plein apres echec, plafond
+> `CDSM_DELTA_MAX_STREAK` (8) ou delta trop gros. Le recepteur n'applique un
+> delta que si le CRC32 local egale `base_crc32` (mode SHM simple seulement) ;
+> sinon rejet trace, etat inchange. `cdsm_flush_pending_init` envoie un plein
+> `[0][SHM]` ; capacite de decompression `orig_size + 1`, AAD/header externes
+> inchanges ; compteurs `stat_delta_sent`/`stat_delta_recv`.
+> Trois tests ajoutes : `test_delta` (encodage/application/rejets),
+> `test_delta_send` (emission plein/delta/replis), `test_refresh_shm`
+> (reception : plein, delta, rejets, D-14, sessions, merge, verrou, epochs) ;
+> `ci/coverage.sh` + `ci/gcov_summary.py` ; job CI planifie `coverage-job`.
+> Validation : `make check` **18/0**, ASan **18/0**, TSan **18/0** sans rapport,
+> netns loopback **25/0**, couverture **80,6 %** (refresh_shm 84,1 %,
+> refresh_dsm 80,8 %, cdsm_delta 100 %).

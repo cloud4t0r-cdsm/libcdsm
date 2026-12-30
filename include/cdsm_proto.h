@@ -44,8 +44,15 @@
  *     handshake (le serveur lit la version avant tout le reste).
  * 7 : etirement du token par Argon2id (m=64 MiB, t=3, p=1) au lieu de
  *     PBKDF2, et sel de KDF passe a "cdsm-kdf-salt:v2". Toutes les cles
- *     derivees changent : bump obligatoire, cluster mixte rejete. */
-#define CDSM_PROTO_VERSION 7
+ *     derivees changent : bump obligatoire, cluster mixte rejete.
+ * 8 : payload interne des snapshots (cf. cdsm_delta.h) : le plaintext
+ *     decompresse commence par un octet de type (0 = plein suivi de la SHM,
+ *     1 = delta : base_epoch, base_crc32, patches offset/len/valeurs). Le
+ *     header externe et l'AAD sont inchanges (orig_size reste la taille SHM) ;
+ *     la capacite de decompression passe a orig_size+1. Les diffs ne
+ *     s'appliquent qu'en mode SHM simple (pas de hook de merge). Cluster
+ *     mixe v7/v8 : rejet handshake. */
+#define CDSM_PROTO_VERSION 8
 
 /* 'CDSM' */
 #define CDSM_PROTO_MAGIC 0x4344534d

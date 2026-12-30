@@ -765,11 +765,12 @@ void cdsm_cleanup(cdsm_shm_info_t* shm_info) {
         /* R-28 : compteurs d'observabilité, lecture après join (plus aucun
            thread ne les incrémente). */
         snprintf(buff,sizeof(buff),
-                 "[libcdsm.c][cleanup] stats: snapshots_envoyes=%lu, recus=%lu, trames_rejetees=%lu, echecs_dechiffrement=%lu, echos_evites=%lu, handshakes_limites=%lu, handshakes_hors_psk=%lu, trames_sans_session=%lu\n",
+                 "[libcdsm.c][cleanup] stats: snapshots_envoyes=%lu, recus=%lu, trames_rejetees=%lu, echecs_dechiffrement=%lu, echos_evites=%lu, handshakes_limites=%lu, handshakes_hors_psk=%lu, trames_sans_session=%lu, deltas_envoyes=%lu, deltas_recus=%lu\n",
                  shm_info->stat_snapshots_sent, shm_info->stat_snapshots_recv,
                  shm_info->stat_frames_rejected, shm_info->stat_decrypt_fail,
                  shm_info->stat_echo_skipped, shm_info->stat_handshake_throttled,
-                 shm_info->stat_handshake_tag_rejects, shm_info->stat_frames_no_session);
+                 shm_info->stat_handshake_tag_rejects, shm_info->stat_frames_no_session,
+                 shm_info->stat_delta_sent, shm_info->stat_delta_recv);
         Log(LOG_INFO,buff);
     pthread_mutex_destroy(&shm_info->lock);
         /* D-5 : le robust mutex vit dans le segment, il est détruit avec

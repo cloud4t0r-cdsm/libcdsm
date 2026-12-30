@@ -2,7 +2,7 @@
 %define _binary_payload w6.gzdio
 
 Name:           libcdsm
-Version:        1.0.1
+Version:        1.0.2
 # Release générique : pas de balise de distribution, fichier sans suffixe .fcXX.
 Release:        1
 Summary:        Shared memory synchronization library for LAN clusters
@@ -59,6 +59,9 @@ install -D -m 0644 packaging/RPM-GPG-KEY-cloud4t0r.asc \
 %{_datadir}/keyrings/RPM-GPG-KEY-cloud4t0r.asc
 
 %changelog
+* Wed Dec 30 2026 Cloud4t0r <superbezo@hotmail.fr> - 1.0.2-1
+- Release 1.0.2 : protocole v8 (snapshots delta), job lint/fuzz/coverage
+  en CI, 18 tests unitaires, correctifs de documentation.
 * Tue Dec 22 2026 Cloud4t0r <superbezo@hotmail.fr> - 1.0.1-1
 - Release 1.0.1 : packaging et documentation synchronises (GitHub, RPM) ;
   bibliotheque inchangee fonctionnellement depuis 1.0.0.

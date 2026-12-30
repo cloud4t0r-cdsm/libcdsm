@@ -59,14 +59,14 @@ libcdsm permet de synchroniser des données entre plusieurs nœuds d’un cluste
 
 ### Paquet RPM portable
 
-Le pipeline produit `libcdsm-1.0.1-1.x86_64.rpm` signé GPG (artifact
+Le pipeline produit `libcdsm-1.0.2-1.x86_64.rpm` signé GPG (artifact
 `expire_in: never`, et Generic Packages sur tag), construit en base
 **Debian 11 / glibc 2.31** avec OpenSSL et zlib **statiques** : glibc ≥ 2.31
 requise (Debian 11+, Ubuntu 22.04+, RHEL/Rocky 9+, Fedora récent). Pour une
 glibc antérieure ou une autre libc, installer depuis les sources.
 
 ```sh
-sudo dnf install ./libcdsm-1.0.1-1.x86_64.rpm
+sudo dnf install ./libcdsm-1.0.2-1.x86_64.rpm
 sudo ldconfig
 pkg-config --modversion libcdsm
 ```
@@ -120,13 +120,14 @@ voir `tests/fuzz/README.md` (build libFuzzer + mode fichier). Boucle
 ASan+UBSan S1+S3 : `tests/netns/run_asan_loop.sh`.
 
 Sanitizers et installation, rejouables à la main et dans la CI (stage `test`) :
-`ci/asan.sh` (ASan/UBSan sur la suite unitaire, **15 PASS attendu**),
+`ci/asan.sh` (ASan/UBSan sur la suite unitaire, **18 PASS attendu**),
 `ci/tsan.sh` (TSan via clang — échoue explicitement si le runtime ne se lie pas,
-**15 PASS sans rapport attendu**) et `ci/install_check.sh` (`make install` dans
+**18 PASS sans rapport attendu**) et `ci/install_check.sh` (`make install` dans
 un staging temporaire + `pkg-config`, compilations **et exécutions** des deux
 formes d'inclusion `<libcdsm.h>` / `<cdsm/libcdsm.h>`).
 Couverture : `ci/coverage.sh` (build `--coverage`, `make check`, harnais
-loopback puis résumé `gcov` par fichier ; total mesuré **75,4 %**).
+loopback puis résumé `gcov` par fichier ; total mesuré **80,6 %**, job
+`coverage-job` sur pipeline planifié aux côtés de `fuzz-job`).
 
 Sur deux machines réelles, même token / même réseau / même port :
 
@@ -346,8 +347,8 @@ moins de 24 avec moins de 3 classes de caractères), `cdsm_init` journalise un
 `LOG_WARN` — l'étirement ralentit le brute-force, il ne rend pas un token faible
 sûr.
 
-Chiffrement des données (AES-256-GCM, protocoles v6/v7 — les labels HKDF
-restent `cdsm-frame-*-v6`, la construction n'a pas changé en v7) :
+Chiffrement des données (AES-256-GCM, protocoles v6 à v8 — les labels HKDF
+restent `cdsm-frame-*-v6`, la construction n'a pas changé) :
 
 - A chaque transfert, un nonce aleatoire de 16 octets est genere (RAND_bytes)
 - Les materiaux cle et IV sont derives du nonce par **HKDF-SHA256** (RFC 5869),
@@ -363,6 +364,7 @@ restent `cdsm-frame-*-v6`, la construction n'a pas changé en v7) :
   `IV = cle[0..11]`, faute corrigee en protocole v3)
 - Le nonce est transmis dans le header du bloc (`epoch(8) | orig_size(4) | cipher_size(4) | nonce(16) | cipher+tag`)
 - L'authenticite est assuree par le tag GCM (16 octets, inclus dans cipher_size) ; depuis le protocole v5, `epoch` et `orig_size` sont aussi authentifiés en AAD.
+- Depuis le protocole v8, le plaintext décompressé porte un payload interne (`include/cdsm_delta.h`) : `0` = snapshot plein (`[0][SHM]`), `1` = delta incrémental (`[1][base_epoch u64][base_crc32 u32][nb_patchs u32]` puis patchs `{offset u32, len u32, octets}`). L'émetteur n'envoie un delta que s'il est strictement plus petit qu'un plein, que tous les pairs ont reçu la frame précédente et hors mode merge (`cdsm_set_merge_fn`) ; après un échec, un plafond de `CDSM_DELTA_MAX_STREAK` (8) deltas consécutifs ou un delta trop gros, il repart en plein. Le récepteur ne l'applique que si le CRC32 de sa SHM locale égale `base_crc32` (sinon rejet tracé, état inchangé).
 
 Variables d'environnement du scan reseau (implementees):
 
@@ -634,13 +636,16 @@ Recommandations:
 
 Compatibilite:
 
-- `CDSM_PROTO_VERSION` vaut **7**. Deux nœuds de versions différentes se rejettent
+- `CDSM_PROTO_VERSION` vaut **8**. Deux nœuds de versions différentes se rejettent
   au handshake avec un log explicite : **la montée est à coordonner sur tout le
   cluster** (v1 → v2 : iid au handshake ; v2 → v3 : HKDF clé/IV ; v3 → v4 : secret
   étiré ; v4 → v5 : header crypto authentifié en AAD GCM ; v5 → v6 : arbre de
   clés, handshake ECDHE-PSK X25519, snapshots par session ; v6 → v7 : Argon2id
-  et sel de KDF v2). OpenSSL **≥ 3.2** est requis (X25519 et Argon2id dans le
-  provider par défaut).
+  et sel de KDF v2 ; v7 → v8 : payload interne de snapshot préfixé par un octet
+  de type — `0` = plein (SHM complète), `1` = delta {base_epoch, base_crc32,
+  patches offset/len} ; header externe et AAD inchangés, capacité de
+  décompression `orig_size + 1`). OpenSSL **≥ 3.2** est requis (X25519 et
+  Argon2id dans le provider par défaut).
 - Versions anterieures (sans listener handshake) ne seront plus decouvertes.
 - Le scan continue d'utiliser le port cluster original pour le trafic SHM; seul le filtrage passe par `(port+1)`.
 
@@ -1283,8 +1288,8 @@ Trois versionnements indépendants coexistent ; ne pas les confondre.
 
 | Versionnement | Où | Valeur actuelle | Rôle |
 |---------------|-----|-----------------|------|
-| Version bibliothèque | `include/cdsm_version.h` (`CDSM_VERSION_*`) + `configure.ac` (`AC_INIT`) | **1.0.1** | Version « produit » de libcdsm, exposée par `cdsm_version()` et loggée au démarrage. |
-| Version protocole réseau | `include/cdsm_proto.h` (`CDSM_PROTO_VERSION`) | **7** | Transportée dans le header de frame **et en tête du handshake**, vérifiée à la réception (rejet si incompatible). Historique : v2 = iid au handshake, v3 = HKDF clé/IV, v4 = secret étiré, v5 = header crypto authentifié en AAD GCM, v6 = arbre de clés + handshake X25519 + snapshots par session, v7 = Argon2id + sel v2. |
+| Version bibliothèque | `include/cdsm_version.h` (`CDSM_VERSION_*`) + `configure.ac` (`AC_INIT`) | **1.0.2** | Version « produit » de libcdsm, exposée par `cdsm_version()` et loggée au démarrage. |
+| Version protocole réseau | `include/cdsm_proto.h` (`CDSM_PROTO_VERSION`) | **8** | Transportée dans le header de frame **et en tête du handshake**, vérifiée à la réception (rejet si incompatible). Historique : v2 = iid au handshake, v3 = HKDF clé/IV, v4 = secret étiré, v5 = header crypto authentifié en AAD GCM, v6 = arbre de clés + handshake X25519 + snapshots par session, v7 = Argon2id + sel v2, v8 = payload interne plein/delta (`include/cdsm_delta.h`). |
 | Version ABI (libtool) | `src/Makefile.am` (`-version-info current:revision:age`) | **1:0:0** → `libcdsm.so.1` | Compatibilité binaire du `.so`. |
 
 Politique de bump suggérée :
@@ -1326,7 +1331,7 @@ ajoute la couche variables.
   `shared_status`, `shared_list`, `shared_reset --yes` (reset LWW, format
   filaire v3) ; GC automatique TTL des tombes ; `SUBSCRIBE`/`NOTIFY` ; `declare -Cx` combine cluster et export.
 - **Packaging** : deux RPM x86_64 au nom générique (sans `.fcXX`) —
-  `libcdsm-1.0.1-1.x86_64.rpm` et `cbash-1.0.1-1.x86_64.rpm` — produits en CI
+  `libcdsm-1.0.2-1.x86_64.rpm` et `cbash-1.0.1-1.x86_64.rpm` — produits en CI
   et conservés en artifacts (`expire_in: never`, Generic Packages sur tag).
   Le contenu binaire reste lié à l'ABI de l'image de build (glibc/OpenSSL).
 
@@ -1354,7 +1359,9 @@ Technique:
   snapshots chiffrés par session — **fait** (v6)
 - Limite de débit du handshake — **fait**
 - KDF à mémoire dure (Argon2id) et/ou TLS mutuel (identité par nœud).
-- Diffs incrementaux (delta sync) + fragmentation
+- Diffs incrementaux (delta sync) — **fait** (v8 : payload interne plein/delta,
+  base_epoch + base_crc32, repli plein si plus petit ou après échec/8 deltas) ;
+  fragmentation restante à faire
 - Tri IP numerique — **fait**
 - Compression adaptative / seuil
 - Anti-rejeu (fenetre epochs) (PARTIEL: la monotonie de l'epoch couvre les cas simples; pas encore de fenetre d'epochs dediee)
@@ -1378,8 +1385,9 @@ Resume rapide — details dans "Modele de securite".
 
 - Secret de cluster : `Argon2id(token, sel=CIDR+port, 64 MiB, 3, 1)`, calculé
   une fois au `cdsm_init`. Le token brut n'est le matériau de vérification d'aucun
-  canal. Protocole **v7** : arbre de clés (K_hs/K_token/K_name), handshake
-  ECDHE-PSK X25519, snapshots chiffrés par session.
+  canal. Protocole **v8** : arbre de clés (K_hs/K_token/K_name), handshake
+  ECDHE-PSK X25519, snapshots chiffrés par session, payload interne plein ou
+  delta (`cdsm_delta.h`) authentifié par le même GCM.
 - Chiffrement: AES-256-GCM, clé et IV dérivés par HKDF-SHA256 à deux labels
   depuis la clé de session (nonce aleatoire par transfert, inline) + AAD
   `epoch|orig_size` (v5) + compression zlib unique

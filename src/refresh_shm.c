@@ -13,6 +13,7 @@
 #include <arpa/inet.h>
 #include "cdsm_common.h" /* macros IPS_* disponibles */
 #include "cdsm_proto.h"
+#include "cdsm_delta.h"
 #include "cdsm_sessions.h"
 #include <openssl/crypto.h>
 
@@ -246,14 +247,17 @@ void* update_shm(void* arg) {
                         size_t plain_len = 0;
                         for (int k = 0; k < nkeys && !plain; k++) {
                             unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE];
-                            plain_len = (size_t)orig_size32;
+                            /* Proto v8 : capacite = orig_size + 1 (kind + SHM au
+                               pire cas d'un payload plein). L'AAD reste
+                               epoch|orig_size (taille SHM, controle D-14). */
+                            plain_len = (size_t)orig_size32 + 1u;
                             if (cdsm_derive_frame_key(sess_keys[k], nonce, CDSM_NONCE_WIRE_SIZE, key) == 0 &&
                                 cdsm_derive_frame_iv(sess_keys[k], nonce, CDSM_NONCE_WIRE_SIZE, iv) == 0) {
                                 plain = cdsm_decrypt_uncompress(cipher_ptr, cipher_size32, &plain_len,
-                                                                key, iv, (size_t)orig_size32, aad, sizeof(aad));
+                                                                key, iv, (size_t)orig_size32 + 1u, aad, sizeof(aad));
                             }
                             OPENSSL_cleanse(key, sizeof(key));
-                            if (plain && plain_len != (size_t)orig_size32) { free(plain); plain = NULL; }
+                            if (plain && plain_len > (size_t)orig_size32 + 1u) { free(plain); plain = NULL; }
                         }
                         OPENSSL_cleanse(sess_keys, sizeof(sess_keys));
 
@@ -262,97 +266,139 @@ void* update_shm(void* arg) {
                             snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot rejete: dechiffrement impossible avec les sessions de %s (epoch=%llu)\n", peer_ip, (unsigned long long)incoming_epoch);
                             Log(LOG_WARN,buff);
                         } else {
-                            int accept = 0;
-                            unsigned long long local_epoch = 0;
-                            cdsm_merge_fn_t merge_fn;
-                            void *merge_ctx;
-                            pthread_mutex_lock(&shm_info->lock);
-                            local_epoch = shm_info->shm_epoch;
-                            merge_fn = shm_info->merge_fn;
-                            merge_ctx = shm_info->merge_ctx;
-                            if (merge_fn) {
-                                /* F-1 : fusion par clé. L'epoch globale n'est
-                                   plus un critère de rejet : deux snapshots
-                                   d'epoch différentes peuvent porter des clés
-                                   absentes de l'autre côté. On fusionne
-                                   toujours, puis on adopte max(epoch). */
-                                accept = 1;
-                            } else if (incoming_epoch > shm_info->shm_epoch) {
-                                shm_info->shm_epoch = incoming_epoch; accept = 1;
-                            } else if (incoming_epoch == shm_info->shm_epoch && !shm_info->shm_initialized) {
-                                // Cas initial: accepter même epoch si nous n'avons encore aucun contenu significatif
-                                accept = 1;
-                            } else if (incoming_epoch < shm_info->shm_epoch && !shm_info->shm_initialized) {
-                                // Epoch entrante plus faible mais nous ne sommes pas encore initialisés :
-                                // on accepte pour permettre la synchronisation initiale (évite le blocage
-                                // quand un pair a un epoch plus petit suite à un redémarrage avec epoch aléatoire).
-                                shm_info->shm_epoch = incoming_epoch; accept = 1;
+                            /* Proto v8 : payload interne plein (kind=0) ou delta (kind=1). */
+                            int payload_kind = cdsm_payload_kind(plain, plain_len);
+                            uint64_t delta_base_epoch = 0;
+                            uint32_t delta_base_crc = 0;
+                            int payload_ok = 0;
+                            if (payload_kind == (int)CDSM_PAYLOAD_FULL) {
+                                payload_ok = cdsm_payload_full_ok(plain, plain_len, shm_info->shm_size);
+                            } else if (payload_kind == (int)CDSM_PAYLOAD_DELTA) {
+                                payload_ok = (cdsm_payload_delta_parse(plain, plain_len, shm_info->shm_size,
+                                                                       &delta_base_epoch, &delta_base_crc) == 0);
                             }
-                            pthread_mutex_unlock(&shm_info->lock);
-                            if (accept) {
-                                if (cdsm_shm_lock(shm_info) != 0) {
-                                    /* Le verrou est la seule chose qui empeche
-                                       d'écrire pendant que l'application écrit :
-                                       sans lui ce snapshot deviendrait une image
-                                       dechiree partagee avec tout le cluster. On
-                                       n'applique donc PAS.
-                                       Residu assume : l'epoch a deja ete adoptee
-                                       au bloc « accept » (mode memcpy), ce noeud
-                                       annonce donc une epoch dont il n'a pas le
-                                       contenu. On ne la remet pas en arriere — un
-                                       rollback rouvrirait la porte aux snapshots
-                                       plus anciens. Le prochain snapshot (epoch
-                                       superieure) repartira de l'emetteur. */
-                                    snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot recu mais NON applique: verrou SHM indisponible (epoch=%llu)\n", (unsigned long long)incoming_epoch);
-                                    Log(LOG_ERR,buff);
-                                } else {
-                                    int applied = 1;
-                                    if (merge_fn) {
-                                        int mrc = merge_fn(merge_ctx, plain, plain_len);
-                                        if (mrc < 0) {
-                                            applied = 0;
-                                            __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
-                                            snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot REJETE par le merge: code %d (epoch=%llu)\n", mrc, (unsigned long long)incoming_epoch);
-                                            Log(LOG_ERR,buff);
-                                        }
-                                    } else {
-                                        size_t copy_len = plain_len < shm_info->shm_size ? plain_len : shm_info->shm_size;
-                                        memcpy(shm_info->shm_ptr, plain, copy_len);
-                                        if (copy_len < shm_info->shm_size) memset((unsigned char*)shm_info->shm_ptr + copy_len, 0, shm_info->shm_size - copy_len);
-                                    }
-                                    if (applied) {
-                                        /* R-10 : mémoriser le CRC de l'état appliqué
-                                           en mode memcpy pour que update_dsm ne le
-                                           re-diffuse pas comme une mutation locale.
-                                           En mode merge, on ne marque PAS ce CRC comme
-                                           distant : après fusion, le CRC local est un
-                                           nouvel état (union) que update_dsm doit
-                                           pouvoir rediffuser, et un merge sans effet ne
-                                           doit pas masquer une mutation locale en
-                                           attente. */
-                                        unsigned long applied_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
-                                        cdsm_shm_unlock(shm_info);
-                                        pthread_mutex_lock(&shm_info->lock);
-                                        if (merge_fn) {
-                                            if (incoming_epoch > shm_info->shm_epoch)
-                                                shm_info->shm_epoch = incoming_epoch;
-                                            shm_info->remote_crc_valid = 0;
-                                        } else {
-                                            shm_info->remote_crc = applied_crc;
-                                            shm_info->remote_crc_valid = 1;
-                                        }
-                                        if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
-                                        pthread_mutex_unlock(&shm_info->lock);
-                                        __sync_fetch_and_add(&shm_info->stat_snapshots_recv, 1);
-                                    } else {
-                                        cdsm_shm_unlock(shm_info);
-                                    }
-                                }
+                            if (!payload_ok) {
+                                __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
+                                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot rejete: payload interne invalide (kind=%d, taille=%zu, shm_size=%zu)\n", payload_kind, plain_len, shm_info->shm_size);
+                                Log(LOG_WARN,buff);
                             } else {
-                                /* R-5 : un snapshot obsolète est normal (doublon, écho),
-                                   mais il doit être traçable au niveau INFO. */
-                                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot ignore: epoch %llu <= locale %llu (deja initialise)\n", (unsigned long long)incoming_epoch, local_epoch);
-                                Log(LOG_INFO,buff);
+                                int accept = 0;
+                                unsigned long long local_epoch = 0;
+                                cdsm_merge_fn_t merge_fn;
+                                void *merge_ctx;
+                                pthread_mutex_lock(&shm_info->lock);
+                                local_epoch = shm_info->shm_epoch;
+                                merge_fn = shm_info->merge_fn;
+                                merge_ctx = shm_info->merge_ctx;
+                                if (payload_kind == (int)CDSM_PAYLOAD_DELTA && merge_fn) {
+                                    /* Le merge par cle (F-1) raisonne sur la table
+                                       complete : un delta n'est jamais applique ici. */
+                                    accept = 0;
+                                } else if (merge_fn) {
+                                    /* F-1 : fusion par clé. L'epoch globale n'est
+                                       plus un critère de rejet : deux snapshots
+                                       d'epoch différentes peuvent porter des clés
+                                       absentes de l'autre côté. On fusionne
+                                       toujours, puis on adopte max(epoch). */
+                                    accept = 1;
+                                } else if (payload_kind == (int)CDSM_PAYLOAD_DELTA) {
+                                    /* Un delta exige un etat local initialise et une
+                                       epoch strictement plus recente ; la base
+                                       (CRC) est verifiee sous le verrou SHM. */
+                                    accept = (incoming_epoch > shm_info->shm_epoch && shm_info->shm_initialized);
+                                } else if (incoming_epoch > shm_info->shm_epoch) {
+                                    shm_info->shm_epoch = incoming_epoch; accept = 1;
+                                } else if (incoming_epoch == shm_info->shm_epoch && !shm_info->shm_initialized) {
+                                    // Cas initial: accepter même epoch si nous n'avons encore aucun contenu significatif
+                                    accept = 1;
+                                } else if (incoming_epoch < shm_info->shm_epoch && !shm_info->shm_initialized) {
+                                    // Epoch entrante plus faible mais nous ne sommes pas encore initialisés :
+                                    // on accepte pour permettre la synchronisation initiale (évite le blocage
+                                    // quand un pair a un epoch plus petit suite à un redémarrage avec epoch aléatoire).
+                                    shm_info->shm_epoch = incoming_epoch; accept = 1;
+                                }
+                                pthread_mutex_unlock(&shm_info->lock);
+                                if (accept) {
+                                    if (cdsm_shm_lock(shm_info) != 0) {
+                                        /* Le verrou est la seule chose qui empeche
+                                           d'écrire pendant que l'application écrit :
+                                           sans lui ce snapshot deviendrait une image
+                                           dechiree partagee avec tout le cluster. On
+                                           n'applique donc PAS.
+                                           Residu assume : l'epoch a deja ete adoptee
+                                           au bloc « accept » (mode memcpy), ce noeud
+                                           annonce donc une epoch dont il n'a pas le
+                                           contenu. On ne la remet pas en arriere — un
+                                           rollback rouvrirait la porte aux snapshots
+                                           plus anciens. Le prochain snapshot (epoch
+                                           superieure) repartira de l'emetteur. */
+                                        snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot recu mais NON applique: verrou SHM indisponible (epoch=%llu)\n", (unsigned long long)incoming_epoch);
+                                        Log(LOG_ERR,buff);
+                                    } else {
+                                        int applied = 1;
+                                        if (payload_kind == (int)CDSM_PAYLOAD_DELTA) {
+                                            unsigned long cur_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
+                                            if (!shm_info->shm_initialized || cur_crc != (unsigned long)delta_base_crc) {
+                                                applied = 0;
+                                                __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
+                                                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Delta REJETE: base locale differente (base_crc=0x%08x, locale=0x%08lx, base_epoch=%llu, epoch=%llu)\n", delta_base_crc, cur_crc, (unsigned long long)delta_base_epoch, (unsigned long long)incoming_epoch);
+                                                Log(LOG_WARN,buff);
+                                            } else if (cdsm_payload_delta_apply((unsigned char *)shm_info->shm_ptr, shm_info->shm_size, plain, plain_len) != 0) {
+                                                applied = 0;
+                                                __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
+                                                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Delta REJETE: application impossible (epoch=%llu)\n", (unsigned long long)incoming_epoch);
+                                                Log(LOG_ERR,buff);
+                                            }
+                                        } else if (merge_fn) {
+                                            int mrc = merge_fn(merge_ctx, plain + 1, plain_len - 1);
+                                            if (mrc < 0) {
+                                                applied = 0;
+                                                __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
+                                                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot REJETE par le merge: code %d (epoch=%llu)\n", mrc, (unsigned long long)incoming_epoch);
+                                                Log(LOG_ERR,buff);
+                                            }
+                                        } else {
+                                            memcpy(shm_info->shm_ptr, plain + 1, shm_info->shm_size);
+                                        }
+                                        if (applied) {
+                                            /* R-10 : mémoriser le CRC de l'état appliqué
+                                               en mode memcpy/delta pour que update_dsm ne
+                                               le re-diffuse pas comme une mutation locale.
+                                               En mode merge, on ne marque PAS ce CRC comme
+                                               distant : après fusion, le CRC local est un
+                                               nouvel état (union) que update_dsm doit
+                                               pouvoir rediffuser, et un merge sans effet ne
+                                               doit pas masquer une mutation locale en
+                                               attente. */
+                                            unsigned long applied_crc = calculate_crc32(shm_info->shm_ptr, shm_info->shm_size);
+                                            cdsm_shm_unlock(shm_info);
+                                            pthread_mutex_lock(&shm_info->lock);
+                                            if (payload_kind == (int)CDSM_PAYLOAD_DELTA) {
+                                                shm_info->shm_epoch = incoming_epoch;
+                                                shm_info->remote_crc = applied_crc;
+                                                shm_info->remote_crc_valid = 1;
+                                                __sync_fetch_and_add(&shm_info->stat_delta_recv, 1);
+                                            } else if (merge_fn) {
+                                                if (incoming_epoch > shm_info->shm_epoch)
+                                                    shm_info->shm_epoch = incoming_epoch;
+                                                shm_info->remote_crc_valid = 0;
+                                            } else {
+                                                shm_info->remote_crc = applied_crc;
+                                                shm_info->remote_crc_valid = 1;
+                                            }
+                                            if (!shm_info->shm_initialized) shm_info->shm_initialized = 1;
+                                            pthread_mutex_unlock(&shm_info->lock);
+                                            __sync_fetch_and_add(&shm_info->stat_snapshots_recv, 1);
+                                        } else {
+                                            cdsm_shm_unlock(shm_info);
+                                        }
+                                    }
+                                } else {
+                                    /* R-5 : un snapshot obsolète est normal (doublon, écho),
+                                       mais il doit être traçable au niveau INFO. */
+                                    snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot ignore: epoch %llu <= locale %llu (deja initialise)\n", (unsigned long long)incoming_epoch, local_epoch);
+                                    Log(LOG_INFO,buff);
+                                }
                             }
                             free(plain);
                         }

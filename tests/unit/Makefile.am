@@ -7,7 +7,7 @@ check_PROGRAMS = test_protocol torn_bench test_peers_race test_init_args \
 	test_token_listener test_init_fail_threads test_scan_local \
 	test_peers_scan test_cleanup_global test_token_liveness \
 	test_handshake_ratelimit test_handshake_slow test_keys test_sessions \
-	test_compress test_connect
+	test_compress test_connect test_delta test_delta_send test_refresh_shm
 
 # Sans TESTS, 'make check' se contente de compiler les check_PROGRAMS sans les
 # lancer. test_protocol retourne 0 si tout passe, 1 sinon : c'est le critere
@@ -25,11 +25,17 @@ check_PROGRAMS = test_protocol torn_bench test_peers_race test_init_args \
 # deadline absolue et le service concurrent d'un client lent (HS-1) ;
 # test_compress couvre compress/encrypt/decrypt_uncompress (arguments, tag
 # altere, AAD, bornes) ; test_connect couvre establish_connection (succes
-# loopback, IP invalide, port ferme, bind source du harnais, timeout).
+# loopback, IP invalide, port ferme, bind source du harnais, timeout) ;
+# test_delta couvre le payload interne proto v8 (plein/delta, rejets) ;
+# test_delta_send couvre l'emission (broadcast_shm_to_cluster) : plein, delta,
+# repli apres echec/plafond/mode merge ; test_refresh_shm couvre le thread de
+# reception update_shm (plein, delta, rejets structurels/D-14, sessions,
+# merge, arret).
 TESTS = test_protocol test_peers_race test_init_args test_token_listener \
 	test_init_fail_threads test_scan_local test_peers_scan \
 	test_cleanup_global test_token_liveness test_handshake_ratelimit \
-	test_handshake_slow test_keys test_sessions test_compress test_connect
+	test_handshake_slow test_keys test_sessions test_compress test_connect \
+	test_delta test_delta_send test_refresh_shm
 
 test_protocol_SOURCES = test_protocol.c
 test_protocol_CPPFLAGS = -I$(top_srcdir)/include
@@ -98,6 +104,18 @@ test_compress_LDADD = $(top_builddir)/src/libcdsm.la -lz
 test_connect_SOURCES = test_connect.c
 test_connect_CPPFLAGS = -I$(top_srcdir)/include
 test_connect_LDADD = $(top_builddir)/src/libcdsm.la -lz
+
+test_delta_SOURCES = test_delta.c
+test_delta_CPPFLAGS = -I$(top_srcdir)/include
+test_delta_LDADD = $(top_builddir)/src/libcdsm.la -lz
+
+test_delta_send_SOURCES = test_delta_send.c
+test_delta_send_CPPFLAGS = -I$(top_srcdir)/include
+test_delta_send_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
+
+test_refresh_shm_SOURCES = test_refresh_shm.c
+test_refresh_shm_CPPFLAGS = -I$(top_srcdir)/include
+test_refresh_shm_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
 
 torn_bench_SOURCES = torn_bench.c
 torn_bench_LDADD = -lz -lpthread

@@ -14,6 +14,7 @@
 #include <zlib.h> // Pour le calcul du CRC32
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
+#include "cdsm_delta.h"
 #include "cdsm_sessions.h"
 #include <openssl/crypto.h>
 
@@ -25,7 +26,7 @@ extern char *find_local_ip_in_network_cidr(const char *);
 /* Verrou de la SHM : robuste au crash (D-5), remplace sem_wait/sem_post. */
 extern int cdsm_shm_lock(cdsm_shm_info_t *);
 extern int cdsm_shm_unlock(cdsm_shm_info_t *);
-static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t size, unsigned long long epoch);
+void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t size, unsigned long long epoch);
 /* La gestion des échecs par IP est désormais portée par cdsm_peer_t (voir
    peers.c) : un seul tableau structuré au lieu de trois tableaux parallèles
    qui se désynchronisaient (open_ips / ip_infos / cdsm_token_fail_counts). */
@@ -39,21 +40,51 @@ void* update_dsm(void* );
 static __thread char buff[4096]; /* buffer de Logging thread-local */
 
 // Nouvelle fonction : diffusion à tous les noeuds connus sauf soi
+/* Proto v8 : etat de l'emetteur pour les diffs incrementaux.
+   g_bcast_lock serialise les diffusions (update_dsm et flush_pending_init
+   peuvent appeler broadcast en parallele) et protege la reference
+   g_delta_base (copie du dernier etat envoye avec succes a tous les pairs). */
+static pthread_mutex_t g_bcast_lock = PTHREAD_MUTEX_INITIALIZER;
+static unsigned char *g_delta_base = NULL;
+static size_t g_delta_base_size = 0;
+static uint64_t g_delta_base_epoch = 0;
+static uint32_t g_delta_base_crc = 0;
+static unsigned g_delta_streak = 0;
+
+static void delta_base_clear(void) {
+    free(g_delta_base);
+    g_delta_base = NULL;
+    g_delta_base_size = 0;
+    g_delta_base_epoch = 0;
+    g_delta_base_crc = 0;
+    g_delta_streak = 0;
+}
+
+static void delta_base_commit(const void *data, size_t size, uint64_t epoch,
+                              uint32_t crc, int used_delta) {
+    if (!g_delta_base || g_delta_base_size != size) {
+        unsigned char *nb = malloc(size ? size : 1);
+        if (!nb) { delta_base_clear(); return; }
+        free(g_delta_base);
+        g_delta_base = nb;
+        g_delta_base_size = size;
+    }
+    if (size) memcpy(g_delta_base, data, size);
+    g_delta_base_epoch = epoch;
+    g_delta_base_crc = crc;
+    if (used_delta) g_delta_streak++; else g_delta_streak = 0;
+}
+
 /* `epoch` est capturée par l'appelant SOUS le verrou qui l'a incrémentée
    (R-4). La relire ici serait une course avec update_shm, qui peut adopter
    une epoch plus haute entre-temps : la frame partirait alors avec l'epoch
-   d'un autre état que ses données. */
-static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t size, unsigned long long epoch) {
-    /*
-     * 1️⃣ Purge des IP injoignables
-     * -----------------------------
-     * La fonction `broadcast_shm_to_cluster` est appelée régulièrement.
-     * Si la connexion à un nœud échoue, nous incrémentons un compteur de
-     * `fail_count`. Lorsque celui‑ci dépasse un seuil (par défaut 3), l’IP
-     * est retiré de la table des pairs afin qu’il ne soit plus ré‑contacté.
-     * La copie de la table est faite sous verrou, puis les I/O réseau ont
-     * lieu hors verrou pour ne pas bloquer les autres threads.
-     */
+   d'un autre état que ses données.
+   Proto v8 : envoie un delta par rapport au dernier etat livre avec succes
+   a tous les pairs (si strictement plus petit qu'un plein et hors mode
+   merge), sinon un snapshot plein. Toute defaillance (pair sans session,
+   connexion/envoi echoue, mode merge, plafond de deltas consecutifs atteint)
+   invalide la reference : la diffusion suivante repart en plein. */
+void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t size, unsigned long long epoch) {
     /* Copie de la table des pairs sous verrou, I/O hors verrou.
        cdsm_peers_snapshot copie par valeur : aucun pointeur partage, donc
        aucun dangling si la table est remplacee pendant la diffusion. */
@@ -65,14 +96,57 @@ static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t s
         Log(LOG_INFO,buff);
         return;
     }
+
+    pthread_mutex_lock(&g_bcast_lock);
+
+    int merge_mode = 0;
+    if (inst) {
+        pthread_mutex_lock(&inst->lock);
+        merge_mode = (inst->merge_fn != NULL);
+        pthread_mutex_unlock(&inst->lock);
+    }
+    unsigned long crc = calculate_crc32(data, size);
+
+    const unsigned char *base = NULL;
+    uint64_t base_epoch = 0;
+    uint32_t base_crc = 0;
+    if (!merge_mode && g_delta_base && g_delta_base_size == size &&
+        g_delta_streak < CDSM_DELTA_MAX_STREAK) {
+        base = g_delta_base;
+        base_epoch = g_delta_base_epoch;
+        base_crc = g_delta_base_crc;
+    }
+    size_t inner_len = 0;
+    int used_delta = 0;
+    unsigned char *inner = cdsm_payload_encode((const unsigned char *)data, size,
+                                               base, base ? size : 0,
+                                               base_epoch, base_crc,
+                                               &inner_len, &used_delta);
+    if (!inner) {
+        delta_base_clear();
+        pthread_mutex_unlock(&g_bcast_lock);
+        free(local_peers);
+        snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] Payload interne impossible (%zu octets) -> diffusion ignoree.", size);
+        Log(LOG_ERR,buff);
+        return;
+    }
+
     char *local = find_local_ip_in_network_cidr(cidr);
-    /* Proto v6 : compression UNE fois, chiffrement PAR destinataire. */
+    /* Compression UNE fois du payload interne, chiffrement PAR destinataire. */
     size_t comp_len = 0;
-    unsigned char *comp = cdsm_compress(data, size, &comp_len);
-    if (!comp) { if (local) free(local); goto cleanup_ips; }
+    unsigned char *comp = cdsm_compress(inner, inner_len, &comp_len);
+    free(inner);
+    if (!comp) {
+        if (!merge_mode) delta_base_clear();
+        if (local) free(local);
+        pthread_mutex_unlock(&g_bcast_lock);
+        free(local_peers);
+        return;
+    }
     unsigned char aad[CDSM_AAD_SIZE];
     cdsm_build_aad(aad, (uint64_t)epoch, (uint32_t)size);
     unsigned long sent_ok = 0;
+    int all_ok = 1;
     for (int i = 0; i < local_count; ++i) {
         const char *ip = local_peers[i].ip;
         if (local && strcmp(local, ip) == 0) continue; // ne pas s'auto-envoyer
@@ -83,6 +157,7 @@ static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t s
            l'atteindra. Aucun repli sur une clé dérivée du secret statique. */
         unsigned char session[32], key[32], iv[CDSM_AES_GCM_IV_SIZE], nonce[CDSM_NONCE_WIRE_SIZE];
         if (cdsm_sessions_current(ip, session) != 0) {
+            all_ok = 0;
             if (inst) __sync_fetch_and_add(&inst->stat_frames_no_session, 1);
             continue;
         }
@@ -95,12 +170,12 @@ static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t s
         }
         OPENSSL_cleanse(session, sizeof(session));
         OPENSSL_cleanse(key, sizeof(key));
-        if (!cipher) continue;
+        if (!cipher) { all_ok = 0; continue; }
 
         size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
         size_t total = header + cipher_len;
         unsigned char *obuf = malloc(total);
-        if (!obuf) { free(cipher); continue; }
+        if (!obuf) { free(cipher); all_ok = 0; continue; }
         unsigned char *w = obuf;
         cdsm_put_le64(w, (uint64_t)epoch); w += sizeof(unsigned long long);
         cdsm_put_le32(w, (uint32_t)size); w += sizeof(uint32_t);
@@ -112,6 +187,7 @@ static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t s
         connection_info_t conn_info;
         if (establish_connection(&conn_info, ip, port) != 0) {
             /* Échec de connexion → incrément fail_count ; purge si seuil atteint */
+            all_ok = 0;
             if (cdsm_peers_record_failure(ip)) {
                 snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] IP purgée après échecs répétés: %s", ip);
                 Log(LOG_WARN, buff);
@@ -122,6 +198,7 @@ static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t s
             continue;
         }
         if (cdsm_send_block(conn_info.sockfd, obuf, total) != 0) {
+            all_ok = 0;
             snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] envoi SHM erreur [%s]", strerror(errno));
             Log(LOG_ERR,buff);
             close(conn_info.sockfd);
@@ -134,12 +211,21 @@ static void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t s
         sent_ok++;
         close(conn_info.sockfd);
     }
-    free(comp);
-    if (local) free(local);
     if (sent_ok && inst) {
         __sync_fetch_and_add(&inst->stat_snapshots_sent, sent_ok);
+        if (used_delta)
+            __sync_fetch_and_add(&inst->stat_delta_sent, sent_ok);
     }
-cleanup_ips:
+    if (!merge_mode && sent_ok > 0 && all_ok) {
+        delta_base_commit(data, size, epoch, (uint32_t)crc, used_delta);
+    } else {
+        /* Un pair a rate la frame (ou mode merge) : prochaine diffusion en
+           plein pour resynchroniser tout le monde. */
+        delta_base_clear();
+    }
+    free(comp);
+    if (local) free(local);
+    pthread_mutex_unlock(&g_bcast_lock);
     free(local_peers);
 }
 
