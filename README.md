@@ -1331,9 +1331,13 @@ ajoute la couche variables.
 Voir [`../cbash/docs/INSTALL.md`](../cbash/docs/INSTALL.md) et
 `../cbash/docs/M4_PLAN.md` pour l'installation et la sémantique cbash.
 `DESIGN_F1.md` conserve la conception initiale et ses options historiques ;
-les choix retenus sont ceux ci-dessus. Limites v1 assumées : pas de push
-`SUBSCRIBE`/`NOTIFY` (sync avant la commande/prompt suivante), pas de GC des
-tombes.
+les choix retenus sont ceux ci-dessus. Limites v1 : `SUBSCRIBE`/`NOTIFY`
+persistant (chaque shell ne refait un `LIST` que sur notification de révision,
+repli pull complet à la reconnexion) et GC automatique TTL des tombes
+(`CBASH_TOMBSTONE_TTL_S`, défaut 7 jours) sont **livrés dans cbash 1.0.1** ;
+la synchronisation reste appliquée aux frontières de commande (prompt /
+commande de haut niveau). Limite restante : un nœud hors ligne plus longtemps
+que le TTL des tombes perd les modifications non relayées.
 
 ## Roadmap
 

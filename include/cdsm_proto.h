@@ -26,9 +26,11 @@
  * 4 : le token n'est plus jamais utilisé comme matériau de vérification :
  *     tout (preuve handshake, clé/IV, HMAC jeton, noms de logs) derive d'un
  *     secret etire (PBKDF2-HMAC-SHA256 en v4-v6, Argon2id depuis v7 ; token,
- *     sel=CIDR normalise+port) calcule une fois au cdsm_init (D-13). Le handshake repondait a n'importe quel
- *     nonce par SHA256(nonce||token) : oracle de brute-force hors-ligne pour
- *     un mot de passe humain. Cluster mixe v3/v4 : rejet handshake.
+ *     sel=CIDR normalise+port) calcule une fois au cdsm_init (D-13). En v3, le
+ *     handshake repondait a n'importe quel nonce par SHA256(nonce||token) :
+ *     oracle de brute-force hors-ligne pour un mot de passe humain. Depuis
+ *     v4 la reponse est SHA256(nonce||secret etire) (cf.
+ *     cdsm_hash_nonce_secret). Cluster mixe v3/v4 : rejet handshake.
  * 5 : le header crypto (epoch, orig_size) est authentifié par GCM en AAD
  *     (R-25). Sans AAD, un attaquant pouvait modifier l'epoch ou la taille
  *     annoncée pour provoquer des rejets, sans forger le contenu. Cluster
