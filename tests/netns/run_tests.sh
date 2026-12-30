@@ -535,11 +535,11 @@ sc_token_holder_death() {
         ko "S10 depend de S1 (A et B doivent tourner)"; return
     fi
 
-    local base a_tok b_tok attempt i
+    local base a_tok b_tok i
 
     # Amener A détenteur et B en attente. Le jeton tourne vite (~100 ms) ;
     # on interroge les stats de l'agent jusqu'à voir A=1 / B=0.
-    for attempt in 1 2 3; do
+    for _ in 1 2 3; do
         a_tok=""; b_tok=""
         for i in $(seq 1 30); do
             node_send A "t"; node_send B "t"; sleep 0.2

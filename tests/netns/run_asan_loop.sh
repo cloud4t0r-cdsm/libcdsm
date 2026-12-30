@@ -23,7 +23,13 @@ mkdir -p "$OUT" || exit 1
 
 if [ ! -x "$LAB" ]; then
     echo "compilation du lab ASan+UBSan ($LAB)..."
-    LIBSRC=$(ls "$ROOT"/src/*.c | grep -vE 'sample|cdsm_view|cdsm_node')
+    LIBSRC=""
+    for f in "$ROOT"/src/*.c; do
+        case "$f" in
+            *sample*|*cdsm_view*|*cdsm_node*) continue ;;
+        esac
+        LIBSRC="$LIBSRC $f"
+    done
     gcc -g -O1 -fno-omit-frame-pointer -fsanitize=address,undefined \
         -DHAVE_CONFIG_H -I"$BUILD" -I"$ROOT/include" -I"$ROOT/src" \
         -o "$LAB" "$ROOT/tests/netns/cdsm_lab.c" $LIBSRC \
