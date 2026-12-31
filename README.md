@@ -127,7 +127,8 @@ un staging temporaire + `pkg-config`, compilations **et exécutions** des deux
 formes d'inclusion `<libcdsm.h>` / `<cdsm/libcdsm.h>`).
 Couverture : `ci/coverage.sh` (build `--coverage`, `make check`, harnais
 loopback puis résumé `gcov` par fichier ; total mesuré **80,6 %**, job
-`coverage-job` sur pipeline planifié aux côtés de `fuzz-job`).
+`coverage-job` sur schedule de qualité avec `CI_QUALITY=1`, aux côtés de
+`fuzz-job` ; le schedule fréquent issues/PR ne les exécute pas).
 
 Sur deux machines réelles, même token / même réseau / même port :
 

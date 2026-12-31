@@ -1662,7 +1662,11 @@ A servi à reproduire le heap-UAF S3.1 sur `d8c4fef` (R-14) et à vérifier
 Jobs `.gitlab-ci.yml` : `sanitizer-asan-job`, `sanitizer-tsan-job`
 (installe clang si absent), `install-check-job` et `lint-job` (shellcheck
 `-S warning` + syntaxe Python), stage `test`, main + MR ; `fuzz-job` et
-`coverage-job` (couverture gcov) tournent uniquement sur pipeline planifie.
+`coverage-job` (couverture gcov) tournent uniquement sur un schedule de
+qualité portant la variable `CI_QUALITY=1` (le schedule fréquent issues/PR
+toutes les 10 min ne les lance pas). `github-mirror-job` a `needs: []` : il
+démarre sans attendre les stages précédents et n'est plus bloqué par un test
+rouge.
 Les scripts sont dans le dépôt et rejouables à la main ; ils régénèrent
 `configure` s'il est absent (clone frais). Validation 2026-12-11 dans l'arbre
 **et** en clone frais simulé, les trois RC=0 ; pipeline GitLab observé (§2x,

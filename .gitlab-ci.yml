@@ -145,8 +145,9 @@ lint-job:
     - if: $CI_COMMIT_BRANCH == "main"
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
 
-# Fuzzing borne du parseur de trame : uniquement sur pipeline planifie
-# (nocturne), pour ne pas rallonger les pipelines main/MR.
+# Fuzzing borne du parseur de trame : reserve au pipeline planifie de
+# qualite (schedule dedie avec la variable CI_QUALITY=1), pour ne pas
+# rallonger main/MR ni le schedule frequent issues/PR (toutes les 10 min).
 fuzz-job:
   stage: test
   script:
@@ -164,11 +165,11 @@ fuzz-job:
   tags:
     - docker
   rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_QUALITY == "1"
 
 # Couverture de lignes (gcov) : make check + harnais loopback sur la
-# bibliotheque instrumentee. Uniquement sur pipeline planifie (comme
-# fuzz-job) pour suivre la tendance sans rallonger main/MR.
+# bibliotheque instrumentee. Meme schedule de qualite que fuzz-job
+# (CI_QUALITY=1), sinon le schedule frequent issues/PR saturerait les runners.
 coverage-job:
   stage: test
   script:
@@ -176,7 +177,7 @@ coverage-job:
   tags:
     - docker
   rules:
-    - if: $CI_PIPELINE_SOURCE == "schedule"
+    - if: $CI_PIPELINE_SOURCE == "schedule" && $CI_QUALITY == "1"
 
 # Paquet RPM x86_64 : artifact conserve (expire_in: never), et publication
 # dans le registre Generic Packages du projet sur tag.
@@ -220,8 +221,11 @@ rpm-job:
 
 
 # Miroir GitHub : main sur push main, tags v* sur pipeline de tag.
+# needs: [] : le miroir demarre sans attendre les stages precedents, donc un
+# test rouge (ou un incident transitoire) ne bloque plus la synchro GitHub.
 github-mirror-job:
   stage: publish
+  needs: []
   variables:
     GIT_DEPTH: "0"
   before_script: []
