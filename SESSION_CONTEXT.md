@@ -25,8 +25,8 @@ ce qui est vérifié, ce qui reste à faire.
 > LOOPBACK** (netns en CI sans privilège), R-1 à R-35, ASan/TSan,
 > INSTALL/PKG-CONFIG — FAITS, COMMITÉS, VALIDÉS.**
 > Baseline courante : build `-Werror` **0 warning** ; `make check`
-> **18 PASS / 0 FAIL** ; **ASan 18/0** ; **TSan 18/0 sans rapport** ; netns
-> **25 PASS / 0 FAIL** (netns et loopback) ; couverture **80,6 %**. Relecture handshake v7 : HS-1,
+> **20 PASS / 0 FAIL** ; **ASan 20/0** ; **TSan 20/0 sans rapport** ; netns
+> **25 PASS / 0 FAIL** (netns et loopback) ; couverture **81,3 %**. Relecture handshake v7 : HS-1,
 > HS-3, HS-4 et HS-5 corrigés ; HS-2 documenté comme résidu assumé (§2ad).
 > **F-1 M1 fait** : hook de merge `cdsm_set_merge_fn` dans `libcdsm` (§2ae),
 > agent cbash relié au transport, convergence LWW multi-nœuds testée.
@@ -1559,14 +1559,14 @@ des epochs.
 ### `make check` — tests unitaires (depuis le dossier de build)
 
 ```sh
-cd build && make check        # 18 PASS / 0 FAIL attendu
+cd build && make check        # 20 PASS / 0 FAIL attendu
 ```
 
-Le même jeu de 18 tests est rejoué sous ASan (`ci/asan.sh`, **18/0**) et sous
-TSan (`ci/tsan.sh`, **18/0 sans rapport**) — c'est l'oracle des courses
+Le même jeu de 20 tests est rejoué sous ASan (`ci/asan.sh`, **20/0**) et sous
+TSan (`ci/tsan.sh`, **20/0 sans rapport**) — c'est l'oracle des courses
 inter-threads ; voir §2x.
 
-Dix-huit programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
+Vingt programmes dans `TESTS` (exécutés par `make check`) ; `torn_bench` reste
 un benchmark non lancé par check :
 
 | Test | Ce qu'il couvre |
@@ -1587,6 +1587,8 @@ un benchmark non lancé par check :
 | `test_compress` | `cdsm_compress`/`cdsm_encrypt`/`cdsm_decrypt_uncompress` : aller-retour binaire et combiné, arguments NULL, tag/ciphertext/AAD altérés, capacité insuffisante, `original_len > CDSM_MAX_PLAIN_SIZE` |
 | `test_connect` | `establish_connection` : succès loopback, IP invalide, port fermé (ECONNREFUSED), `CDSM_LAB_LOCAL_IP` valide/invalide, `CDSM_CONNECT_TIMEOUT_MS` invalide |
 | `test_delta` | payload interne v8 : plein, delta simple/multiple, repli plein si delta plus gros, rejets structurels (kind, troncature, bornes, nb patchs, octets en trop) |
+| `test_delta_frag` | fragmentation v9 : plein 150 Ko en 3 fragments, delta court non fragmenté, delta ~100 Ko en 2 fragments, réassemblage + application |
+| `test_refresh_frag` | réception fragmentée dans `update_shm` : plein/delta fragmentés, doublon, nouvelle epoch qui abandonne l'ancien assemblage, fragment mal formé rejeté |
 | `test_delta_send` | `broadcast_shm_to_cluster` : plein initial, deltas enchaînés (base_epoch/base_crc, application), repli après échec de connexion, plafond `CDSM_DELTA_MAX_STREAK`, mode merge, delta trop gros |
 | `test_refresh_shm` | `update_shm` : plein/delta acceptés, delta mauvaise base, obsolète, payloads invalides, D-14, corps incohérent/trop court, sans session, échec de déchiffrement, merge accepté/rejeté/delta ignoré, verrou SHM indisponible, epochs ==/< non initialisé, trame invalide, arrêt |
 
@@ -1653,9 +1655,9 @@ A servi à reproduire le heap-UAF S3.1 sur `d8c4fef` (R-14) et à vérifier
 
 | Script | Oracle | Baseline |
 |---|---|---|
-| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **18 PASS / 0 FAIL** |
-| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **18/0, aucun rapport** |
-| `ci/coverage.sh` | couverture `gcov` : `make check` + harnais loopback | **18/0, 25/0, 80,6 % des lignes** |
+| `ci/asan.sh` | suite unitaire ASan+UBSan, `abort_on_error=1` | **20 PASS / 0 FAIL** |
+| `ci/tsan.sh` | suite unitaire TSan via **clang**, `halt_on_error=1` | **20/0, aucun rapport** |
+| `ci/coverage.sh` | couverture `gcov` : `make check` + harnais loopback | **20/0, 25/0, 81,3 % des lignes** |
 | `ci/install_check.sh` | `make install DESTDIR=` staging + `pkg-config`, deux formes d'inclusion | **RC=0**, versions consommées |
 | `ci/netns.sh` | netns si userns disponibles (outils par distro), sinon **loopback** sans privilège | **25/0** dans les deux modes ; plus de SKIP |
 
@@ -1819,12 +1821,12 @@ avec « source directory already configured ») :
 cd /home/brunets/BUILD/CDSM/libcdsm
 make clean-build 2>/dev/null      # repartir de zéro si build/ existe
 ./autoregenere.sh                 # autoreconf + configure + make dans build/
-cd build && make check            # 18 PASS / 0 FAIL attendu
+cd build && make check            # 20 PASS / 0 FAIL attendu
 cd tests/netns && ./run_tests.sh  # 25 PASS / 0 FAIL attendu (netns ou loopback)
 cd /home/brunets/BUILD/CDSM/libcdsm
-./ci/asan.sh                      # ASan+UBSan, 18/0 attendu
-./ci/tsan.sh                      # TSan (clang), 18/0 sans rapport
-./ci/coverage.sh                  # gcov unitaires + loopback, 80,6 % attendu
+./ci/asan.sh                      # ASan+UBSan, 20/0 attendu
+./ci/tsan.sh                      # TSan (clang), 20/0 sans rapport
+./ci/coverage.sh                  # gcov unitaires + loopback, 81,3 % attendu
 ./ci/install_check.sh             # make install + pkg-config, RC=0 attendu
 ```
 
@@ -2224,3 +2226,14 @@ qui reclasse les priorités du catalogue.
 > Validation : `make check` **18/0**, ASan **18/0**, TSan **18/0** sans rapport,
 > netns loopback **25/0**, couverture **80,6 %** (refresh_shm 84,1 %,
 > refresh_dsm 80,8 %, cdsm_delta 100 %).
+
+> **Fragmentation delta (proto v9, 2026-12-31/2027-01-01)** : au-delà de
+> `CDSM_FRAG_CHUNK_SIZE` (64 Kio), `cdsm_prepare_fragments()` découpe le payload
+> interne en fragments type 2 (`{index,total,total_len,offset,chunk}`),
+> compressés/chiffrés chacun dans leur trame (nonce distinct, même AAD) par
+> `cdsm_send_compressed_frame()` (partagé `refresh_dsm.c`/`jetons.c`).
+> Réassemblage par IP source dans `refresh_shm.c` (1 slot par pair, 8 slots,
+> abandon si epoch change, TTL 30 s, doublons ignorés). Tests `test_delta_frag`
+> et `test_refresh_frag` (20 tests). Validation : `make check` 20/0, ASan 20/0,
+> TSan 20/0, netns loopback 25/0, couverture 81,3 % (refresh_shm 86,4 %,
+> refresh_dsm 82,1 %, cdsm_delta 100 %).

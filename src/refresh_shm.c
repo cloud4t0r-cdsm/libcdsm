@@ -126,6 +126,108 @@ static void close_listener(cdsm_shm_info_t *shm_info) {
 }
 
 
+/* Fragmentation (proto v9) : réassemblage par IP source.
+   update_shm est le seul thread à toucher cette table (pas de verrou).
+   Une nouvelle epoch du même pair abandonne un assemblage incomplet ;
+   les assemblages trop anciens expirent après CDSM_FRAG_TTL_SEC. */
+#define CDSM_FRAG_SLOTS 8
+
+typedef struct {
+    int active;
+    char peer_ip[INET_ADDRSTRLEN];
+    uint64_t epoch;
+    uint32_t total_frags;
+    uint32_t total_len;
+    uint32_t received;
+    size_t got_bytes;
+    unsigned char *buf;
+    unsigned char *seen;
+    time_t last;
+} cdsm_frag_slot_t;
+
+static cdsm_frag_slot_t g_frag_slots[CDSM_FRAG_SLOTS];
+
+static void frag_slot_clear(cdsm_frag_slot_t *s) {
+    free(s->buf);
+    free(s->seen);
+    memset(s, 0, sizeof(*s));
+}
+
+static void frag_reset_all(void) {
+    for (int i = 0; i < CDSM_FRAG_SLOTS; i++) frag_slot_clear(&g_frag_slots[i]);
+}
+
+/* Traite un fragment (déjà déchiffré/décompressé).
+   Retourne 1 si le payload interne est complet (*out_buf, *out_len : buffer
+   réassemblé à libérer par l'appelant), 0 si mémorisé (en attente),
+   -1 si rejeté. */
+static int frag_handle(const char *peer_ip, uint64_t epoch,
+                       const unsigned char *payload, size_t len,
+                       size_t max_total, unsigned char **out_buf, size_t *out_len) {
+    cdsm_frag_view_t v;
+    if (cdsm_frag_parse(payload, len, max_total, &v) != 0) return -1;
+
+    time_t now = time(NULL);
+    cdsm_frag_slot_t *slot = NULL;
+    cdsm_frag_slot_t *free_slot = NULL;
+    for (int i = 0; i < CDSM_FRAG_SLOTS; i++) {
+        cdsm_frag_slot_t *s = &g_frag_slots[i];
+        if (s->active && now - s->last > (time_t)CDSM_FRAG_TTL_SEC) {
+            frag_slot_clear(s);
+        }
+        if (!s->active) {
+            if (!free_slot) free_slot = s;
+            continue;
+        }
+        if (strcmp(s->peer_ip, peer_ip) == 0) {
+            if (s->epoch != epoch) {
+                /* Nouvel snapshot du pair : abandonner l'ancien assemblage. */
+                frag_slot_clear(s);
+                if (!free_slot) free_slot = s;
+            } else {
+                slot = s;
+            }
+            break;
+        }
+    }
+    if (!slot) {
+        slot = free_slot;
+        if (!slot) return -1; /* table pleine (8 pairs concurrents max) */
+        memset(slot, 0, sizeof(*slot));
+        slot->buf = calloc(1, v.total_len);
+        slot->seen = calloc(1, v.total);
+        if (!slot->buf || !slot->seen) {
+            frag_slot_clear(slot);
+            return -1;
+        }
+        snprintf(slot->peer_ip, sizeof(slot->peer_ip), "%s", peer_ip);
+        slot->epoch = epoch;
+        slot->total_frags = v.total;
+        slot->total_len = v.total_len;
+        slot->active = 1;
+    } else {
+        if (slot->total_frags != v.total || slot->total_len != v.total_len) {
+            frag_slot_clear(slot);
+            return -1;
+        }
+    }
+    slot->last = now;
+    if (slot->seen[v.index] == 0) {
+        slot->seen[v.index] = 1;
+        slot->received++;
+        slot->got_bytes += v.chunk_len;
+        memcpy(slot->buf + v.offset, v.chunk, v.chunk_len);
+    }
+    if (slot->received == slot->total_frags && slot->got_bytes == (size_t)slot->total_len) {
+        *out_buf = slot->buf;
+        *out_len = slot->total_len;
+        free(slot->seen);
+        memset(slot, 0, sizeof(*slot)); /* buf transféré à l'appelant */
+        return 1;
+    }
+    return 0;
+}
+
 // Fonction exécutée par le thread pour mettre à jour la mémoire partagée sur les noeuds distants
 
 void* update_shm(void* arg) {
@@ -243,30 +345,60 @@ void* update_shm(void* arg) {
                     } else {
                         unsigned char aad[CDSM_AAD_SIZE];
                         cdsm_build_aad(aad, (uint64_t)incoming_epoch, orig_size32);
+                        /* Capacite de decompression : orig_size + 1 (plein/delta)
+                           ou au moins un fragment complet (proto v9). L'AAD reste
+                           epoch|orig_size (taille SHM, controle D-14). */
+                        size_t plain_cap = (size_t)orig_size32 + 1u;
+                        const size_t frag_cap = (size_t)CDSM_FRAG_HEADER_SIZE + (size_t)CDSM_FRAG_CHUNK_SIZE;
+                        if (plain_cap < frag_cap) plain_cap = frag_cap;
                         unsigned char *plain = NULL;
                         size_t plain_len = 0;
                         for (int k = 0; k < nkeys && !plain; k++) {
                             unsigned char key[32], iv[CDSM_AES_GCM_IV_SIZE];
-                            /* Proto v8 : capacite = orig_size + 1 (kind + SHM au
-                               pire cas d'un payload plein). L'AAD reste
-                               epoch|orig_size (taille SHM, controle D-14). */
-                            plain_len = (size_t)orig_size32 + 1u;
+                            plain_len = plain_cap;
                             if (cdsm_derive_frame_key(sess_keys[k], nonce, CDSM_NONCE_WIRE_SIZE, key) == 0 &&
                                 cdsm_derive_frame_iv(sess_keys[k], nonce, CDSM_NONCE_WIRE_SIZE, iv) == 0) {
                                 plain = cdsm_decrypt_uncompress(cipher_ptr, cipher_size32, &plain_len,
-                                                                key, iv, (size_t)orig_size32 + 1u, aad, sizeof(aad));
+                                                                key, iv, plain_cap, aad, sizeof(aad));
                             }
                             OPENSSL_cleanse(key, sizeof(key));
-                            if (plain && plain_len > (size_t)orig_size32 + 1u) { free(plain); plain = NULL; }
+                            if (plain && plain_len > plain_cap) { free(plain); plain = NULL; }
                         }
                         OPENSSL_cleanse(sess_keys, sizeof(sess_keys));
 
+                        /* Proto v9 : fragment de snapshot -> réassemblage par pair. */
+                        int frag_pending = 0;
+                        int frag_rejected = 0;
+                        if (plain && cdsm_payload_kind(plain, plain_len) == (int)CDSM_PAYLOAD_FRAGMENT) {
+                            unsigned char *assembled = NULL;
+                            size_t assembled_len = 0;
+                            int frc = frag_handle(peer_ip, (uint64_t)incoming_epoch,
+                                                  plain, plain_len,
+                                                  shm_info->shm_size + 1u,
+                                                  &assembled, &assembled_len);
+                            free(plain);
+                            plain = NULL;
+                            if (frc == 1) {
+                                plain = assembled;
+                                plain_len = assembled_len;
+                            } else if (frc == 0) {
+                                frag_pending = 1;
+                            } else {
+                                frag_rejected = 1;
+                                __sync_fetch_and_add(&shm_info->stat_frames_rejected, 1);
+                                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Fragment de snapshot rejete (epoch=%llu, taille=%zu, shm_size=%zu)\n", (unsigned long long)incoming_epoch, plain_len, shm_info->shm_size);
+                                Log(LOG_WARN,buff);
+                            }
+                        }
+
                         if (!plain) {
-                            __sync_fetch_and_add(&shm_info->stat_decrypt_fail, 1);
-                            snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot rejete: dechiffrement impossible avec les sessions de %s (epoch=%llu)\n", peer_ip, (unsigned long long)incoming_epoch);
-                            Log(LOG_WARN,buff);
+                            if (!frag_pending && !frag_rejected) {
+                                __sync_fetch_and_add(&shm_info->stat_decrypt_fail, 1);
+                                snprintf(buff,sizeof(buff),"[refresh_shm.c][recv] Snapshot rejete: dechiffrement impossible avec les sessions de %s (epoch=%llu)\n", peer_ip, (unsigned long long)incoming_epoch);
+                                Log(LOG_WARN,buff);
+                            }
                         } else {
-                            /* Proto v8 : payload interne plein (kind=0) ou delta (kind=1). */
+                            /* Proto v8/v9 : payload interne plein (kind=0) ou delta (kind=1). */
                             int payload_kind = cdsm_payload_kind(plain, plain_len);
                             uint64_t delta_base_epoch = 0;
                             uint32_t delta_base_crc = 0;
@@ -409,6 +541,7 @@ void* update_shm(void* arg) {
         if (payload) free(payload);
     }
     close_listener(shm_info);
+    frag_reset_all();
     return NULL;
 }
 

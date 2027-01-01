@@ -51,8 +51,15 @@
  *     header externe et l'AAD sont inchanges (orig_size reste la taille SHM) ;
  *     la capacite de decompression passe a orig_size+1. Les diffs ne
  *     s'appliquent qu'en mode SHM simple (pas de hook de merge). Cluster
- *     mixe v7/v8 : rejet handshake. */
-#define CDSM_PROTO_VERSION 8
+ *     mixe v7/v8 : rejet handshake.
+ * 9 : fragmentation au-dessus de CDSM_FRAG_CHUNK_SIZE (64 Kio) : le payload
+ *     interne est decoupe en fragments de type 2 ([kind][index][total]
+ *     [total_len][offset][chunk]), chacun compresse et chiffre dans sa propre
+ *     trame (nonce/clé de session distincts, meme epoch/orig_size/AAD) ;
+ *     reassemblage par pair cote recepteur (abandon si epoch change ou TTL
+ *     30 s). En dessous du seuil, une seule trame (format v8 inchange).
+ *     Cluster mixe v8/v9 : rejet handshake. */
+#define CDSM_PROTO_VERSION 9
 
 /* 'CDSM' */
 #define CDSM_PROTO_MAGIC 0x4344534d

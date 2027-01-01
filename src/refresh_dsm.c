@@ -15,6 +15,7 @@
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
 #include "cdsm_delta.h"
+#include "cdsm_send.h"
 #include "cdsm_sessions.h"
 #include <openssl/crypto.h>
 
@@ -40,6 +41,46 @@ void* update_dsm(void* );
 static __thread char buff[4096]; /* buffer de Logging thread-local */
 
 // Nouvelle fonction : diffusion à tous les noeuds connus sauf soi
+/* Envoie une trame snapshot (fragment ou trame unique) déjà compressée. */
+int cdsm_send_compressed_frame(const char *ip, const unsigned char session[32],
+                               const unsigned char *comp, size_t comp_len,
+                               uint64_t epoch, size_t shm_size) {
+    unsigned char nonce[CDSM_NONCE_WIRE_SIZE], key[32], iv[CDSM_AES_GCM_IV_SIZE];
+    size_t cipher_len = 0;
+    unsigned char *cipher = NULL;
+    if (cdsm_generate_nonce(nonce) == 0 &&
+        cdsm_derive_frame_key(session, nonce, CDSM_NONCE_WIRE_SIZE, key) == 0 &&
+        cdsm_derive_frame_iv(session, nonce, CDSM_NONCE_WIRE_SIZE, iv) == 0) {
+        unsigned char aad[CDSM_AAD_SIZE];
+        cdsm_build_aad(aad, epoch, (uint32_t)shm_size);
+        cipher = cdsm_encrypt(comp, comp_len, &cipher_len, key, iv, aad, sizeof(aad));
+    }
+    OPENSSL_cleanse(key, sizeof(key));
+    if (!cipher) return CDSM_SEND_ERR_OTHER;
+
+    size_t header = sizeof(uint64_t) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
+    size_t total = header + cipher_len;
+    unsigned char *obuf = malloc(total);
+    if (!obuf) { free(cipher); return CDSM_SEND_ERR_OTHER; }
+    unsigned char *w = obuf;
+    cdsm_put_le64(w, epoch); w += sizeof(uint64_t);
+    cdsm_put_le32(w, (uint32_t)shm_size); w += sizeof(uint32_t);
+    cdsm_put_le32(w, (uint32_t)cipher_len); w += sizeof(uint32_t);
+    memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
+    memcpy(w, cipher, cipher_len);
+    free(cipher);
+
+    connection_info_t conn_info;
+    if (establish_connection(&conn_info, ip, port) != 0) {
+        free(obuf);
+        return CDSM_SEND_ERR_CONNECT;
+    }
+    int rc = cdsm_send_block(conn_info.sockfd, obuf, total);
+    close(conn_info.sockfd);
+    free(obuf);
+    return rc == 0 ? CDSM_SEND_OK : CDSM_SEND_ERR_OTHER;
+}
+
 /* Proto v8 : etat de l'emetteur pour les diffs incrementaux.
    g_bcast_lock serialise les diffusions (update_dsm et flush_pending_init
    peuvent appeler broadcast en parallele) et protege la reference
@@ -132,19 +173,18 @@ void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t size, un
     }
 
     char *local = find_local_ip_in_network_cidr(cidr);
-    /* Compression UNE fois du payload interne, chiffrement PAR destinataire. */
-    size_t comp_len = 0;
-    unsigned char *comp = cdsm_compress(inner, inner_len, &comp_len);
+    /* Compresse le payload interne : 1 fragment (<= 64 Kio, trame unique v8)
+       ou N fragments prefixes de leur en-tete (proto v9). */
+    size_t nfrag = 0;
+    cdsm_comp_frag_t *frags = cdsm_prepare_fragments(inner, inner_len, &nfrag);
     free(inner);
-    if (!comp) {
+    if (!frags) {
         if (!merge_mode) delta_base_clear();
         if (local) free(local);
         pthread_mutex_unlock(&g_bcast_lock);
         free(local_peers);
         return;
     }
-    unsigned char aad[CDSM_AAD_SIZE];
-    cdsm_build_aad(aad, (uint64_t)epoch, (uint32_t)size);
     unsigned long sent_ok = 0;
     int all_ok = 1;
     for (int i = 0; i < local_count; ++i) {
@@ -155,61 +195,42 @@ void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t size, un
            valide — démarrage, pair redémarré, session expirée — on saute ce
            pair : le prochain scan la rétablit et la diffusion suivante
            l'atteindra. Aucun repli sur une clé dérivée du secret statique. */
-        unsigned char session[32], key[32], iv[CDSM_AES_GCM_IV_SIZE], nonce[CDSM_NONCE_WIRE_SIZE];
+        unsigned char session[32];
         if (cdsm_sessions_current(ip, session) != 0) {
             all_ok = 0;
             if (inst) __sync_fetch_and_add(&inst->stat_frames_no_session, 1);
             continue;
         }
-        size_t cipher_len = 0;
-        unsigned char *cipher = NULL;
-        if (cdsm_generate_nonce(nonce) == 0 &&
-            cdsm_derive_frame_key(session, nonce, CDSM_NONCE_WIRE_SIZE, key) == 0 &&
-            cdsm_derive_frame_iv(session, nonce, CDSM_NONCE_WIRE_SIZE, iv) == 0) {
-            cipher = cdsm_encrypt(comp, comp_len, &cipher_len, key, iv, aad, sizeof(aad));
+        int peer_ok = 1;
+        for (size_t f = 0; f < nfrag; f++) {
+            int src = cdsm_send_compressed_frame(ip, session, frags[f].data,
+                                                 frags[f].len, (uint64_t)epoch, size);
+            if (src == CDSM_SEND_ERR_CONNECT) {
+                all_ok = 0;
+                peer_ok = 0;
+                /* Échec de connexion → incrément fail_count ; purge si seuil atteint */
+                if (cdsm_peers_record_failure(ip)) {
+                    snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] IP purgée après échecs répétés: %s", ip);
+                    Log(LOG_WARN, buff);
+                }
+                snprintf(buff,sizeof(buff), "[refres_dsm.c][broadcast] Connexion échouée vers %s\n", ip);
+                Log(LOG_ERR,buff);
+                break;
+            }
+            if (src != CDSM_SEND_OK) {
+                all_ok = 0;
+                peer_ok = 0;
+                snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] envoi SHM erreur (fragment %zu/%zu)", f + 1, nfrag);
+                Log(LOG_ERR,buff);
+                break;
+            }
         }
         OPENSSL_cleanse(session, sizeof(session));
-        OPENSSL_cleanse(key, sizeof(key));
-        if (!cipher) { all_ok = 0; continue; }
-
-        size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
-        size_t total = header + cipher_len;
-        unsigned char *obuf = malloc(total);
-        if (!obuf) { free(cipher); all_ok = 0; continue; }
-        unsigned char *w = obuf;
-        cdsm_put_le64(w, (uint64_t)epoch); w += sizeof(unsigned long long);
-        cdsm_put_le32(w, (uint32_t)size); w += sizeof(uint32_t);
-        cdsm_put_le32(w, (uint32_t)cipher_len); w += sizeof(uint32_t);
-        memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
-        memcpy(w, cipher, cipher_len);
-        free(cipher);
-
-        connection_info_t conn_info;
-        if (establish_connection(&conn_info, ip, port) != 0) {
-            /* Échec de connexion → incrément fail_count ; purge si seuil atteint */
-            all_ok = 0;
-            if (cdsm_peers_record_failure(ip)) {
-                snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] IP purgée après échecs répétés: %s", ip);
-                Log(LOG_WARN, buff);
-            }
-            snprintf(buff,sizeof(buff), "[refres_dsm.c][broadcast] Connexion échouée vers %s\n", ip);
-            Log(LOG_ERR,buff);
-            free(obuf);
-            continue;
+        if (peer_ok) {
+            /* Réussite → réinitialiser fail_count */
+            cdsm_peers_record_success(ip);
+            sent_ok++;
         }
-        if (cdsm_send_block(conn_info.sockfd, obuf, total) != 0) {
-            all_ok = 0;
-            snprintf(buff,sizeof(buff),"[refres_dsm.c][broadcast] envoi SHM erreur [%s]", strerror(errno));
-            Log(LOG_ERR,buff);
-            close(conn_info.sockfd);
-            free(obuf);
-            continue;
-        }
-        free(obuf);
-        /* Réussite → réinitialiser fail_count */
-        cdsm_peers_record_success(ip);
-        sent_ok++;
-        close(conn_info.sockfd);
     }
     if (sent_ok && inst) {
         __sync_fetch_and_add(&inst->stat_snapshots_sent, sent_ok);
@@ -223,7 +244,7 @@ void broadcast_shm_to_cluster(cdsm_shm_info_t *inst, void* data, size_t size, un
            plein pour resynchroniser tout le monde. */
         delta_base_clear();
     }
-    free(comp);
+    cdsm_free_fragments(frags, nfrag);
     if (local) free(local);
     pthread_mutex_unlock(&g_bcast_lock);
     free(local_peers);

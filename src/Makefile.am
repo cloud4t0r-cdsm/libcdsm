@@ -22,7 +22,7 @@ cdsm_node_SOURCES = cdsm_node.c
 cdsm_node_CFLAGS = -fPIE
 cdsm_node_LDADD = libcdsm.la
 
-noinst_HEADERS = cdsm_test_shared.h ../../include/cdsm_delta.h
+noinst_HEADERS = cdsm_test_shared.h ../../include/cdsm_delta.h ../../include/cdsm_send.h
 
 # Headers publics installés dans $(includedir)/cdsm/
 cdsmincludedir = $(includedir)/cdsm

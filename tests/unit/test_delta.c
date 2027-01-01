@@ -119,6 +119,84 @@ int main(void) {
     check(cdsm_payload_delta_apply(NULL, N, bad, len) != 0, "apply shm NULL");
     check(cdsm_payload_delta_parse(NULL, 0, N, NULL, NULL) != 0, "parse NULL");
 
+    /* ---- Fragmentation (proto v9) ---- */
+    check(cdsm_frag_total_for(0) == 0, "frag_total 0");
+    check(cdsm_frag_total_for(1) == 1, "frag_total 1");
+    check(cdsm_frag_total_for(CDSM_FRAG_CHUNK_SIZE) == 1, "frag_total seuil");
+    check(cdsm_frag_total_for(CDSM_FRAG_CHUNK_SIZE + 1u) == 2, "frag_total seuil+1");
+    check(cdsm_frag_total_for((size_t)CDSM_MAX_PLAIN_SIZE + 2u) == 0, "frag_total > max");
+
+    size_t big_len = (size_t)CDSM_FRAG_CHUNK_SIZE * 2u + 123u;
+    unsigned char *big = malloc(big_len);
+    unsigned char *re = malloc(big_len);
+    check(big && re, "alloc gros buffer");
+    if (big && re) {
+        for (size_t i = 0; i < big_len; i++) big[i] = (unsigned char)(i * 13 + 5);
+        unsigned total = cdsm_frag_total_for(big_len);
+        check(total == 3, "frag_total 3");
+        for (unsigned i = 0; i < total; i++) {
+            size_t fl = 0;
+            unsigned char *f = cdsm_frag_build(big, big_len, i, &fl);
+            check(f != NULL && cdsm_payload_kind(f, fl) == CDSM_PAYLOAD_FRAGMENT,
+                  "frag_build kind");
+            cdsm_frag_view_t v;
+            check(f && cdsm_frag_parse(f, fl, big_len, &v) == 0, "frag_parse valide");
+            check(v.index == i && v.total == total && v.total_len == big_len &&
+                  v.offset == i * CDSM_FRAG_CHUNK_SIZE, "frag_parse champs");
+            size_t want_chunk = (i + 1u == total) ? big_len - 2u * CDSM_FRAG_CHUNK_SIZE
+                                                  : CDSM_FRAG_CHUNK_SIZE;
+            check(v.chunk_len == want_chunk, "frag_parse taille chunk");
+            if (f) memcpy(re + v.offset, v.chunk, v.chunk_len);
+            if (i == 0 && f) {
+                /* Rejets structurels sur le premier fragment. */
+                unsigned char *m = malloc(fl);
+                if (m) {
+                    memcpy(m, f, fl);
+                    m[0] = CDSM_PAYLOAD_FULL;
+                    check(cdsm_frag_parse(m, fl, big_len, &v) != 0, "frag kind invalide");
+                    memcpy(m, f, fl);
+                    check(cdsm_frag_parse(m, fl - 1, big_len, &v) != 0, "frag tronque");
+                    memcpy(m, f, fl);
+                    cdsm_put_le32(m + 5, 4);
+                    check(cdsm_frag_parse(m, fl, big_len, &v) != 0, "frag total incoherent");
+                    memcpy(m, f, fl);
+                    cdsm_put_le32(m + 1, total);
+                    check(cdsm_frag_parse(m, fl, big_len, &v) != 0, "frag index hors bornes");
+                    memcpy(m, f, fl);
+                    cdsm_put_le32(m + 13, 7);
+                    check(cdsm_frag_parse(m, fl, big_len, &v) != 0, "frag offset incoherent");
+                    memcpy(m, f, fl);
+                    cdsm_put_le32(m + 9, CDSM_FRAG_CHUNK_SIZE * 2u);
+                    check(cdsm_frag_parse(m, fl, big_len, &v) != 0, "frag total_len incoherent");
+                    memcpy(m, f, fl);
+                    check(cdsm_frag_parse(m, fl, big_len - 1u, &v) != 0, "frag total_len > max_total");
+                    check(cdsm_frag_parse(m, 5, big_len, &v) != 0, "frag trop court");
+                    free(m);
+                }
+            }
+            free(f);
+        }
+        check(memcmp(re, big, big_len) == 0, "reassemblage des 3 fragments");
+        size_t dl = 0;
+        check(cdsm_frag_build(big, big_len, total, &dl) == NULL, "frag_build index invalide");
+        check(cdsm_frag_build(big, 100, 0, &dl) == NULL, "frag_build sous le seuil");
+        check(cdsm_frag_build(NULL, big_len, 0, &dl) == NULL, "frag_build inner NULL");
+        free(big);
+        free(re);
+    }
+    {
+        unsigned char small[32];
+        memset(small, 0x33, sizeof(small));
+        size_t cnt = 0;
+        cdsm_comp_frag_t *cf = cdsm_prepare_fragments(small, sizeof(small), &cnt);
+        check(cf != NULL && cnt == 1 && cf[0].data != NULL && cf[0].len > 0,
+              "prepare_fragments trame unique");
+        cdsm_free_fragments(cf, cnt);
+        check(cdsm_prepare_fragments(NULL, 10, &cnt) == NULL, "prepare_fragments NULL");
+        check(cdsm_prepare_fragments(small, 0, &cnt) == NULL, "prepare_fragments taille 0");
+        cdsm_free_fragments(NULL, 0);
+    }
+
     if (fails) { printf("test_delta : %d FAIL\n", fails); return 1; }
     printf("test_delta : PASS\n");
     return 0;

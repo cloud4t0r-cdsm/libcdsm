@@ -7,7 +7,8 @@ check_PROGRAMS = test_protocol torn_bench test_peers_race test_init_args \
 	test_token_listener test_init_fail_threads test_scan_local \
 	test_peers_scan test_cleanup_global test_token_liveness \
 	test_handshake_ratelimit test_handshake_slow test_keys test_sessions \
-	test_compress test_connect test_delta test_delta_send test_refresh_shm
+	test_compress test_connect test_delta test_delta_send test_delta_frag \
+	test_refresh_shm test_refresh_frag
 
 # Sans TESTS, 'make check' se contente de compiler les check_PROGRAMS sans les
 # lancer. test_protocol retourne 0 si tout passe, 1 sinon : c'est le critere
@@ -35,7 +36,7 @@ TESTS = test_protocol test_peers_race test_init_args test_token_listener \
 	test_init_fail_threads test_scan_local test_peers_scan \
 	test_cleanup_global test_token_liveness test_handshake_ratelimit \
 	test_handshake_slow test_keys test_sessions test_compress test_connect \
-	test_delta test_delta_send test_refresh_shm
+	test_delta test_delta_send test_delta_frag test_refresh_shm test_refresh_frag
 
 test_protocol_SOURCES = test_protocol.c
 test_protocol_CPPFLAGS = -I$(top_srcdir)/include
@@ -113,9 +114,17 @@ test_delta_send_SOURCES = test_delta_send.c
 test_delta_send_CPPFLAGS = -I$(top_srcdir)/include
 test_delta_send_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
 
+test_delta_frag_SOURCES = test_delta_frag.c
+test_delta_frag_CPPFLAGS = -I$(top_srcdir)/include
+test_delta_frag_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
+
 test_refresh_shm_SOURCES = test_refresh_shm.c
 test_refresh_shm_CPPFLAGS = -I$(top_srcdir)/include
 test_refresh_shm_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
+
+test_refresh_frag_SOURCES = test_refresh_frag.c
+test_refresh_frag_CPPFLAGS = -I$(top_srcdir)/include
+test_refresh_frag_LDADD = $(top_builddir)/src/libcdsm.la -lz -lpthread
 
 torn_bench_SOURCES = torn_bench.c
 torn_bench_LDADD = -lz -lpthread

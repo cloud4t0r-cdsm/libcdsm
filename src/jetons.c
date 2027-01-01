@@ -12,6 +12,7 @@
 #include "cdsm_common.h"
 #include "cdsm_proto.h"
 #include "cdsm_delta.h"
+#include "cdsm_send.h"
 #include "cdsm_sessions.h"
 #include <time.h>
 #include <openssl/crypto.h>
@@ -118,9 +119,10 @@ void cdsm_flush_pending_init() {
     }
     int sending_empty = (!shm_non_vide);
 
-    /* 3) Payload interne plein (proto v8 : kind=0 + SHM), puis compression
-       UNE fois ; le chiffrement est refait par destinataire avec sa clé de
-       session (proto v6, forward secrecy). */
+    /* 3) Payload interne plein (proto v9 : kind=0 + SHM), découpé en
+       fragments si > CDSM_FRAG_CHUNK_SIZE puis compressé UNE fois ; le
+       chiffrement est refait par destinataire et par fragment (clé de
+       session, nonce distinct, forward secrecy). */
     unsigned char *inner = NULL;
     if (copy && inst->shm_size <= SIZE_MAX - 1u) {
         inner = malloc(inst->shm_size + 1u);
@@ -130,12 +132,10 @@ void cdsm_flush_pending_init() {
         }
     }
     free(copy);
-    unsigned char *comp = NULL;
-    size_t comp_len = 0;
-    if (inner) comp = cdsm_compress(inner, inst->shm_size + 1u, &comp_len);
+    size_t nfrag = 0;
+    cdsm_comp_frag_t *frags = NULL;
+    if (inner) frags = cdsm_prepare_fragments(inner, inst->shm_size + 1u, &nfrag);
     free(inner);
-    unsigned char aad[CDSM_AAD_SIZE];
-    cdsm_build_aad(aad, (uint64_t)epoch, (uint32_t)inst->shm_size);
 
     /* 4) Envoi à chaque cible SANS détenir inst->lock; collecte des échecs. */
     char *local = find_local_ip_in_network_cidr(cidr);
@@ -144,12 +144,12 @@ void cdsm_flush_pending_init() {
     for (int i=0;i<n;i++) {
         char *ip = targets[i];
         if (local && strcmp(local, ip)==0) { free(ip); continue; } /* ne pas s'initialiser soi-même */
-        if (!comp) { /* frame indisponible -> retenter plus tard */
+        if (!frags) { /* frame indisponible -> retenter plus tard */
             if (failures) failures[fail_cnt++] = ip; else free(ip);
             continue;
         }
 
-        unsigned char session[32], key[32], iv[CDSM_AES_GCM_IV_SIZE], nonce[CDSM_NONCE_WIRE_SIZE];
+        unsigned char session[32];
         if (cdsm_sessions_current(ip, session) != 0) {
             /* Pas de session (démarrage, redémarrage, expiration) : on remet
                la cible en file, le prochain scan rétablit la clé. */
@@ -157,59 +157,40 @@ void cdsm_flush_pending_init() {
             if (failures) failures[fail_cnt++] = ip; else free(ip);
             continue;
         }
-        size_t cipher_len = 0;
-        unsigned char *cipher = NULL;
-        if (cdsm_generate_nonce(nonce) == 0 &&
-            cdsm_derive_frame_key(session, nonce, CDSM_NONCE_WIRE_SIZE, key) == 0 &&
-            cdsm_derive_frame_iv(session, nonce, CDSM_NONCE_WIRE_SIZE, iv) == 0) {
-            cipher = cdsm_encrypt(comp, comp_len, &cipher_len, key, iv, aad, sizeof(aad));
+        int peer_ok = 1;
+        size_t sent_bytes = 0;
+        for (size_t f = 0; f < nfrag; f++) {
+            int src = cdsm_send_compressed_frame(ip, session, frags[f].data,
+                                                 frags[f].len, (uint64_t)epoch,
+                                                 inst->shm_size);
+            if (src == CDSM_SEND_ERR_CONNECT) {
+                snprintf(buff,sizeof(buff), "[jeton.c][init-queue] Connexion échouée vers %s (sera retentée)\n", ip);
+                Log(LOG_ERR,buff);
+                peer_ok = 0;
+                break;
+            }
+            if (src != CDSM_SEND_OK) {
+                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] Envoi SHM échoué vers %s (fragment %zu/%zu) (sera retenté)\n", ip, f + 1, nfrag);
+                Log(LOG_ERR,buff);
+                peer_ok = 0;
+                break;
+            }
+            sent_bytes += frags[f].len;
         }
         OPENSSL_cleanse(session, sizeof(session));
-        OPENSSL_cleanse(key, sizeof(key));
-        if (!cipher) {
-            if (failures) failures[fail_cnt++] = ip; else free(ip);
-            continue;
-        }
-
-        size_t header = sizeof(unsigned long long) + sizeof(uint32_t) + sizeof(uint32_t) + CDSM_NONCE_WIRE_SIZE;
-        size_t total = header + cipher_len;
-        unsigned char *obuf = malloc(total);
-        if (!obuf) { free(cipher); if (failures) failures[fail_cnt++] = ip; else free(ip); continue; }
-        unsigned char *w = obuf;
-        uint32_t orig_size32 = (uint32_t)inst->shm_size;
-        uint32_t cipher_size32 = (uint32_t)cipher_len;
-        cdsm_put_le64(w, (uint64_t)epoch); w += sizeof(unsigned long long);
-        cdsm_put_le32(w, orig_size32); w += sizeof(uint32_t);
-        cdsm_put_le32(w, cipher_size32); w += sizeof(uint32_t);
-        memcpy(w, nonce, CDSM_NONCE_WIRE_SIZE); w += CDSM_NONCE_WIRE_SIZE;
-        memcpy(w, cipher, cipher_len);
-        free(cipher);
-
-        connection_info_t ci;
-        if (establish_connection(&ci, ip, port) != 0) {
-            snprintf(buff,sizeof(buff), "[jeton.c][init-queue] Connexion échouée vers %s (sera retentée)\n", ip);
-            Log(LOG_ERR,buff);
-            free(obuf);
-            if (failures) failures[fail_cnt++] = ip; else free(ip);
-            continue;
-        }
-        if (cdsm_send_block(ci.sockfd, obuf, total) == 0) {
+        if (peer_ok) {
             __sync_fetch_and_add(&inst->stat_snapshots_sent, 1);
             if (sending_empty)
-                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] Snapshot vide envoyé à %s (epoch=%llu, chiffré=%zu, gcm=ok)\n", ip, (unsigned long long)epoch, cipher_len);
+                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] Snapshot vide envoyé à %s (epoch=%llu, fragments=%zu, chiffré=%zu, gcm=ok)\n", ip, (unsigned long long)epoch, nfrag, sent_bytes);
             else
-                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, chiffré=%zu, gcm=ok)\n", ip, (unsigned long long)epoch, inst->shm_size, cipher_len);
+                snprintf(buff,sizeof(buff),"[jeton.c][init-queue] SHM envoyée à %s (epoch=%llu, orig=%zu, fragments=%zu, chiffré=%zu, gcm=ok)\n", ip, (unsigned long long)epoch, inst->shm_size, nfrag, sent_bytes);
             Log(LOG_INFO,buff);
             free(ip);
         } else {
-            snprintf(buff,sizeof(buff),"[jeton.c][init-queue] Envoi SHM échoué vers %s [%s] (sera retenté)\n", ip, strerror(errno));
-            Log(LOG_ERR,buff);
             if (failures) failures[fail_cnt++] = ip; else free(ip);
         }
-        free(obuf);
-        close(ci.sockfd);
     }
-    free(comp);
+    cdsm_free_fragments(frags, nfrag);
     if (local) free(local);
     free(targets);
 

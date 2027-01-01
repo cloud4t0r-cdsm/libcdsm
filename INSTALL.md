@@ -96,7 +96,7 @@ git clone https://gitlab.cloud4t0r.freeddns.org/cdsm/libcdsm.git
 cd libcdsm
 ./autoregenere.sh          # autoreconf + configure + make dans build/
 cd build
-make check                 # 18/0 attendu
+make check                 # 20/0 attendu
 sudo make install
 sudo ldconfig
 ```

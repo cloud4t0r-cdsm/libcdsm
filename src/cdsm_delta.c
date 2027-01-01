@@ -4,6 +4,7 @@
 #include <string.h>
 #include "cdsm_delta.h"
 #include "cdsm_proto.h"
+#include "cdsm_common.h"
 
 unsigned char *cdsm_payload_encode(const unsigned char *data, size_t size,
                                    const unsigned char *base, size_t base_size,
@@ -62,6 +63,7 @@ int cdsm_payload_kind(const unsigned char *payload, size_t len) {
     if (!payload || len == 0) return -1;
     if (payload[0] == CDSM_PAYLOAD_FULL) return (int)CDSM_PAYLOAD_FULL;
     if (payload[0] == CDSM_PAYLOAD_DELTA) return (int)CDSM_PAYLOAD_DELTA;
+    if (payload[0] == CDSM_PAYLOAD_FRAGMENT) return (int)CDSM_PAYLOAD_FRAGMENT;
     return -1;
 }
 
@@ -117,4 +119,97 @@ int cdsm_payload_delta_apply(unsigned char *shm, size_t shm_size,
         pos += plen;
     }
     return 0;
+}
+
+/* ============================ Fragmentation (proto v9) ==================== */
+
+unsigned cdsm_frag_total_for(size_t total_len) {
+    if (total_len == 0 || total_len > (size_t)CDSM_MAX_PLAIN_SIZE + 1u) return 0;
+    if (total_len <= (size_t)CDSM_FRAG_CHUNK_SIZE) return 1;
+    return (unsigned)((total_len + CDSM_FRAG_CHUNK_SIZE - 1u) / CDSM_FRAG_CHUNK_SIZE);
+}
+
+unsigned char *cdsm_frag_build(const unsigned char *inner, size_t inner_len,
+                               unsigned frag_index, size_t *out_len) {
+    if (!inner || !out_len) return NULL;
+    unsigned total = cdsm_frag_total_for(inner_len);
+    if (total < 2 || frag_index >= total) return NULL;
+    size_t offset = (size_t)frag_index * (size_t)CDSM_FRAG_CHUNK_SIZE;
+    size_t chunk = inner_len - offset;
+    if (chunk > (size_t)CDSM_FRAG_CHUNK_SIZE) chunk = (size_t)CDSM_FRAG_CHUNK_SIZE;
+    if (chunk == 0) return NULL;
+    size_t len = (size_t)CDSM_FRAG_HEADER_SIZE + chunk;
+    unsigned char *out = malloc(len);
+    if (!out) return NULL;
+    out[0] = CDSM_PAYLOAD_FRAGMENT;
+    cdsm_put_le32(out + 1, (uint32_t)frag_index);
+    cdsm_put_le32(out + 5, (uint32_t)total);
+    cdsm_put_le32(out + 9, (uint32_t)inner_len);
+    cdsm_put_le32(out + 13, (uint32_t)offset);
+    memcpy(out + CDSM_FRAG_HEADER_SIZE, inner + offset, chunk);
+    *out_len = len;
+    return out;
+}
+
+int cdsm_frag_parse(const unsigned char *payload, size_t len, size_t max_total,
+                    cdsm_frag_view_t *out) {
+    if (!payload || !out || len < (size_t)CDSM_FRAG_HEADER_SIZE + 1u ||
+        payload[0] != CDSM_PAYLOAD_FRAGMENT) return -1;
+    uint32_t index = cdsm_get_le32(payload + 1);
+    uint32_t total = cdsm_get_le32(payload + 5);
+    uint32_t total_len = cdsm_get_le32(payload + 9);
+    uint32_t offset = cdsm_get_le32(payload + 13);
+    if (total_len == 0 || (size_t)total_len > max_total) return -1;
+    unsigned expected_total = cdsm_frag_total_for((size_t)total_len);
+    if (expected_total < 2 || total != expected_total) return -1;
+    if (index >= total) return -1;
+    uint64_t expected_off = (uint64_t)index * (uint64_t)CDSM_FRAG_CHUNK_SIZE;
+    if ((uint64_t)offset != expected_off || expected_off >= (uint64_t)total_len)
+        return -1;
+    size_t expected_chunk = (index + 1u == total)
+        ? (size_t)total_len - (size_t)offset
+        : (size_t)CDSM_FRAG_CHUNK_SIZE;
+    if (expected_chunk == 0 || expected_chunk > (size_t)CDSM_FRAG_CHUNK_SIZE)
+        return -1;
+    size_t chunk = len - (size_t)CDSM_FRAG_HEADER_SIZE;
+    if (chunk != expected_chunk) return -1;
+    out->index = index;
+    out->total = total;
+    out->total_len = total_len;
+    out->offset = offset;
+    out->chunk = payload + CDSM_FRAG_HEADER_SIZE;
+    out->chunk_len = chunk;
+    return 0;
+}
+
+cdsm_comp_frag_t *cdsm_prepare_fragments(const unsigned char *inner, size_t inner_len,
+                                         size_t *out_count) {
+    if (!inner || !out_count) return NULL;
+    unsigned total = cdsm_frag_total_for(inner_len);
+    if (total == 0) return NULL;
+    cdsm_comp_frag_t *frags = calloc(total, sizeof(*frags));
+    if (!frags) return NULL;
+    for (unsigned i = 0; i < total; i++) {
+        unsigned char *plain = NULL;
+        size_t plain_len = 0;
+        const unsigned char *src = inner;
+        size_t src_len = inner_len;
+        if (total > 1) {
+            plain = cdsm_frag_build(inner, inner_len, i, &plain_len);
+            if (!plain) { cdsm_free_fragments(frags, total); return NULL; }
+            src = plain;
+            src_len = plain_len;
+        }
+        frags[i].data = cdsm_compress(src, src_len, &frags[i].len);
+        free(plain);
+        if (!frags[i].data) { cdsm_free_fragments(frags, total); return NULL; }
+    }
+    *out_count = total;
+    return frags;
+}
+
+void cdsm_free_fragments(cdsm_comp_frag_t *frags, size_t count) {
+    if (!frags) return;
+    for (size_t i = 0; i < count; i++) free(frags[i].data);
+    free(frags);
 }
