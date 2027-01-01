@@ -1,6 +1,6 @@
 # libcdsm — contexte de session
 
-**Mis à jour le 2026-12-30 (état F-1 : M0–M4 livrés, cbash v1.0.2, libcdsm v1.0.2).**
+**Mis à jour le 2026-12-30 (état F-1 : M0–M4 livrés, cbash v1.0.3, libcdsm v1.0.3).**
 Document de reprise pour une session future. État du travail, décisions prises,
 ce qui est vérifié, ce qui reste à faire.
 
@@ -11,7 +11,7 @@ ce qui est vérifié, ce qui reste à faire.
 > `shared_get`, le helper bash standard `cbash.bash` et `check_builtin` ont été
 > supprimés. Commandes restantes : `shared_export`, `shared_unset`,
 > `shared_status`, `shared_list`, `shared_reset --yes`. RPM génériques
-> `libcdsm-1.0.2-1.x86_64.rpm` et `cbash-1.0.2-1.x86_64.rpm` (sans `.fcXX`) ;
+> `libcdsm-1.0.3-1.x86_64.rpm` et `cbash-1.0.3-1.x86_64.rpm` (sans `.fcXX`) ;
 > `check-m4` 31 assertions couvertes côté cbash (25 assertions dans la version
 > M4 initiale), `SUBSCRIBE`/`NOTIFY` et GC TTL des tombes livrés en 1.0.1.
 > Voir le bloc « Décision interface cbash » en fin de §8 ; les entrées
@@ -2237,3 +2237,9 @@ qui reclasse les priorités du catalogue.
 > et `test_refresh_frag` (20 tests). Validation : `make check` 20/0, ASan 20/0,
 > TSan 20/0, netns loopback 25/0, couverture 81,3 % (refresh_shm 86,4 %,
 > refresh_dsm 82,1 %, cdsm_delta 100 %).
+
+> **Release v1.0.3 (2027-01-01)** : bump `libcdsm` 1.0.3 (protocole v9 :
+> fragmentation des snapshots/deltas au-delà de 64 Kio, payload interne de
+> type 2, réassemblage par pair avec TTL 30 s ; API/ABI inchangées ;
+> 20 tests, couverture 81,3 %). Notes `docs/releases/v1.0.3.md` ; tags
+> `v1.0.3` (libcdsm et cbash 1.0.3, `Requires: libcdsm >= 1.0.3`).
