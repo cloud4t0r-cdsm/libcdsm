@@ -25,7 +25,7 @@ if ! command -v docker >/dev/null 2>&1 || ! command -v rpmbuild >/dev/null 2>&1;
 fi
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/libcdsm-portable.XXXXXX")"
-DOCKER_NAME="libcdsm-portable-$$"
+DOCKER_NAME="libcdsm-portable-$$-$(date +%s%N)-${CI_JOB_ID:-0}"
 cleanup() {
     docker rm -f "$DOCKER_NAME" >/dev/null 2>&1 || true
     rm -rf "$TMP"
